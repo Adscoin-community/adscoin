@@ -2576,6 +2576,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     }
     m_chainman.num_blocks_total++;
 
+    // A scheduled activation is not yet supported by the complete chainstate
+    // implementation. Treat this as a local software/configuration error,
+    // not a peer's invalid block. Never silently continue with old issuance.
+    if (adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus())) {
+        return state.Error("AdsCoin treasury activation requires completed consensus integration");
+    }
+
     // Enforce the closed treasury gate even when contextual validation was
     // skipped (reindex-chainstate or an already cached CheckBlock result).
     for (const auto& tx : block.vtx) {
