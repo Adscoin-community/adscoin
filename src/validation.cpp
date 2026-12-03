@@ -305,6 +305,9 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
+    if (tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
+    }
     if (adscoin::HasTreasuryOutput(tx)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-funding-disabled");
     }
