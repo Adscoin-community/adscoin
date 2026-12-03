@@ -174,6 +174,8 @@ bool CFinalCommitment::Verify(const llmq::UtilParameters& util_params, const std
         return false;
     }
     auto members = utils::GetAllQuorumMembers(llmqType, util_params);
+    if (Consensus::IsAdsCoinQuorum(llmqType) &&
+        members.size() != static_cast<size_t>(llmq_params.size)) return false;
     if (LogAcceptDebug(BCLog::LLMQ)) {
         std::stringstream ss;
         std::stringstream ss2;
