@@ -22,6 +22,9 @@
 - [ ] Audit RPC/wallet/test hard-coded collateral and shared collateral arithmetic; verify DIP3 bootstrap dependencies and special coinbase activation from block 1.
 - [x] Define four AdsCoin LLMQ profiles, register on main/test, select 10-member ChainLocks profile, enforce full initial membership in selection and non-null commitment validation.
 - [x] Reject recovered signatures from unrelated quorum types at ChainLocks and InstantSend callback boundaries.
+- [x] Fix public-network spork policy and reject administrative spork keys/messages/cache; preserve private-network test overrides.
+- [x] Define separate nonrotating InstantSend quorum type 24 and configure main/test; use full-membership rule.
+- [ ] Verify nonrotating InstantSend cycle hash, active-quorum selection, deployment gates, replay and reorg behavior; audit fixed spork policy and remaining legacy paths.
 - [ ] Verify DKG null commitment behavior, quorum cache and type dispatch, ChainLocks signing/verification, InstantSend rotation and legacy type assumptions; implement deterministic growth transitions and spork-independent activation. Larger profiles remain inactive; existing Dash quorums remain registered for dependent code. Node startup stays disabled.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
 - [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
