@@ -64,6 +64,12 @@ TreasuryOverlay reads proposal records from the parent state on demand and holds
 
 The adapter is not yet wired into Chainstate. Integration must run before UpdateCoins for each transaction and stage only after all block checks; TestBlockValidity must discard its candidate state. DisconnectBlock must restore the matching treasury tip. ReplayBlocks, reindex, VerifyDB, snapshot promotion and mempool admission require explicit coverage. Tip mismatches and DB corruption are local errors, not invalid-block evidence; the adapter's boolean result is not yet a complete validation error classification. Normal script checks, treasury output funding restrictions and closed activation remain in force.
 
+## Closed-gate chainstate enforcement
+
+ConnectBlock explicitly rejects reserved treasury transaction types and exact treasury outputs, independently of contextual checks and cached CheckBlock results. RollforwardBlock refuses these records during interrupted-flush replay. DisconnectBlock refuses unexpected treasury records rather than claiming that the still-disabled treasury undo path has restored them. The transaction input gate continues to reject treasury spends. TreasuryBlockContext now throws EvoDbInconsistencyError for a mismatched database tip or failed staging rather than conflating those failures with an invalid authorization. Before activation, callers must classify those exceptions as local-state errors and roll back the candidate transaction.
+
+This is closed-gate integration only, not active treasury state processing. The block adapter remains uncalled by Chainstate. No treasury database is initialized, no treasury quorum is activated, and no rewards are deposited. DisconnectBlock's failed view is discarded by its caller. Tests for the common closed-gate predicate are registered but not executed.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
