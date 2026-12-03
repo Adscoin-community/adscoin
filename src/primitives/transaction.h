@@ -40,6 +40,8 @@ enum {
     TRANSACTION_PROVIDER_DISSOLVE = 10,
     TRANSACTION_PROVIDER_UPDATE_SHARE = 11,
     TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR = 12,
+    // Reserved AdsCoin type; rejected until treasury consensus activation.
+    TRANSACTION_ADSCOIN_TREASURY_SPEND = 32,
 };
 
 /** Size of the trailing payload fields holding the quorum signing info (requestedHeight,
