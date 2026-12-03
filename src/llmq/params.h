@@ -19,6 +19,10 @@ constexpr int MAX_LLMQ_SIZE{400};
 
 enum class LLMQType : uint8_t {
     LLMQ_NONE = 0xff,
+    ADSCOIN_10_70 = 20,
+    ADSCOIN_25_76 = 21,
+    ADSCOIN_50_76 = 22,
+    ADSCOIN_100_75 = 23,
 
     LLMQ_50_60 = 1,  // 50 members, 30 (60%) threshold, one per hour
     LLMQ_400_60 = 2, // 400 members, 240 (60%) threshold, one every 12 hours
@@ -136,7 +140,7 @@ static_assert(std::is_trivially_copyable_v<Consensus::LLMQParams>, "LLMQParams i
 static_assert(std::is_trivially_assignable_v<Consensus::LLMQParams, Consensus::LLMQParams>, "LLMQParams is not trivially assignable");
 
 
-static constexpr std::array<LLMQParams, 14> available_llmqs = {
+static constexpr std::array<LLMQParams, 18> available_llmqs = {
 
     /**
      * llmq_test
@@ -509,7 +513,100 @@ static constexpr std::array<LLMQParams, 14> available_llmqs = {
         .recoveryMembers = 12,
     },
 
+    LLMQParams{
+        .type = LLMQType::ADSCOIN_10_70,
+        .name = "adscoin_10_70",
+        .useRotation = false,
+        .size = 10,
+        .minSize = 9,
+        .threshold = 7,
+        .dkgInterval = 60,
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25,
+        .dkgMiningWindowEnd = 45,
+        .dkgBadVotesThreshold = 9,
+        .signingActiveQuorumCount = 24,
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 5,
+    },
+    LLMQParams{
+        .type = LLMQType::ADSCOIN_25_76,
+        .name = "adscoin_25_76",
+        .useRotation = false,
+        .size = 25,
+        .minSize = 22,
+        .threshold = 19,
+        .dkgInterval = 60,
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25,
+        .dkgMiningWindowEnd = 45,
+        .dkgBadVotesThreshold = 22,
+        .signingActiveQuorumCount = 24,
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 13,
+    },
+    LLMQParams{
+        .type = LLMQType::ADSCOIN_50_76,
+        .name = "adscoin_50_76",
+        .useRotation = false,
+        .size = 50,
+        .minSize = 45,
+        .threshold = 38,
+        .dkgInterval = 60,
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25,
+        .dkgMiningWindowEnd = 45,
+        .dkgBadVotesThreshold = 45,
+        .signingActiveQuorumCount = 24,
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 25,
+    },
+    LLMQParams{
+        .type = LLMQType::ADSCOIN_100_75,
+        .name = "adscoin_100_75",
+        .useRotation = false,
+        .size = 100,
+        .minSize = 90,
+        .threshold = 75,
+        .dkgInterval = 60,
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25,
+        .dkgMiningWindowEnd = 45,
+        .dkgBadVotesThreshold = 90,
+        .signingActiveQuorumCount = 24,
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 50,
+    },
 }; // available_llmqs
+
+// Full configured membership is required for initial quorum selection;
+// DKG may subsequently exclude faulty members down to minSize.
+constexpr bool IsAdsCoinQuorum(LLMQType type)
+{
+    return type == LLMQType::ADSCOIN_10_70 || type == LLMQType::ADSCOIN_25_76 ||
+           type == LLMQType::ADSCOIN_50_76 || type == LLMQType::ADSCOIN_100_75;
+}
+constexpr bool ValidAdsCoinQuorum(const LLMQParams& p)
+{
+    return p.size <= MAX_LLMQ_SIZE && p.threshold * 3 > p.size * 2 &&
+           p.threshold < p.minSize && p.minSize <= p.size &&
+           p.dkgBadVotesThreshold <= p.minSize &&
+           p.dkgPhaseBlocks > 0 && p.dkgMiningWindowStart >= 5 * p.dkgPhaseBlocks &&
+           p.dkgMiningWindowEnd >= p.dkgMiningWindowStart &&
+           p.dkgMiningWindowEnd < p.dkgInterval &&
+           p.keepOldConnections > p.signingActiveQuorumCount &&
+           p.recoveryMembers > 0 && p.recoveryMembers <= p.size;
+}
+static_assert([] {
+    for (const auto& p : available_llmqs) {
+        if (IsAdsCoinQuorum(p.type) && !ValidAdsCoinQuorum(p)) return false;
+    }
+    return true;
+}());
 
 } // namespace Consensus
 
