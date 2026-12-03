@@ -38,6 +38,12 @@ Types 32 (spend), 33 (proposal) and 34 (vote) are explicitly consensus-disabled.
 
 Basic BLS verification requires a valid caller-supplied public key and a valid signature whose canonical re-encoding equals the supplied bytes. Vote keys must eventually come from the eligible snapshot; authorization keys must come from the dedicated quorum's mined commitment on the candidate parent branch. The helpers themselves establish neither trust nor approval. Tests exercise valid signatures and mutations of network, vote choice, spend height and payout.
 
+## Offline governance state transitions
+
+TreasuryState stores proposal records by network-specific proposal ID. Registration requires an electorate from the declared historical snapshot, at least 25 eligible IDs and valid operator keys, and occurs strictly after the snapshot and before voting ends. Votes are immutable: one signed binary vote per eligible ProTx ID, bound to the snapshot hash, through the inclusive voting deadline. Approval is available only after the deadline and through proposal expiry. The resolver must supply the exact electorate and keys from the candidate parent branch; matching height/hash/count alone is not a trust proof.
+
+RecordVerifiedExecution is a post-validation state transition, NOT an authorization function. Its caller must first verify all UTXO ownership, maturity, fee/conservation, and dedicated mined quorum authorization. It then checks the approved proposal's exact payout vector and marks it executed once. Each transition produces an undo record; reverse-order application restores votes, execution state and registration. Proposal records support serialization. This reference implementation keeps full prior records in memory; compact delta undo, bounded retention, block-tip binding, durable atomic batches and recovery/reindex validation are required before integration. No consensus gate has changed.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
