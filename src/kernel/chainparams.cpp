@@ -251,12 +251,16 @@ public:
         vFixedSeeds.clear();
 
         // long living quorum params
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
         AddLLMQ(Consensus::LLMQType::LLMQ_50_60);
         AddLLMQ(Consensus::LLMQType::LLMQ_60_75);
         AddLLMQ(Consensus::LLMQType::LLMQ_400_60);
         AddLLMQ(Consensus::LLMQType::LLMQ_400_85);
         AddLLMQ(Consensus::LLMQType::LLMQ_100_67);
-        consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_400_60;
+        consensus.llmqTypeChainLocks = Consensus::LLMQType::ADSCOIN_10_70;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_100_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_400_85;
@@ -401,13 +405,17 @@ public:
         nExtCoinType = 1;
 
         // long living quorum params
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
         AddLLMQ(Consensus::LLMQType::LLMQ_50_60);
         AddLLMQ(Consensus::LLMQType::LLMQ_60_75);
         AddLLMQ(Consensus::LLMQType::LLMQ_400_60);
         AddLLMQ(Consensus::LLMQType::LLMQ_400_85);
         AddLLMQ(Consensus::LLMQType::LLMQ_100_67);
         AddLLMQ(Consensus::LLMQType::LLMQ_25_67);
-        consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_50_60;
+        consensus.llmqTypeChainLocks = Consensus::LLMQType::ADSCOIN_10_70;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_25_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_50_60;
