@@ -213,6 +213,16 @@ int main()
     CHECK(!ViolatesClosedTreasuryGate(CTransaction{m}));
     m.vout.emplace_back(COIN, TreasuryScript());
     CHECK(ViolatesClosedTreasuryGate(CTransaction{m}));
+    Consensus::Params policy{};
+    CHECK(!TreasuryScheduledAt(1, policy));
+    CHECK(!TreasuryScheduledAt(std::numeric_limits<int>::max(), policy));
+    policy.adscoinTreasuryHeight = 100;
+    CHECK(!TreasuryScheduledAt(0, policy));
+    CHECK(!TreasuryScheduledAt(99, policy));
+    CHECK(TreasuryScheduledAt(100, policy));
+    CHECK(TreasuryScheduledAt(101, policy));
+    policy.adscoinTreasuryHeight = 0;
+    CHECK(!TreasuryScheduledAt(1, policy));
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
