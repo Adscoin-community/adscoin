@@ -113,6 +113,20 @@ target_link_libraries(bitcoin_consensus
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
 )
 
+# AdsCoin development integration; inherited consensus is not changed.
+option(ADSCOIN_ENABLE_RINHASH_ADAPTER "Build the development RinHash header adapter and vector test." OFF)
+if(ADSCOIN_ENABLE_RINHASH_ADAPTER)
+  include(${PROJECT_SOURCE_DIR}/cmake/rinhash.cmake)
+  add_library(adscoin_rinhash_adapter STATIC adscoin/rinhash_header.cpp)
+  target_link_libraries(adscoin_rinhash_adapter PRIVATE core_interface rinhash)
+  if(BUILD_TESTS)
+    add_executable(adscoin_rinhash_header_test adscoin/rinhash_header_test.cpp)
+    target_link_libraries(adscoin_rinhash_header_test PRIVATE
+      core_interface adscoin_rinhash_adapter bitcoin_consensus bitcoin_util)
+    add_test(NAME adscoin_rinhash_header COMMAND adscoin_rinhash_header_test)
+  endif()
+endif()
+
 # Dash still ships the public consensus library that upstream dropped in
 # bitcoin#29648, so build and install it here too. It gets its own compilation
 # of the consensus and crypto sources because the public library is built
