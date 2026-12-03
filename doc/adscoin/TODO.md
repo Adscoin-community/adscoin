@@ -22,7 +22,8 @@
 - [x] Implement offline treasury state transitions, serialized proposal records, signed unique snapshot votes, approval/execution tracking and reverse-order undo test source.
 - [x] Add candidate-parent deterministic electorate resolver and EvoDB staging adapter with versioned record/undo/tip keys and one prior record per changed proposal per block.
 - [x] Add candidate-parent Treasury mined quorum lookup, deterministic epoch selection, provisional expiry and base-age limits, UTXO value conservation and combined offline spend-check adapter; add negative value test source.
-- [ ] Compile and test electorate/DB/quorum/spend adapters; verify quorum index/carrier and snapshot coverage; integrate block validation, mempool overlay, durable atomic persistence/recovery, snapshot promotion/reindex, compact delta undo and activation; audit parser allocation bounds.
+- [x] Add candidate-local proposal overlay and block-processing adapter, DB parent-tip check, deferred staging and duplicate/failed-execution overlay test source.
+- [ ] Compile and test all treasury adapters; wire ConnectBlock before UpdateCoins, stage after validation, DisconnectBlock undo and fJustCheck rollback; distinguish local DB failures from invalid blocks; integrate mempool, ReplayBlocks, VerifyDB, snapshot/reindex and activation; verify quorum index coverage and parser allocation bounds.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
 - [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
