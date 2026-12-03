@@ -1223,6 +1223,10 @@ bool AppInitBasicSetup(const ArgsManager& args, std::atomic<int>& exit_status)
 
 bool AppInitParameterInteraction(const ArgsManager& args)
 {
+    // No node startup until subsidy, activation and trust migration is complete.
+    constexpr bool adscoin_node_startup_ready = false;
+    if (!adscoin_node_startup_ready) return InitError(Untranslated("AdsCoin development build: node startup disabled pending consensus migration"));
+
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
 
