@@ -16,7 +16,8 @@
 - [x] Connect deterministic masternode payout construction to mining and validation, enforce distinct output matching, reserve unissued shares and remove legacy coinbase budget exceptions and platform subsidy.
 - [ ] Run integration tests for no eligible payee, eligible payee, duplicate outputs, fees, credit-pool accounting and excess issuance; audit all other minting paths.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
-- [ ] Implement and test 60-second difficulty rules. Run full subsidy and issuance regression suite.
+- [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
+- [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
 - [ ] Rework activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
 - [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
