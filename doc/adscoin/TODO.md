@@ -24,6 +24,7 @@
 - [x] Add candidate-parent Treasury mined quorum lookup, deterministic epoch selection, provisional expiry and base-age limits, UTXO value conservation and combined offline spend-check adapter; add negative value test source.
 - [x] Add candidate-local proposal overlay and block-processing adapter, DB parent-tip check, deferred staging and duplicate/failed-execution overlay test source.
 - [x] Enforce the closed treasury gate in ConnectBlock, DisconnectBlock and RollforwardBlock; use common reserved-type recognition, distinguish adapter DB errors via dedicated exceptions, add predicate regression test source.
+- [x] Correct misplaced treasury input rejection in sigop counting, guard input sum before addition, reserve disabled activation height and register dormant treasury profile on main/test; add activation boundary tests and local error guard.
 - [ ] Compile and test all treasury adapters; wire active TreasuryBlockContext before UpdateCoins, stage after validation, DisconnectBlock undo and fJustCheck rollback; catch/classify local DB failures at chainstate boundaries; integrate mempool, ReplayBlocks, VerifyDB, snapshot/reindex and activation; verify quorum index coverage and parser allocation bounds.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
