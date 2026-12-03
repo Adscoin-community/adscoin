@@ -1777,11 +1777,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         if (args.GetArgs("-sporkaddr").size() > 1) {
             InitWarning(strprintf(_("More than one spork address is provided. Using %s."), spork_address));
         }
-        if (!node.sporkman->SetSporkAddress(spork_address)) {
+        if (!spork_address.empty() && !node.sporkman->SetSporkAddress(spork_address)) {
             return InitError(_("Invalid spork address specified with -sporkaddr"));
         }
     
         if (args.IsArgSet("-sporkkey")) { // spork priv key
+            if (spork_address.empty()) return InitError(Untranslated("A private-network spork key requires an explicit spork address"));
             if (!node.sporkman->SetPrivKey(args.GetArg("-sporkkey", ""))) {
                 return InitError(_("Unable to sign spork message, wrong key?"));
             }
