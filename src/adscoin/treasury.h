@@ -1,0 +1,33 @@
+// Copyright (c) 2026 The AdsCoin developers
+// Distributed under the MIT software license, see COPYING.
+#ifndef ADSCOIN_TREASURY_H
+#define ADSCOIN_TREASURY_H
+#include <adscoin/subsidy.h>
+#include <primitives/transaction.h>
+#include <script/script.h>
+#include <vector>
+
+namespace adscoin {
+// Reserved exact script. This is not a standalone authorization script:
+// consensus must additionally enforce a governance-authorized spend.
+// Until that validation exists, all funding and spending are prohibited.
+inline CScript TreasuryScript()
+{
+    const std::vector<unsigned char> tag{'A','D','S','C','O','I','N','/','T','R','E','A','S','U','R','Y','/','1'};
+    return CScript{} << tag << OP_DROP << OP_TRUE;
+}
+inline bool IsTreasuryScript(const CScript& script)
+{
+    return script == TreasuryScript();
+}
+inline bool HasTreasuryOutput(const CTransaction& tx)
+{
+    for (const auto& output : tx.vout) {
+        if (IsTreasuryScript(output.scriptPubKey)) return true;
+    }
+    return false;
+}
+// No minting or retrospective accumulation while the spend gate is closed.
+inline constexpr CAmount TreasuryIssuance(int64_t /*height*/) { return 0; }
+}
+#endif
