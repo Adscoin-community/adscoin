@@ -50,6 +50,10 @@ CSporkManager::~CSporkManager()
 
 bool CSporkManager::LoadCache()
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) {
+        Clear();
+        return true;
+    }
     assert(m_db != nullptr);
     is_valid = m_db->Load(*this);
     if (is_valid) {
@@ -84,6 +88,7 @@ void CSporkManager::CheckAndRemove()
 
 bool CSporkManager::IsValidSpork(const CSporkMessage& spork) const
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) return false;
     const auto max_time{std::chrono::time_point_cast<std::chrono::seconds>(NodeClock::now() + 2h)};
     if (spork.TimeSigned() > max_time) {
         LogPrint(BCLog::SPORK, "CSporkManager::%s -- ERROR: too far into the future\n", __func__);
@@ -102,6 +107,7 @@ bool CSporkManager::IsValidSpork(const CSporkMessage& spork) const
 
 bool CSporkManager::ProcessSpork(const CSporkMessage& spork, std::string_view peer_log_suffix)
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) return false;
     uint256 hash = spork.GetHash();
     std::string strLogMsg{strprintf("SPORK -- hash: %s id: %d value: %10d%s", hash.ToString(), spork.nSporkID,
                                     spork.nValue, peer_log_suffix)};
@@ -136,6 +142,7 @@ std::vector<CSporkMessage> CSporkManager::ActiveSporks() const
 
 std::optional<CInv> CSporkManager::UpdateSpork(SporkId nSporkID, SporkValue nValue)
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) return std::nullopt;
     LOCK(cs);
 
     const auto now = NodeClock::now();
@@ -181,8 +188,8 @@ bool CSporkManager::IsSporkActive(SporkId nSporkID) const
 
 SporkValue CSporkManager::GetSporkValue(SporkId nSporkID) const
 {
-    // Harden all sporks on Mainnet
-    if (!Params().IsTestChain()) {
+    // Public networks use fixed protocol policy, not signed administrative messages.
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) {
         switch (nSporkID) {
             case SPORK_21_QUORUM_ALL_CONNECTED:
                 return 1;
@@ -229,6 +236,7 @@ std::optional<CSporkMessage> CSporkManager::GetSporkByHash(const uint256& hash) 
 
 bool CSporkManager::SetSporkAddress(const std::string& strAddress)
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) return false;
     LOCK(cs);
     CTxDestination dest = DecodeDestination(strAddress);
     const PKHash* pkhash = std::get_if<PKHash>(&dest);
@@ -242,6 +250,7 @@ bool CSporkManager::SetSporkAddress(const std::string& strAddress)
 
 bool CSporkManager::SetPrivKey(const std::string& strPrivKey)
 {
+    if (Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) return false;
     CKey key;
     CPubKey pubKey;
     if (!CMessageSigner::GetKeysFromSecret(strPrivKey, key, pubKey)) {
