@@ -13,7 +13,9 @@
 - [ ] Build and verify full Core; audit remaining X11 call sites, named devnet height-one genesis, activation rules, wallet replay and external mining tools.
 - [x] Define integer-only 250 ADS / 2M-block subsidy schedule, 60/30/10 split and 1B money-range cap; add boundary tests.
 - [x] Replace historical difficulty-dependent issuance with transitional miner-only subsidy; disable new superblock subsidy accounting.
-- [ ] Implement final deterministic masternode and treasury payout validation and mining; eliminate inherited payout and governance exceptions before node activation.
+- [x] Connect deterministic masternode payout construction to mining and validation, enforce distinct output matching, reserve unissued shares and remove legacy coinbase budget exceptions and platform subsidy.
+- [ ] Run integration tests for no eligible payee, eligible payee, duplicate outputs, fees, credit-pool accounting and excess issuance; audit all other minting paths.
+- [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [ ] Implement and test 60-second difficulty rules. Run full subsidy and issuance regression suite.
 - [ ] Rework activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
@@ -24,4 +26,4 @@
 - [ ] Run adversarial consensus, integration, performance and testnet tests; external audit and legal review.
 - [ ] Enable public mainnet only after all launch gates pass.
 
-Core source now uses the independent base genesis and RinHash. Node startup is intentionally disabled until the remaining consensus migration is complete. Offline tools remain available. No full Core build/test claim. Transitional miner-only reward is not final tokenomics.
+Core source now uses the independent base genesis and RinHash. Node startup is intentionally disabled until the remaining consensus migration is complete. Offline tools remain available. No full Core build/test claim. Transitional miner/masternode reward is not final tokenomics. Treasury remains unissued.
