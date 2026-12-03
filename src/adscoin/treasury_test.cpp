@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The AdsCoin developers
 // Distributed under the MIT software license, see COPYING.
-#include <adscoin/treasury_governance.h>
+#include <adscoin/treasury_payload.h>
+#include <adscoin/treasury_crypto.h>
 #include <streams.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 int main()
@@ -65,6 +66,36 @@ int main()
     CHECK(vote_hash != v.SigningHash(genesis));
     v.approve = 2;
     CHECK(!v.ValidShape());
+    v.approve = 1;
+    std::array<uint8_t, 32> secret{};
+    secret.back() = 1;
+    const CBLSSecretKey key{Span<const uint8_t>{secret}};
+    CHECK(key.IsValid());
+    const auto pub = key.GetPublicKey();
+    v.signature = key.Sign(v.SigningHash(genesis)).ToBytes(BLSScheme::Basic);
+    CHECK(VerifyTreasuryVoteSignature(genesis, v, pub));
+    CHECK(!VerifyTreasuryVoteSignature(other_genesis, v, pub));
+    v.approve = 0;
+    CHECK(!VerifyTreasuryVoteSignature(genesis, v, pub));
+    v.approve = 1;
+    m.vin.resize(1);
+    m.vout = p.payouts;
+    a.signature = key.Sign(TreasuryAuthorizationHash(genesis, CTransaction{m}, a)).ToBytes(BLSScheme::Basic);
+    CHECK(VerifyTreasuryAuthorizationSignature(genesis, CTransaction{m}, a, 121, pub));
+    CHECK(!VerifyTreasuryAuthorizationSignature(genesis, CTransaction{m}, a, 181, pub));
+    m.vout[0].nValue++;
+    CHECK(!VerifyTreasuryAuthorizationSignature(genesis, CTransaction{m}, a, 121, pub));
+    DataStream vote_stream;
+    vote_stream << v;
+    m.nType = TRANSACTION_ADSCOIN_TREASURY_VOTE;
+    m.vExtraPayload.clear();
+    for (auto b : vote_stream) m.vExtraPayload.push_back(static_cast<uint8_t>(b));
+    CHECK(DecodeTreasuryVote(CTransaction{m}).has_value());
+    CHECK(!DecodeTreasuryAuthorization(CTransaction{m}).has_value());
+    m.vExtraPayload.push_back(0);
+    CHECK(!DecodeTreasuryVote(CTransaction{m}).has_value());
+    m.vExtraPayload.resize(1);
+    CHECK(!DecodeTreasuryVote(CTransaction{m}).has_value());
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
