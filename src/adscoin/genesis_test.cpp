@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The AdsCoin developers
 // Distributed under the MIT software license, see COPYING.
 #include <adscoin/genesis.h>
+#include <adscoin/network_identity.h>
 #include <adscoin/rinhash_header.h>
 #include <arith_uint256.h>
 #include <limits>
@@ -40,5 +41,12 @@ int main()
     const auto final = adscoin::MineGenesis(reg, max, max);
     if (final) CHECK(final->nNonce == max);
     CHECK(!adscoin::ParseGenesisNetwork("dash"));
+    for (const auto& identity : adscoin::NETWORK_IDENTITIES) {
+        const auto fixed = adscoin::LoadFixedGenesis(identity.network);
+        CHECK(fixed.nNonce == identity.nonce);
+        CHECK(fixed.nTime == identity.timestamp);
+        CHECK(fixed.nBits == identity.bits);
+        CHECK(fixed.hashMerkleRoot.GetHex() == identity.merkle);
+    }
     return 0;
 }
