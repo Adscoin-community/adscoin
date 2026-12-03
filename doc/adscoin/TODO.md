@@ -28,7 +28,9 @@
 - [ ] Test nonrotating InstantSend deterministic signer selection, deployment gates, delayed delivery, replay and reorg behavior; audit fixed spork policy and remaining legacy paths. Historical already accepted locks must retain their existing lifecycle.
 - [ ] Verify DKG null commitment behavior, quorum cache and type dispatch, ChainLocks signing/verification, InstantSend rotation and legacy type assumptions; implement deterministic growth transitions and spork-independent activation. Larger profiles remain inactive; existing Dash quorums remain registered for dependent code. Node startup stays disabled.
 - [x] Remove historical DGW header difficulty tolerance; enforce exact expected nBits on every non-genesis header. Activate BIP34/65/66/147, CSV and DIP1 from height 1 on main/test.
-- [ ] Verify initial special coinbase and script rules, BLS scheme transition, remaining DIP/V19/V20/withdrawal deployments and inherited activation dates; retain startup gate until dependencies are tested.
+- [x] Schedule DIP8/DIP20/V19 at height 1 on public networks; leave legacy rotating quorums, V20 credit pool/coinbase balance, BRR/MN_RR and withdrawals unscheduled; disable inherited V24/EVO_SHARES activation dates and EHF signals.
+- [x] Reject legacy asset lock/unlock and MNHF signal transactions and disable legacy public-network quorum creation.
+- [ ] Verify initial special coinbase and basic BLS initialization, public nonrotating InstantSend dependencies on DIP24, legacy quorum consumers, disabled Platform paths and future shared collateral deployment. Retain startup gate until dependencies are tested.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
 - [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
 - [ ] Implement canonical campaign and escrow state transitions, constrained UTXO spending, refund, settlement and reorg undo.
