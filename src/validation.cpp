@@ -304,6 +304,14 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
+    // Platform asset transfers are not AdsCoin advertising escrow. Disallow
+    // them on public networks independently of legacy deployment switches.
+    if ((Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) &&
+        (tx.nType == TRANSACTION_ASSET_LOCK || tx.nType == TRANSACTION_ASSET_UNLOCK ||
+         tx.nType == TRANSACTION_MNHF_SIGNAL)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-legacy-special-type");
+    }
+
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
 
@@ -6758,6 +6766,12 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
                 llmqType == GetConsensus().llmqTypeDIP0024InstantSend) &&
                DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
     }
+
+    // Public AdsCoin uses only its explicitly selected profiles.
+    // Legacy definitions remain registered for compatibility with callers,
+    // but cannot create new public-network quorums.
+    if (GetParams().GetChainType() == ChainType::MAIN ||
+        GetParams().GetChainType() == ChainType::TESTNET) return false;
 
     constexpr int TESTNET_LLMQ_25_67_ACTIVATION_HEIGHT = 847000;
 
