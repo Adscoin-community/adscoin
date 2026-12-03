@@ -58,6 +58,12 @@ The provisional quorum rule selects the latest non-null mined Treasury type 25 c
 
 The helpers do not write UTXOs or proposal state, bypass scripts, register/activate the Treasury quorum or admit transaction types. Value-check test source covers maturity, ownership, missing inputs, fee and value mutations and duplicate inputs. The complete branch resolver needs real mined-commitment/reorg tests.
 
+## Candidate block overlay and integration adapter
+
+TreasuryOverlay reads proposal records from the parent state on demand and holds only modified records locally. Repeated changes to one proposal collapse into one final record; failed transitions leave prior local state unchanged. Execution requires a supplied external validator to succeed before marking the proposal executed. TreasuryBlockContext composes the real payload, electorate and spend helpers, checks the database's parent tip and processes treasury transactions in block order. Any failed treasury transition poisons that context. Stage may be called once after all normal consensus checks succeed and stages the final changes and undo through the existing EvoDB transaction. It does not itself commit the transaction.
+
+The adapter is not yet wired into Chainstate. Integration must run before UpdateCoins for each transaction and stage only after all block checks; TestBlockValidity must discard its candidate state. DisconnectBlock must restore the matching treasury tip. ReplayBlocks, reindex, VerifyDB, snapshot promotion and mempool admission require explicit coverage. Tip mismatches and DB corruption are local errors, not invalid-block evidence; the adapter's boolean result is not yet a complete validation error classification. Normal script checks, treasury output funding restrictions and closed activation remain in force.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
