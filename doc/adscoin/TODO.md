@@ -21,7 +21,8 @@
 - [x] Reserve proposal/vote types 33/34, explicitly reject all three treasury transaction types, implement offline payload bounds and Basic BLS signature helpers with canonical encoding checks and negative test source.
 - [x] Implement offline treasury state transitions, serialized proposal records, signed unique snapshot votes, approval/execution tracking and reverse-order undo test source.
 - [x] Add candidate-parent deterministic electorate resolver and EvoDB staging adapter with versioned record/undo/tip keys and one prior record per changed proposal per block.
-- [ ] Compile and test electorate/DB adapters; integrate block validation, mempool overlay, dedicated mined quorum key lookup, durable atomic persistence/recovery, snapshot promotion/reindex, compact delta undo and activation; audit parser allocation bounds.
+- [x] Add candidate-parent Treasury mined quorum lookup, deterministic epoch selection, provisional expiry and base-age limits, UTXO value conservation and combined offline spend-check adapter; add negative value test source.
+- [ ] Compile and test electorate/DB/quorum/spend adapters; verify quorum index/carrier and snapshot coverage; integrate block validation, mempool overlay, durable atomic persistence/recovery, snapshot promotion/reindex, compact delta undo and activation; audit parser allocation bounds.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
 - [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
