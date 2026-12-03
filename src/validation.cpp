@@ -10,6 +10,7 @@
 
 #include <validation.h>
 #include <adscoin/subsidy.h>
+#include <adscoin/treasury.h>
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
@@ -304,6 +305,9 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
+    if (adscoin::HasTreasuryOutput(tx)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-funding-disabled");
+    }
     // Platform asset transfers are not AdsCoin advertising escrow. Disallow
     // them on public networks independently of legacy deployment switches.
     if ((Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) &&
@@ -2469,6 +2473,10 @@ bool Chainstate::IsSuperblockValidationRequired(const CBlockIndex* const pindex)
 bool Chainstate::IsBlockValueValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CAmount blockReward, std::string& strErrorRet) const
 {
     (void)mn_list;
+    if (adscoin::HasTreasuryOutput(*block.vtx[0])) {
+        strErrorRet = "AdsCoin treasury funding disabled";
+        return false;
+    }
     const CAmount actual = block.vtx[0]->GetValueOut();
     if (!MoneyRange(blockReward) || !MoneyRange(actual) || actual > blockReward) {
         strErrorRet = strprintf("coinbase exceeds AdsCoin reward limit at height %d", pindex->nHeight);
