@@ -1815,10 +1815,9 @@ static std::pair<CAmount, CAmount> GetBlockSubsidyHelper(int nPrevBits, int nPre
     (void)nPrevBits;
     (void)consensusParams;
     (void)fV20Active;
-    // Transitional accounting: only the miner share is issuable until
-    // deterministic masternode and treasury payouts are implemented.
+    // Treasury is not issued until its deterministic spending rules exist.
     const auto shares = adscoin::SplitSubsidy(static_cast<int64_t>(nPrevHeight) + 1);
-    return {shares.miner, 0};
+    return {shares.miner + shares.masternode, 0};
 }
 
 CAmount GetSuperblockSubsidyInner(int nPrevBits, int nPrevHeight, const Consensus::Params& consensusParams, bool fV20Active)
@@ -2461,125 +2460,35 @@ bool Chainstate::IsSuperblockValidationRequired(const CBlockIndex* const pindex)
 */
 bool Chainstate::IsBlockValueValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CAmount blockReward, std::string& strErrorRet) const
 {
-    const Consensus::Params& consensus_params{m_chainman.GetConsensus()};
-    const int nBlockHeight{pindex->nHeight};
-    bool isBlockRewardValueMet = (block.vtx[0]->GetValueOut() <= blockReward);
-
-    strErrorRet = "";
-
-    if (nBlockHeight < consensus_params.nBudgetPaymentsStartBlock) {
-        // old budget system is not activated yet, just make sure we do not exceed the regular block reward
-        if(!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, old budgets are not activated yet",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    } else if (nBlockHeight < consensus_params.nSuperblockStartBlock) {
-        // superblocks are not enabled yet, check if we can pass old budget rules
-        return IsOldBudgetBlockValueValid(block, nBlockHeight, blockReward, strErrorRet, IsSuperblockValidationRequired(pindex), consensus_params);
-    }
-
-    LogPrint(BCLog::MNPAYMENTS, "block.vtx[0]->GetValueOut() %lld <= blockReward %lld\n", block.vtx[0]->GetValueOut(), blockReward);
-
-    const CAmount nSuperblockPaymentsLimit{GetSuperblockPaymentsLimit(nBlockHeight, consensus_params)};
-    CAmount nSuperblockMaxValue =  blockReward + nSuperblockPaymentsLimit;
-    bool isSuperblockMaxValueMet = (block.vtx[0]->GetValueOut() <= nSuperblockMaxValue);
-
-    LogPrint(BCLog::GOBJECT, "block.vtx[0]->GetValueOut() %lld <= nSuperblockMaxValue %lld\n", block.vtx[0]->GetValueOut(), nSuperblockMaxValue);
-
-    if (!IsSuperblockHeight(nBlockHeight, consensus_params)) {
-        // can't possibly be a superblock, so lets just check for block reward limits
-        if (!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, only regular blocks are allowed at this height",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    }
-
-    // bail out in case superblock limits were exceeded
-    if (!isSuperblockMaxValueMet) {
-        strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded superblock max value",
-                                nBlockHeight, block.vtx[0]->GetValueOut(), nSuperblockMaxValue);
+    (void)mn_list;
+    const CAmount actual = block.vtx[0]->GetValueOut();
+    if (!MoneyRange(blockReward) || !MoneyRange(actual) || actual > blockReward) {
+        strErrorRet = strprintf("coinbase exceeds AdsCoin reward limit at height %d", pindex->nHeight);
         return false;
     }
-
-    if (!IsSuperblockValidationRequired(pindex)) return true;
-
-    SuperblockStatus superblock;
-    if (m_chainman.m_options.superblock_status) {
-        superblock = m_chainman.m_options.superblock_status(mn_list, nBlockHeight);
-    }
-    if (superblock.state == SuperblockStatus::State::ValidationDisabled) {
-        LogPrint(BCLog::MNPAYMENTS, "%s -- WARNING! Not enough data, checked superblock max bounds only\n", __func__);
-        // not enough data for full checks but at least we know that the superblock limits were honored.
-        // We rely on the network to have followed the correct chain in this case
-        return true;
-    }
-
-    // we are synced and possibly on a superblock now
-
-    if (superblock.state == SuperblockStatus::State::NotTriggered) {
-        // we are on a valid superblock height but a superblock was not triggered
-        // revert to block reward limits in this case
-        if(!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, no triggered superblock detected",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    }
-
-    // this actually also checks for correct payees and not only amount
-    const bool is_v24{DeploymentActiveAfter(pindex->pprev, m_chainman, Consensus::DEPLOYMENT_V24)};
-    if (!IsSuperblockValid(superblock, *block.vtx[0], blockReward, is_v24, nSuperblockPaymentsLimit)) {
-        // triggered but invalid? that's weird
-        LogPrintf("%s -- ERROR! Invalid superblock detected at height %d: %s", __func__, nBlockHeight, block.vtx[0]->ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-        // should NOT allow invalid superblocks, when superblocks are enabled
-        strErrorRet = strprintf("invalid superblock detected at height %d", nBlockHeight);
-        return false;
-    }
-
-    // we got a valid superblock
+    strErrorRet.clear();
     return true;
 }
 
 bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CDeterministicMNCPtr& payee, const CAmount blockSubsidy, const CAmount feeReward) const
 {
-    const Consensus::Params& consensus_params{m_chainman.GetConsensus()};
-    const CTransaction& txNew{*block.vtx[0]};
-    const int nBlockHeight{pindex->nHeight};
-    if (!DeploymentDIP0003Enforced(nBlockHeight, consensus_params)) {
-        // can't verify historical blocks here
-        return true;
+    const auto& consensus_params = m_chainman.GetConsensus();
+    const auto& coinbase = *block.vtx[0];
+    const auto shares = adscoin::SplitSubsidy(pindex->nHeight);
+    std::vector<CTxOut> expected;
+    if (!GetMasternodePayments(mn_list, pindex->pprev, payee, blockSubsidy, feeReward,
+                              MnRewardEra::Classic, consensus_params, expected)) return false;
+    CAmount paid = 0;
+    for (const auto& output : expected) {
+        if (!MoneyRange(output.nValue) || output.nValue > shares.masternode - paid) return false;
+        paid += output.nValue;
     }
-
-    std::vector<CTxOut> voutMasternodePayments;
-    const MnRewardEra era{GetMnRewardEraAfter(pindex->pprev, m_chainman)};
-    if (!GetMasternodePayments(mn_list, pindex->pprev, payee, blockSubsidy, feeReward, era, consensus_params, voutMasternodePayments)) {
-        LogPrintf("%s -- ERROR! Failed to get payees for block at height %s\n", __func__, nBlockHeight);
-        return true;
-    }
-
-    // With strict multiplicity (v24 active) each expected payment must be matched by a
-    // distinct coinbase output: duplicate expected outputs require duplicate coinbase
-    // outputs. Pre-v24 retains the legacy existence-only check to avoid tightening
-    // historical validation.
-    const bool strict_multiplicity{DeploymentActiveAfter(pindex->pprev, m_chainman, Consensus::DEPLOYMENT_V24)};
-    const int unmatched_idx = FindUnmatchedMasternodePayment(voutMasternodePayments, txNew.vout, strict_multiplicity);
-    if (unmatched_idx >= 0) {
-        const auto& txout = voutMasternodePayments[unmatched_idx];
-        std::string str_payout;
-        if (CTxDestination dest; ExtractDestination(txout.scriptPubKey, dest)) {
-            str_payout = "address=" + EncodeDestination(dest);
-        } else {
-            str_payout = "scriptPubKey=" + HexStr(txout.scriptPubKey);
-        }
-        LogPrintf("%s -- ERROR! Failed to find expected payee %s amount=%lld height=%d\n",
-                  __func__, str_payout, txout.nValue, nBlockHeight);
-        LogPrintf("%s -- ERROR! Invalid masternode payment detected at height %d: %s", __func__, nBlockHeight, txNew.ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-        return false;
-    }
-    LogPrint(BCLog::MNPAYMENTS, "%s -- Valid masternode payment at height %d: %s", __func__, nBlockHeight, txNew.ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-    return true;
+    if (paid != (payee ? shares.masternode : 0)) return false;
+    if (FindUnmatchedMasternodePayment(expected, coinbase.vout, true) >= 0) return false;
+    // No eligible payee means the reserved subsidy is not issued.
+    // Fees belong entirely to the miner; neither treasury nor old budgets add issuance.
+    return MoneyRange(feeReward) &&
+           coinbase.GetValueOut() <= shares.miner + paid + feeReward;
 }
 
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
