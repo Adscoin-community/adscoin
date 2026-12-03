@@ -127,6 +127,9 @@ if(ADSCOIN_ENABLE_RINHASH_ADAPTER)
   target_link_libraries(adscoin-genesis PRIVATE
     core_interface bitcoin_consensus bitcoin_util)
   if(BUILD_TESTS)
+    add_executable(adscoin_subsidy_test adscoin/subsidy_test.cpp)
+    target_link_libraries(adscoin_subsidy_test PRIVATE core_interface)
+    add_test(NAME adscoin_subsidy COMMAND adscoin_subsidy_test)
     add_executable(adscoin_genesis_test adscoin/genesis_test.cpp)
     target_link_libraries(adscoin_genesis_test PRIVATE
       core_interface bitcoin_consensus bitcoin_util)
