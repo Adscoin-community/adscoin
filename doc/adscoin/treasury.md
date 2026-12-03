@@ -1,0 +1,23 @@
+# AdsCoin treasury consensus — staged implementation
+
+## Current gate
+
+Treasury issuance is zero until the complete funding and spending rules are implemented and tested. The reserved script is not a wallet address and its script interpreter success alone must never authorize spending. All exact reserved-script outputs and spends are rejected during this stage. Do not fund it. No historical allocation is accrued or minted later.
+
+## Target design
+
+- Treasury allocation: floor(total scheduled subsidy / 10), once per post-genesis block after explicit consensus activation. No fee share and no extra budget inflation.
+- Exact reserved script, version 1; recognize it by byte equality. After activation only coinbase and authorized treasury change outputs may use it. Require exactly one allocation output of the scheduled amount when nonzero.
+- Native treasury spend transaction type, to be assigned after special transaction registry review. No ordinary transaction may consume reserved outputs.
+- Authorization must commit to network genesis, protocol version, proposal ID, authorization epoch, expiry height, every input outpoint and sequence, every output script and value, fees and locktime. The authorization field itself is excluded from its canonical digest.
+- Governance approval is distinct from threshold signature authentication. Use deterministic eligible Masternode snapshots and on-chain proposal approvals, then a dedicated governance quorum certificate; ChainLocks and InstantSend keys do not authorize treasury spends.
+- Require positive matured treasury inputs, no mixed ordinary inputs, bounded fees, exact output conservation, unique proposal execution, and at most one treasury change output. No issuance through withdrawal. Canonical order and serialization must be specified before activation.
+- A quorum must have a non-null mined commitment on the candidate parent chain, satisfy the dedicated type and authorization epoch, and be inside its permitted signing interval. Validation must not consult wall time, mutable spork messages or a different active tip.
+- Proposal execution and authorization state must connect/disconnect atomically with UTXO updates. Reorgs must restore consumed proposal IDs. Mempool admission uses the same rules against the next-block state.
+- Fail closed on unavailable governance history. Keep PoW mining independent of governance quorum availability; treasury remains locked during quorum outages.
+
+## Required tests before funding
+
+Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
+
+The current implementation reserves the exact marker and rejects its use; it does not implement governance certificates or enable actual treasury UTXOs.
