@@ -6,6 +6,7 @@
 #include <chain.h>
 #include <evo/deterministicmns.h>
 #include <evo/dmnstate.h>
+#include <evo/evodb.h>
 
 namespace adscoin {
 // Resolve against the candidate parent, never the global active tip.
@@ -18,6 +19,9 @@ inline std::optional<TreasuryElectorate> ResolveTreasuryElectorate(
     const auto* snapshot = parent.GetAncestor(static_cast<int>(height));
     if (!snapshot) return std::nullopt;
     const auto list = manager.GetListForBlock(snapshot);
+    if (list.GetHeight() != snapshot->nHeight || list.GetBlockHash() != snapshot->GetBlockHash()) {
+        throw EvoDbInconsistencyError("Treasury electorate snapshot mismatch");
+    }
     TreasuryElectorate result{height, snapshot->GetBlockHash(), {}};
     bool invalid = false;
     std::set<std::array<uint8_t, CBLSPublicKey::SerSize>> unique_keys;
