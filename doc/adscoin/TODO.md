@@ -18,7 +18,8 @@
 - [x] Reserve exact treasury script and prohibit funding/spending while authorization is incomplete; document target governance and replay rules in treasury.md.
 - [x] Reserve treasury special type 32, canonical authorization payload/digest, input shape checks and separate quorum profile 25; explicitly reject treasury spend type pending activation.
 - [x] Add draft proposal/vote wire structures, exact payout matching, provisional two-thirds approval arithmetic and serialization/digest test source with CTest registration.
-- [ ] Execute treasury tests; implement bounded parsing, on-chain proposal/vote admission, voter eligibility and signature checks, dedicated quorum certificate validation, replay state and activation.
+- [x] Reserve proposal/vote types 33/34, explicitly reject all three treasury transaction types, implement offline payload bounds and Basic BLS signature helpers with canonical encoding checks and negative test source.
+- [ ] Execute treasury tests; audit vector allocation bounds; implement on-chain proposal/vote admission, snapshot voter eligibility and trusted operator key lookup, dedicated mined quorum key lookup, replay state and activation.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
 - [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
