@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see COPYING.
 #include <adscoin/treasury_payload.h>
 #include <adscoin/treasury_crypto.h>
+#include <adscoin/treasury_state.h>
 #include <streams.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 int main()
@@ -96,6 +97,55 @@ int main()
     CHECK(!DecodeTreasuryVote(CTransaction{m}).has_value());
     m.vExtraPayload.resize(1);
     CHECK(!DecodeTreasuryVote(CTransaction{m}).has_value());
+    TreasuryState governance;
+    TreasuryElectorate electorate;
+    electorate.height = p.snapshot_height;
+    electorate.block_hash = v.snapshot_hash;
+    // Synthetic distinct voter IDs; this tests state transitions, not
+    // production key uniqueness or the on-chain electorate resolver.
+    for (uint8_t i = 1; i <= 25; ++i) electorate.operators.emplace(uint256{i}, pub);
+    CHECK(!governance.Register(genesis, p, electorate, 60));
+    const auto registration = governance.Register(genesis, p, electorate, 61);
+    CHECK(registration);
+    CHECK(!governance.Register(genesis, p, electorate, 62));
+    std::vector<TreasuryUndo> vote_undos;
+    for (uint8_t i = 1; i <= 17; ++i) {
+        v.voter_protx_hash = uint256{i};
+        v.approve = 1;
+        v.signature = key.Sign(v.SigningHash(genesis)).ToBytes(BLSScheme::Basic);
+        CHECK(!governance.Vote(genesis, v, electorate, 121));
+        auto vote_undo = governance.Vote(genesis, v, electorate, 100);
+        CHECK(vote_undo);
+        vote_undos.push_back(*vote_undo);
+        CHECK(!governance.Vote(genesis, v, electorate, 101));
+    }
+    CHECK(governance.Find(a.proposal_id));
+    CHECK(!governance.Find(a.proposal_id)->Approved(120));
+    CHECK(governance.Find(a.proposal_id)->Approved(121));
+    governance.Undo(vote_undos.back());
+    CHECK(!governance.Find(a.proposal_id)->Approved(121));
+    auto restored = governance.Vote(genesis, v, electorate, 100);
+    CHECK(restored);
+    vote_undos.back() = *restored;
+    m.nType = TRANSACTION_ADSCOIN_TREASURY_SPEND;
+    m.vExtraPayload.clear();
+    m.vout = p.payouts;
+    // This method assumes separate UTXO and committed quorum checks have passed.
+    const auto execution = governance.RecordVerifiedExecution(genesis, a, CTransaction{m}, 121);
+    CHECK(execution);
+    CHECK(!governance.RecordVerifiedExecution(genesis, a, CTransaction{m}, 122));
+    CHECK(governance.Find(a.proposal_id)->executed_height == 121);
+    DataStream state_stream;
+    state_stream << *governance.Find(a.proposal_id);
+    TreasuryProposalState loaded;
+    state_stream >> loaded;
+    CHECK(state_stream.empty() && loaded.executed_height == 121 && loaded.votes.size() == 17);
+    governance.Undo(*execution);
+    CHECK(governance.Find(a.proposal_id)->Approved(121));
+    for (auto it = vote_undos.rbegin(); it != vote_undos.rend(); ++it) governance.Undo(*it);
+    CHECK(governance.Find(a.proposal_id)->votes.empty());
+    governance.Undo(*registration);
+    CHECK(!governance.Find(a.proposal_id));
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
