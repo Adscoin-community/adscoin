@@ -31,12 +31,12 @@ struct mntype_struct
 
 constexpr auto Regular = mntype_struct{
     .voting_weight = 1,
-    .collat_amount = 1000 * COIN,
+    .collat_amount = 100000 * COIN,
     .description = "Regular",
 };
 constexpr auto Evo = mntype_struct{
     .voting_weight = 4,
-    .collat_amount = 4000 * COIN,
+    .collat_amount = 400000 * COIN,
     .description = "Evo",
 };
 constexpr auto Invalid = mntype_struct{
@@ -50,6 +50,10 @@ constexpr auto Invalid = mntype_struct{
     return amount == Regular.collat_amount ||
         amount == Evo.collat_amount;
 }
+
+static_assert(Regular.collat_amount == 100000 * COIN);
+static_assert(Evo.collat_amount == 4 * Regular.collat_amount);
+static_assert(Evo.collat_amount < MAX_MONEY);
 
 } // namespace dmn_types
 
