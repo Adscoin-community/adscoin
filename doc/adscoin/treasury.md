@@ -18,7 +18,7 @@ Treasury issuance is zero until the complete funding and spending rules are impl
 
 ## Reserved authorization format v1
 
-Payload: version u8, proposal ID 32 bytes, epoch height u32, expiry height u32, quorum hash 32 bytes, explicit fee i64, signature 96 bytes. Total 177 bytes with standard little-endian integral serialization. Signature bytes are not yet interpreted or verified.
+Payload: version u8, proposal ID 32 bytes, epoch height u32, expiry height u32, quorum hash 32 bytes, explicit fee i64, signature 96 bytes. Total 177 bytes with standard little-endian integral serialization. Signature bytes are decoded and verified by offline helpers against an explicitly supplied trusted key; no consensus authorization path is active.
 
 AuthorizationHash uses SHA256d of the CompactSize-prefixed domain string AdsCoin/Treasury/Authorization/v1, genesis hash, all payload fields except signature, transaction version i16, type u16, CompactSize input count, ordered outpoints and sequences, serialized output vector and locktime u32. Empty scriptSig and unique non-null inputs are mandatory; explicit fee must match the UTXO-derived fee. Neither the raw extra payload nor txid is signed, avoiding a circular signature dependency.
 
@@ -31,6 +31,12 @@ The proposal commits to its nonce, description hash, snapshot height, voting end
 A vote commits to proposal ID, voter ProTx hash, snapshot block hash and a binary choice. Its signature is excluded from the signing digest. The provisional approval threshold is ceil(2N/3) of the entire eligible snapshot (minimum 25), not merely those voting. Eligibility, uniqueness and signature validation must precede counting. Vote replacement and registration cutoffs still require consensus implementation; no on-chain proposal or vote is accepted yet.
 
 A standalone treasury test target covers payload serialization, digest mutation, network separation, metadata boundaries, payout matching, duplicate inputs and approval thresholds. It has not been executed.
+
+## Reserved transaction and verification helpers
+
+Types 32 (spend), 33 (proposal) and 34 (vote) are explicitly consensus-disabled. Offline parsing checks the type and special transaction version, caps proposal payloads at 32 KiB, requires exactly 194 bytes for votes and 177 bytes for authorization, rejects trailing/truncated payloads, and checks proposal/vote shapes. The underlying vector deserializer and allocation limits still need adversarial coverage.
+
+Basic BLS verification requires a valid caller-supplied public key and a valid signature whose canonical re-encoding equals the supplied bytes. Vote keys must eventually come from the eligible snapshot; authorization keys must come from the dedicated quorum's mined commitment on the candidate parent branch. The helpers themselves establish neither trust nor approval. Tests exercise valid signatures and mutations of network, vote choice, spend height and payout.
 
 ## Required tests before funding
 
