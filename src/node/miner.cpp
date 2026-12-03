@@ -6,6 +6,7 @@
 
 #include <common/args.h>
 #include <node/miner.h>
+#include <adscoin/subsidy.h>
 
 #include <chain.h>
 #include <chainparams.h>
@@ -173,47 +174,28 @@ static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const
 
 void BlockAssembler::FillBlockPayments(CMutableTransaction& txNew, const CBlockIndex* pindexPrev, const CAmount blockSubsidy, const CAmount feeReward)
 {
-    int nBlockHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
-    const auto mn_list{m_dmnman.GetListForBlock(pindexPrev)};
-    std::vector<CTxOut>& voutMasternodePaymentsRet{pblocktemplate->voutMasternodePayments};
-    std::vector<CTxOut>& voutSuperblockPaymentsRet{pblocktemplate->voutSuperblockPayments};
-
-    // Only create superblocks when one is actually triggered.
-    if (const auto& superblock_status{m_chainstate.m_chainman.m_options.superblock_status}) {
-        SuperblockStatus superblock{superblock_status(mn_list, nBlockHeight)};
-        if (superblock.state == SuperblockStatus::State::Triggered) {
-            LogPrint(BCLog::GOBJECT, "%s -- Triggered superblock creation at height %d\n", __func__, nBlockHeight);
-            voutSuperblockPaymentsRet = std::move(superblock.payments);
+    const int height = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
+    const auto shares = adscoin::SplitSubsidy(height);
+    const auto mn_list = m_dmnman.GetListForBlock(pindexPrev);
+    const auto payee = mn_list.GetMNPayee(pindexPrev);
+    auto& payments = pblocktemplate->voutMasternodePayments;
+    pblocktemplate->voutSuperblockPayments.clear();
+    if (!GetMasternodePayments(mn_list, pindexPrev, payee, blockSubsidy, feeReward,
+                               MnRewardEra::Classic, chainparams.GetConsensus(), payments)) {
+        throw std::runtime_error("AdsCoin masternode payout construction failed");
+    }
+    CAmount paid = 0;
+    for (const auto& output : payments) {
+        if (!MoneyRange(output.nValue) || output.nValue > shares.masternode - paid) {
+            throw std::runtime_error("AdsCoin masternode payout exceeds share");
         }
+        paid += output.nValue;
     }
-
-    const MnRewardEra era{GetMnRewardEraAfter(pindexPrev, m_chainstate.m_chainman)};
-    if (!GetMasternodePayments(mn_list, pindexPrev, mn_list.GetMNPayee(pindexPrev), blockSubsidy, feeReward, era, chainparams.GetConsensus(), voutMasternodePaymentsRet)) {
-        LogPrintf("%s -- ERROR Failed to get payee\n", __func__);
-        LogPrint(BCLog::MNPAYMENTS, "%s -- No masternode to pay (MN list probably empty)\n", __func__);
-    } else {
-        for (const auto& txout : voutMasternodePaymentsRet) {
-            CTxDestination dest;
-            ExtractDestination(txout.scriptPubKey, dest);
-
-            LogPrintf("%s -- Masternode payment %lld to %s\n", __func__, txout.nValue, EncodeDestination(dest));
-        }
+    if (paid != (payee ? shares.masternode : 0)) {
+        throw std::runtime_error("AdsCoin masternode payout total mismatch");
     }
-
-    txNew.vout.insert(txNew.vout.end(), voutMasternodePaymentsRet.begin(), voutMasternodePaymentsRet.end());
-    txNew.vout.insert(txNew.vout.end(), voutSuperblockPaymentsRet.begin(), voutSuperblockPaymentsRet.end());
-
-    std::string voutMasternodeStr;
-    for (const auto& txout : voutMasternodePaymentsRet) {
-        // subtract MN payment from miner reward
-        txNew.vout[0].nValue -= txout.nValue;
-        if (!voutMasternodeStr.empty())
-            voutMasternodeStr += ",";
-        voutMasternodeStr += txout.ToString();
-    }
-
-    LogPrint(BCLog::MNPAYMENTS, "%s -- nBlockHeight %d blockReward %lld voutMasternodePaymentsRet \"%s\" txNew %s", __func__, // NOLINT(bitcoin-unterminated-logprintf)
-                            nBlockHeight, blockSubsidy + feeReward, voutMasternodeStr, txNew.ToString());
+    txNew.vout[0].nValue = shares.miner + feeReward;
+    txNew.vout.insert(txNew.vout.end(), payments.begin(), payments.end());
 }
 
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn)
