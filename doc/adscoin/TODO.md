@@ -18,7 +18,9 @@
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
 - [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
-- [ ] Rework activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral.
+- [x] Set central regular/Evo collateral to 100,000/400,000 ADS; bound shared collateral accumulation; set provisional main/test DIP3 and payout start to height 1, main collateral confirmations to 60.
+- [ ] Audit RPC/wallet/test hard-coded collateral and shared collateral arithmetic; verify DIP3 bootstrap dependencies and special coinbase activation from block 1.
+- [ ] Rework remaining activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral eligibility. Node startup stays disabled.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
 - [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
 - [ ] Implement canonical campaign and escrow state transitions, constrained UTXO spending, refund, settlement and reorg undo.
