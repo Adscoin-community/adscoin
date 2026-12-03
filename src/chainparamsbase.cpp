@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparamsbase.h>
+#include <adscoin/network_identity.h>
 
 #include <common/args.h>
 #include <tinyformat.h>
@@ -36,13 +37,13 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ChainType chain)
 {
     switch (chain) {
     case ChainType::MAIN:
-        return std::make_unique<CBaseChainParams>("", 9998, 9996);
+        return std::make_unique<CBaseChainParams>("", adscoin::NETWORK_IDENTITIES[0].rpc_port, adscoin::NETWORK_IDENTITIES[0].tor_port);
     case ChainType::TESTNET:
-        return std::make_unique<CBaseChainParams>("testnet3", 19998, 19996);
+        return std::make_unique<CBaseChainParams>("testnet", adscoin::NETWORK_IDENTITIES[1].rpc_port, adscoin::NETWORK_IDENTITIES[1].tor_port);
     case ChainType::DEVNET:
-        return std::make_unique<CBaseChainParams>(gArgs.GetDevNetName(), 19798, 19796);
+        return std::make_unique<CBaseChainParams>(gArgs.GetDevNetName(), adscoin::NETWORK_IDENTITIES[2].rpc_port, adscoin::NETWORK_IDENTITIES[2].tor_port);
     case ChainType::REGTEST:
-        return std::make_unique<CBaseChainParams>("regtest", 19898, 19896);
+        return std::make_unique<CBaseChainParams>("regtest", adscoin::NETWORK_IDENTITIES[3].rpc_port, adscoin::NETWORK_IDENTITIES[3].tor_port);
     }
     assert(false);
 }
