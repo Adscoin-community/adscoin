@@ -6760,6 +6760,14 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         return false;
     }
 
+    if (Consensus::IsAdsCoinQuorum(llmqType)) {
+        // Only explicitly configured networks recognize these profiles.
+        // Larger profiles are registered for future activation, not selected yet.
+        return GetParams().GetLLMQ(llmqType).has_value() &&
+               llmqType == GetConsensus().llmqTypeChainLocks &&
+               DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
+    }
+
     constexpr int TESTNET_LLMQ_25_67_ACTIVATION_HEIGHT = 847000;
 
     const bool fDIP0024IsActive{optDIP0024IsActive.value_or(
