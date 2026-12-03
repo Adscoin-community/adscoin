@@ -99,7 +99,7 @@ bool NetInstantSend::ValidateDeterministicCycleHeight(
     const Consensus::LLMQParams& llmq_params,
     NodeId node_id)
 {
-    // Deterministic islocks MUST use rotation based llmq
+    // Both rotating cycle bases and nonrotating quorum bases lie on interval boundaries.
     if (cycle_height % llmq_params.dkgInterval == 0) {
         return true;
     }
@@ -145,9 +145,22 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
             const int sign_height = next_cycle_height < active_chain.Height() ? next_cycle_height - 1 : -1;
             pindex_start = llmq::SelectQuorumForSigningStartBlock(active_chain, sign_height, signOffset);
         }
-        // For RegTest non-rotating quorum cycleHash has directly quorum hash
+        // For nonrotating quorums cycleHash identifies the exact signing quorum.
         llmq::CQuorumCPtr quorum;
         try {
+            if (Consensus::IsAdsCoinQuorum(llmq_params.type) && !llmq_params.useRotation) {
+                // A known historical commitment is not sufficient authorization to
+                // issue a new lock. Check both active ancestry and the signing window.
+                const bool recent = WITH_LOCK(::cs_main, 
+                    const auto* base = m_chainman.m_blockman.LookupBlockIndex(islock->cycleHash);
+                    const auto& chain = m_chainman.ActiveChain();
+                    return base && chain.Contains(base) &&
+                           int64_t{chain.Height()} - base->nHeight <
+                               int64_t{llmq_params.dkgInterval} * llmq_params.keepOldConnections);
+                if (!recent || !llmq::IsQuorumActive(llmq_params.type, m_qman, islock->cycleHash)) {
+                    continue; // Stale or unavailable locks are not peer misconduct.
+                }
+            }
             quorum = llmq_params.useRotation ? llmq::SelectQuorumForSigning(llmq_params, m_qman, id, pindex_start)
                                              : m_qman.GetQuorum(llmq_params.type, islock->cycleHash);
         } catch (const evo::LocalStateError& e) {
@@ -374,7 +387,7 @@ void NetInstantSend::ProcessPendingISLocks(std::vector<instantsend::PendingISLoc
 
     // First check against the current active set and don't ban
     auto bad_is_locks = ProcessPendingInstantSendLocks(llmq_params, /*signOffset=*/0, /*ban=*/false, locks_to_process);
-    if (!bad_is_locks.empty()) {
+    if (!bad_is_locks.empty() && !Consensus::IsAdsCoinQuorum(llmq_params.type)) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- doing verification on old active set\n", __func__);
 
         // filter out valid IS locks from "pend" - keep only bad ones
