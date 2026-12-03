@@ -305,9 +305,7 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
-    if (tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND ||
-        tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL ||
-        tx.nType == TRANSACTION_ADSCOIN_TREASURY_VOTE) {
+    if (adscoin::IsTreasuryTransaction(tx)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
     }
     if (adscoin::HasTreasuryOutput(tx)) {
@@ -2335,6 +2333,15 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
         }
     }
 
+    // No valid block can contain treasury records while the gate is closed.
+    // Do not silently disconnect such a block without the required state undo.
+    for (const auto& tx : block.vtx) {
+        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
+            LogError("DisconnectBlock(): unexpected treasury state while disabled\n");
+            return DISCONNECT_FAILED;
+        }
+    }
+
     // move best block pointer to prevout block
     view.SetBestBlock(pindex->pprev->GetBlockHash());
     m_evoDb.WriteBestBlock(pindex->pprev->GetBlockHash());
@@ -2568,6 +2575,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
     }
     m_chainman.num_blocks_total++;
+
+    // Enforce the closed treasury gate even when contextual validation was
+    // skipped (reindex-chainstate or an already cached CheckBlock result).
+    for (const auto& tx : block.vtx) {
+        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
+        }
+    }
 
     // Special case for the genesis block, skipping connection of its transactions
     // (its coinbase is unspendable)
@@ -5187,6 +5202,15 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
     if (!m_blockman.ReadBlockFromDisk(block, *pindex)) {
         LogError("RollforwardBlock(): ReadBlockFromDisk failed at %d, hash=%s\n", pindex->nHeight, pindex->GetBlockHash().ToString());
         return false;
+    }
+
+    // Replay must not introduce treasury outputs or special transactions
+    // that cannot be connected by the current consensus implementation.
+    for (const auto& tx : block.vtx) {
+        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
+            LogError("RollforwardBlock(): disabled AdsCoin treasury transaction or output\n");
+            return false;
+        }
     }
 
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
