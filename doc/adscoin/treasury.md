@@ -70,6 +70,10 @@ ConnectBlock explicitly rejects reserved treasury transaction types and exact tr
 
 This is closed-gate integration only, not active treasury state processing. The block adapter remains uncalled by Chainstate. No treasury database is initialized, no treasury quorum is activated, and no rewards are deposited. DisconnectBlock's failed view is discarded by its caller. Tests for the common closed-gate predicate are registered but not executed.
 
+## Reserved activation policy
+
+Consensus::Params::adscoinTreasuryHeight defaults to INT_MAX (unscheduled) for every network. TreasuryScheduledAt rejects zero, negative and unscheduled heights. Mainnet and Testnet register the dedicated quorum profile but its creation remains disabled by the existing quorum-type selector. ConnectBlock returns a local error if the reserved activation height is reached before integration is complete; it must not silently continue with legacy issuance. No network enables this height yet. The closed funding/spending restrictions remain unconditional. Corrected the misplaced input gate in GetP2SHSigOpCount by moving it to CheckTxInputs and bounding input accumulation before addition.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
