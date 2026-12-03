@@ -84,7 +84,8 @@ bool AreShareAmountsValid(const std::vector<CAmount>& amounts, CAmount required_
     CAmount total_amount{0};
     for (const CAmount amount : amounts) {
         // Bounding each amount by the required collateral first makes the sum overflow-safe
-        if (amount < CCollateralShare::MIN_AMOUNT || amount > required_collateral) {
+        if (amount < CCollateralShare::MIN_AMOUNT || amount > required_collateral ||
+            total_amount > required_collateral - amount) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-amount");
         }
         total_amount += amount;
