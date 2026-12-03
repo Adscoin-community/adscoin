@@ -202,6 +202,17 @@ int main()
     TreasuryOverlay next([&](const uint256& id) { return overlay.Read(id); });
     CHECK(next.Read(a.proposal_id)->executed_height == 121);
     CHECK(next.Changes().empty());
+    m.nType = TRANSACTION_ADSCOIN_TREASURY_SPEND;
+    CHECK(ViolatesClosedTreasuryGate(CTransaction{m}));
+    m.nType = TRANSACTION_ADSCOIN_TREASURY_PROPOSAL;
+    CHECK(ViolatesClosedTreasuryGate(CTransaction{m}));
+    m.nType = TRANSACTION_ADSCOIN_TREASURY_VOTE;
+    CHECK(ViolatesClosedTreasuryGate(CTransaction{m}));
+    m.nType = TRANSACTION_NORMAL;
+    m.vExtraPayload.clear();
+    CHECK(!ViolatesClosedTreasuryGate(CTransaction{m}));
+    m.vout.emplace_back(COIN, TreasuryScript());
+    CHECK(ViolatesClosedTreasuryGate(CTransaction{m}));
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
