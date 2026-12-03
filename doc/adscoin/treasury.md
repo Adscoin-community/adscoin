@@ -50,6 +50,14 @@ The resolver obtains the historical ancestor of the supplied candidate parent, l
 
 TreasuryDb reserves versioned proposal, undo and tip keys in EvoDB. Initialization requires a separately validated activation parent. Connect checks the stored parent tip and records one prior value per changed proposal before staging the new records, undo and tip in the existing EvoDB block transaction. Disconnect checks the expected tip and parent, restores the prior values or erases newly registered records, and stages the restored tip. The caller must hold the normal block validation synchronization and roll back the entire transaction on failure. This adapter is not called by ConnectBlock or DisconnectBlock yet; restart, snapshot promotion, reindex, atomicity and corruption tests remain required. It does not authorize a spend or enable issuance.
 
+## Candidate-parent spend verification
+
+The offline spend adapter combines approved proposal matching, candidate UTXO facts, dedicated mined quorum resolution and Basic BLS signature verification. Input amounts are read from the supplied coins view. Missing, spent, non-treasury, same-height or immature coinbase inputs fail; duplicate inputs and monetary overflow fail; outputs must conserve value minus the exact authorized fee. Ordinary input mixing is prohibited.
+
+The provisional quorum rule selects the latest non-null mined Treasury type 25 commitment as of the authorization epoch, not any quorum nominated by the signer. Both the base and mining carrier must be ancestors of the epoch on the candidate parent branch. The carrier must lie in the profile's 25..45-block mining window, with a Basic non-indexed commitment and at least 22 signers and valid members. Authorization lifetime is at most 60 blocks and base age at the epoch at most 120 blocks. These parameters require review and boundary tests. Missing/unreadable indexed data must be treated as local-state failure; snapshot completeness and index semantics remain integration gates.
+
+The helpers do not write UTXOs or proposal state, bypass scripts, register/activate the Treasury quorum or admit transaction types. Value-check test source covers maturity, ownership, missing inputs, fee and value mutations and duplicate inputs. The complete branch resolver needs real mined-commitment/reorg tests.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
