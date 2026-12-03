@@ -849,6 +849,11 @@ QuorumMembers GetAllQuorumMembers(Consensus::LLMQType llmqType, const UtilParame
     }
 
     LOCK(cs_members);
+    // Bootstrap must not create an undersized AdsCoin quorum.
+    if (Consensus::IsAdsCoinQuorum(llmqType) &&
+        quorumMembers.size() != static_cast<size_t>(llmq_params.size)) {
+        quorumMembers.clear();
+    }
     mapQuorumMembers.insert(llmqType, util_params.m_base_index->GetBlockHash(), quorumMembers);
     return quorumMembers;
 }
