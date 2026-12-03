@@ -3,7 +3,8 @@
 - [x] Confirm Dash fork baseline and inspect header serialization.
 - [x] Pin RinHash revision and implement opt-in CPU adapter and upstream-vector test source.
 - [ ] Execute adapter build/tests on supported platforms; compare native and external-oracle builds, sanitizer runs and endian vectors.
-- [ ] Add deterministic offline genesis generator and freeze unique genesis/network parameters; remove inherited trust anchors and seeds.
+- [x] Implement deterministic offline genesis generator and target boundary test source.
+- [ ] Build/run genesis tool; verify and freeze unique genesis/network parameters; remove inherited trust anchors and seeds.
 - [ ] Switch block hash and all mining/validation paths atomically with independent genesis. Audit all X11 call sites and external mining tools.
 - [ ] Implement 60-second difficulty rules and 250 ADS / 2M-block subsidy schedule, treasury, masternode split and money-range checks.
 - [ ] Rework activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral.
