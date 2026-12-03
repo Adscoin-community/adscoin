@@ -24,6 +24,14 @@ AuthorizationHash uses SHA256d of the CompactSize-prefixed domain string AdsCoin
 
 Reserved dedicated quorum type 25 (25 members, 22 valid participants for DKG commitment, 19 threshold shares); this profile is not registered or activated yet. It is separate from ChainLocks and InstantSend. The minimum population and governance approval rules are provisional until adversarial tests.
 
+## Draft proposal and vote model
+
+The proposal commits to its nonce, description hash, snapshot height, voting end height, execution expiry, fee ceiling and ordered payout vector. Its ID is domain-separated by the network genesis. Payouts are limited to 128 positive, spendable, non-treasury outputs. Execution must match that exact vector followed by at most one positive treasury change output. Fees cannot exceed the approved ceiling.
+
+A vote commits to proposal ID, voter ProTx hash, snapshot block hash and a binary choice. Its signature is excluded from the signing digest. The provisional approval threshold is ceil(2N/3) of the entire eligible snapshot (minimum 25), not merely those voting. Eligibility, uniqueness and signature validation must precede counting. Vote replacement and registration cutoffs still require consensus implementation; no on-chain proposal or vote is accepted yet.
+
+A standalone treasury test target covers payload serialization, digest mutation, network separation, metadata boundaries, payout matching, duplicate inputs and approval thresholds. It has not been executed.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
