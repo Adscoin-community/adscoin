@@ -3,6 +3,7 @@
 #include <adscoin/treasury_payload.h>
 #include <adscoin/treasury_crypto.h>
 #include <adscoin/treasury_state.h>
+#include <adscoin/treasury_value.h>
 #include <streams.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 int main()
@@ -146,6 +147,31 @@ int main()
     CHECK(governance.Find(a.proposal_id)->votes.empty());
     governance.Undo(*registration);
     CHECK(!governance.Find(a.proposal_id));
+    // Value conservation uses coin facts, never amounts supplied by the spender.
+    const CTransaction spend{m};
+    const auto good_coin = [&](const COutPoint&) -> std::optional<TreasuryCoinFacts> {
+        return TreasuryCoinFacts{CTxOut{COIN + a.fee, TreasuryScript()}, 1, true};
+    };
+    CHECK(CheckTreasuryValue(spend, a, 121, good_coin));
+    const auto immature = [&](const COutPoint&) -> std::optional<TreasuryCoinFacts> {
+        return TreasuryCoinFacts{CTxOut{COIN + a.fee, TreasuryScript()}, 22, true};
+    };
+    CHECK(!CheckTreasuryValue(spend, a, 121, immature));
+    const auto ordinary = [&](const COutPoint&) -> std::optional<TreasuryCoinFacts> {
+        return TreasuryCoinFacts{CTxOut{COIN + a.fee, CScript{} << OP_TRUE}, 1, true};
+    };
+    CHECK(!CheckTreasuryValue(spend, a, 121, ordinary));
+    CHECK(!CheckTreasuryValue(spend, a, 121, [](const COutPoint&) -> std::optional<TreasuryCoinFacts> {
+        return std::nullopt;
+    }));
+    auto bad_fee = a;
+    ++bad_fee.fee;
+    CHECK(!CheckTreasuryValue(spend, bad_fee, 121, good_coin));
+    m.vout[0].nValue++;
+    CHECK(!CheckTreasuryValue(CTransaction{m}, a, 121, good_coin));
+    m.vout = p.payouts;
+    m.vin.push_back(m.vin.front());
+    CHECK(!CheckTreasuryValue(CTransaction{m}, a, 121, good_coin));
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
