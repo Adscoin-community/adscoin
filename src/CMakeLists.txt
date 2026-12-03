@@ -83,8 +83,14 @@ set_target_properties(secp256k1 PROPERTIES
 )
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Stable, backwards-compatible consensus functionality.
+# AdsCoin consensus requires the pinned RinHash implementation.
+include(${PROJECT_SOURCE_DIR}/cmake/rinhash.cmake)
+
+# Consensus functionality.
 set(consensus_sources
+  adscoin/rinhash_header.cpp
+  adscoin/genesis.cpp
+  adscoin/network_identity.cpp
   arith_uint256.cpp
   bls/bls.cpp
   bls/legacy.cpp
@@ -108,28 +114,26 @@ target_link_libraries(bitcoin_consensus
   PRIVATE
     core_interface
     bitcoin_crypto
+    rinhash
     blst
     secp256k1
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
 )
 
-# AdsCoin development integration; inherited consensus is not changed.
+# Optional offline tools; RinHash itself is always required.
 option(ADSCOIN_ENABLE_RINHASH_ADAPTER "Build the development RinHash header adapter and vector test." OFF)
 if(ADSCOIN_ENABLE_RINHASH_ADAPTER)
-  include(${PROJECT_SOURCE_DIR}/cmake/rinhash.cmake)
-  add_library(adscoin_rinhash_adapter STATIC adscoin/rinhash_header.cpp adscoin/genesis.cpp adscoin/network_identity.cpp)
-  target_link_libraries(adscoin_rinhash_adapter PRIVATE core_interface rinhash)
   add_executable(adscoin-genesis adscoin/genesis_tool.cpp)
   target_link_libraries(adscoin-genesis PRIVATE
-    core_interface adscoin_rinhash_adapter bitcoin_consensus bitcoin_util)
+    core_interface bitcoin_consensus bitcoin_util)
   if(BUILD_TESTS)
     add_executable(adscoin_genesis_test adscoin/genesis_test.cpp)
     target_link_libraries(adscoin_genesis_test PRIVATE
-      core_interface adscoin_rinhash_adapter bitcoin_consensus bitcoin_util)
+      core_interface bitcoin_consensus bitcoin_util)
     add_test(NAME adscoin_genesis COMMAND adscoin_genesis_test)
     add_executable(adscoin_rinhash_header_test adscoin/rinhash_header_test.cpp)
     target_link_libraries(adscoin_rinhash_header_test PRIVATE
-      core_interface adscoin_rinhash_adapter bitcoin_consensus bitcoin_util)
+      core_interface bitcoin_consensus bitcoin_util)
     add_test(NAME adscoin_rinhash_header COMMAND adscoin_rinhash_header_test)
   endif()
 endif()
@@ -155,6 +159,7 @@ if(BUILD_CONSENSUS_LIB)
   )
   target_link_libraries(dashconsensus
     PRIVATE
+      rinhash
       core_interface
       blst
       secp256k1
