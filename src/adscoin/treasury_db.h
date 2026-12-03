@@ -41,6 +41,11 @@ public:
         if (db.Exists(key)) throw EvoDbInconsistencyError("Unreadable treasury proposal");
         return false;
     }
+    [[nodiscard]] bool IsAtTip(const uint256& expected) const
+    {
+        uint256 tip;
+        return !expected.IsNull() && db.Read(TipKey(), tip) && tip == expected;
+    }
     // Initialize only at a separately validated activation parent.
     bool Initialize(const uint256& parent)
     {
