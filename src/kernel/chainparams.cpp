@@ -253,6 +253,7 @@ public:
         // long living quorum params
         AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_IS_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_TREASURY_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
@@ -408,6 +409,7 @@ public:
         // long living quorum params
         AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_IS_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_TREASURY_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
