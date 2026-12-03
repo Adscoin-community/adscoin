@@ -3,6 +3,7 @@
 #ifndef ADSCOIN_TREASURY_H
 #define ADSCOIN_TREASURY_H
 #include <adscoin/subsidy.h>
+#include <consensus/params.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <vector>
@@ -38,6 +39,14 @@ inline bool IsTreasuryTransaction(const CTransaction& tx)
 inline bool ViolatesClosedTreasuryGate(const CTransaction& tx)
 {
     return IsTreasuryTransaction(tx) || HasTreasuryOutput(tx);
+}
+// The height policy is defined independently of implementation readiness.
+// Do not use it to bypass the closed gate until all validation paths agree.
+inline constexpr bool TreasuryScheduledAt(int64_t height, const Consensus::Params& params)
+{
+    return height > 0 && params.adscoinTreasuryHeight > 0 &&
+           params.adscoinTreasuryHeight != std::numeric_limits<int>::max() &&
+           height >= params.adscoinTreasuryHeight;
 }
 // No minting or retrospective accumulation while the spend gate is closed.
 inline constexpr CAmount TreasuryIssuance(int64_t /*height*/) { return 0; }
