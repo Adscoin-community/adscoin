@@ -24,7 +24,8 @@
 - [x] Reject recovered signatures from unrelated quorum types at ChainLocks and InstantSend callback boundaries.
 - [x] Fix public-network spork policy and reject administrative spork keys/messages/cache; preserve private-network test overrides.
 - [x] Define separate nonrotating InstantSend quorum type 24 and configure main/test; use full-membership rule.
-- [ ] Verify nonrotating InstantSend cycle hash, active-quorum selection, deployment gates, replay and reorg behavior; audit fixed spork policy and remaining legacy paths.
+- [x] Bind nonrotating InstantSend cycle hash to signing quorum; require active-chain ancestry, recent height and active quorum before accepting new locks; avoid legacy retry for AdsCoin profiles; allow private-network startup without a spork key/address.
+- [ ] Test nonrotating InstantSend deterministic signer selection, deployment gates, delayed delivery, replay and reorg behavior; audit fixed spork policy and remaining legacy paths. Historical already accepted locks must retain their existing lifecycle.
 - [ ] Verify DKG null commitment behavior, quorum cache and type dispatch, ChainLocks signing/verification, InstantSend rotation and legacy type assumptions; implement deterministic growth transitions and spork-independent activation. Larger profiles remain inactive; existing Dash quorums remain registered for dependent code. Node startup stays disabled.
 - [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
 - [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
