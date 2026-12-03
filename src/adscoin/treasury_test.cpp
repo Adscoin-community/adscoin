@@ -3,6 +3,7 @@
 #include <adscoin/treasury_payload.h>
 #include <adscoin/treasury_crypto.h>
 #include <adscoin/treasury_state.h>
+#include <adscoin/treasury_overlay.h>
 #include <adscoin/treasury_value.h>
 #include <streams.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
@@ -172,6 +173,35 @@ int main()
     m.vout = p.payouts;
     m.vin.push_back(m.vin.front());
     CHECK(!CheckTreasuryValue(CTransaction{m}, a, 121, good_coin));
+    TreasuryOverlay overlay([](const uint256&) -> std::optional<TreasuryProposalState> {
+        return std::nullopt;
+    });
+    CHECK(overlay.Register(genesis, p, electorate, 61));
+    CHECK(!overlay.Register(genesis, p, electorate, 62));
+    for (uint8_t i = 1; i <= 17; ++i) {
+        v.voter_protx_hash = uint256{i};
+        v.approve = 1;
+        v.signature = key.Sign(v.SigningHash(genesis)).ToBytes(BLSScheme::Basic);
+        CHECK(overlay.Vote(genesis, v, electorate, 100));
+        CHECK(!overlay.Vote(genesis, v, electorate, 100));
+    }
+    CHECK(overlay.Changes().size() == 1);
+    CHECK(overlay.Read(a.proposal_id)->Approved(121));
+    m.vin.resize(1);
+    m.vout = p.payouts;
+    const CTransaction overlay_spend{m};
+    CHECK(!overlay.Execute(genesis, a, overlay_spend, 121,
+        [](const TreasuryProposalState&, const CTransaction&) { return false; }));
+    CHECK(overlay.Read(a.proposal_id)->executed_height == 0);
+    // Stub successful external verification only for transition testing.
+    CHECK(overlay.Execute(genesis, a, overlay_spend, 121,
+        [](const TreasuryProposalState&, const CTransaction&) { return true; }));
+    CHECK(!overlay.Execute(genesis, a, overlay_spend, 121,
+        [](const TreasuryProposalState&, const CTransaction&) { return true; }));
+    CHECK(overlay.Changes().at(a.proposal_id).executed_height == 121);
+    TreasuryOverlay next([&](const uint256& id) { return overlay.Read(id); });
+    CHECK(next.Read(a.proposal_id)->executed_height == 121);
+    CHECK(next.Changes().empty());
     CHECK(TreasuryIssuance(1) == 0);
     return 0;
 }
