@@ -40,7 +40,10 @@ public:
     [[nodiscard]] bool Process(const CTransaction& tx, const CCoinsViewCache& view)
     {
         if (failed || staged || parent.nHeight < 0) return false;
-        if (!db.IsAtTip(parent.GetBlockHash())) { failed = true; return false; }
+        if (!db.IsAtTip(parent.GetBlockHash())) {
+            failed = true;
+            throw EvoDbInconsistencyError("Treasury database does not match candidate parent");
+        }
         const auto height = static_cast<uint32_t>(parent.nHeight) + 1;
         bool ok = false;
         switch (tx.nType) {
@@ -83,7 +86,10 @@ public:
     {
         if (failed || staged) return false;
         staged = db.Connect(parent.GetBlockHash(), block_hash, overlay.Changes());
-        if (!staged) failed = true;
+        if (!staged) {
+            failed = true;
+            throw EvoDbInconsistencyError("Unable to stage treasury block state");
+        }
         return staged;
     }
 };
