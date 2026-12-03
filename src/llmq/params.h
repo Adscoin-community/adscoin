@@ -24,6 +24,7 @@ enum class LLMQType : uint8_t {
     ADSCOIN_50_76 = 22,
     ADSCOIN_100_75 = 23,
     ADSCOIN_IS_10_70 = 24,
+    ADSCOIN_TREASURY_25_76 = 25,
 
     LLMQ_50_60 = 1,  // 50 members, 30 (60%) threshold, one per hour
     LLMQ_400_60 = 2, // 400 members, 240 (60%) threshold, one every 12 hours
@@ -141,7 +142,7 @@ static_assert(std::is_trivially_copyable_v<Consensus::LLMQParams>, "LLMQParams i
 static_assert(std::is_trivially_assignable_v<Consensus::LLMQParams, Consensus::LLMQParams>, "LLMQParams is not trivially assignable");
 
 
-static constexpr std::array<LLMQParams, 19> available_llmqs = {
+static constexpr std::array<LLMQParams, 20> available_llmqs = {
 
     /**
      * llmq_test
@@ -599,6 +600,23 @@ static constexpr std::array<LLMQParams, 19> available_llmqs = {
         .keepOldKeys = 48,
         .recoveryMembers = 5,
     },
+    LLMQParams{
+        .type = LLMQType::ADSCOIN_TREASURY_25_76,
+        .name = "adscoin_treasury_25_76",
+        .useRotation = false,
+        .size = 25,
+        .minSize = 22,
+        .threshold = 19,
+        .dkgInterval = 60,
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25,
+        .dkgMiningWindowEnd = 45,
+        .dkgBadVotesThreshold = 22,
+        .signingActiveQuorumCount = 24,
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 13,
+    },
 }; // available_llmqs
 
 // Full configured membership is required for initial quorum selection;
@@ -606,7 +624,7 @@ static constexpr std::array<LLMQParams, 19> available_llmqs = {
 constexpr bool IsAdsCoinQuorum(LLMQType type)
 {
     return type == LLMQType::ADSCOIN_10_70 || type == LLMQType::ADSCOIN_25_76 ||
-           type == LLMQType::ADSCOIN_50_76 || type == LLMQType::ADSCOIN_100_75 || type == LLMQType::ADSCOIN_IS_10_70;
+           type == LLMQType::ADSCOIN_50_76 || type == LLMQType::ADSCOIN_100_75 || type == LLMQType::ADSCOIN_IS_10_70 || type == LLMQType::ADSCOIN_TREASURY_25_76;
 }
 constexpr bool ValidAdsCoinQuorum(const LLMQParams& p)
 {
