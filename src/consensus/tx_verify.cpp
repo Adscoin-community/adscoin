@@ -4,6 +4,7 @@
 
 #include <consensus/tx_verify.h>
 
+#include <adscoin/treasury.h>
 #include <chain.h>
 #include <coins.h>
 #include <consensus/consensus.h>
@@ -139,6 +140,9 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
     {
         const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
         assert(!coin.IsSpent());
+        if (adscoin::IsTreasuryScript(coin.out.scriptPubKey)) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-spend-disabled");
+        }
         const CTxOut &prevout = coin.out;
         if (prevout.scriptPubKey.IsPayToScriptHash())
             nSigOps += prevout.scriptPubKey.GetSigOpCount(tx.vin[i].scriptSig);
