@@ -1768,17 +1768,23 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     assert(!node.mn_sync);
     node.mn_sync = std::make_unique<CMasternodeSync>(std::make_unique<NodeSyncNotifierImpl>(*node.connman, *node.netfulfilledman));
 
-    const std::string spork_address{args.GetArg("-sporkaddr", chainparams.SporkAddress())};
-    if (args.GetArgs("-sporkaddr").size() > 1) {
-        InitWarning(strprintf(_("More than one spork address is provided. Using %s."), spork_address));
-    }
-    if (!node.sporkman->SetSporkAddress(spork_address)) {
-        return InitError(_("Invalid spork address specified with -sporkaddr"));
-    }
-
-    if (args.IsArgSet("-sporkkey")) { // spork priv key
-        if (!node.sporkman->SetPrivKey(args.GetArg("-sporkkey", ""))) {
-            return InitError(_("Unable to sign spork message, wrong key?"));
+    if (chainparams.GetChainType() == ChainType::MAIN || chainparams.GetChainType() == ChainType::TESTNET) {
+        if (args.IsArgSet("-sporkaddr") || args.IsArgSet("-sporkkey")) {
+            return InitError(Untranslated("AdsCoin public networks do not accept spork authorities"));
+        }
+    } else {
+        const std::string spork_address{args.GetArg("-sporkaddr", chainparams.SporkAddress())};
+        if (args.GetArgs("-sporkaddr").size() > 1) {
+            InitWarning(strprintf(_("More than one spork address is provided. Using %s."), spork_address));
+        }
+        if (!node.sporkman->SetSporkAddress(spork_address)) {
+            return InitError(_("Invalid spork address specified with -sporkaddr"));
+        }
+    
+        if (args.IsArgSet("-sporkkey")) { // spork priv key
+            if (!node.sporkman->SetPrivKey(args.GetArg("-sporkkey", ""))) {
+                return InitError(_("Unable to sign spork message, wrong key?"));
+            }
         }
     }
 
