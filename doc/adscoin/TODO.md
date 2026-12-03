@@ -4,7 +4,10 @@
 - [x] Pin RinHash revision and implement opt-in CPU adapter and upstream-vector test source.
 - [ ] Execute adapter build/tests on supported platforms; compare native and external-oracle builds, sanitizer runs and endian vectors.
 - [x] Implement deterministic offline genesis generator and target boundary test source.
-- [ ] Build/run genesis tool; verify and freeze unique genesis/network parameters; remove inherited trust anchors and seeds.
+- [x] Operator built and mined all four genesis candidates; supplied hashes pass numeric compact-target checks.
+- [x] Record fixed genesis constants and candidate network identities; implement full recomputation test.
+- [ ] Execute fixed genesis regression test and independent oracle comparison; remove inherited trust anchors and seeds; activate network identity in Core.
+- [ ] Verify DNS seeder with reachable AdsCoin nodes; deploy seed.ads.rin.vc after chain activation.
 - [ ] Switch block hash and all mining/validation paths atomically with independent genesis. Audit all X11 call sites and external mining tools.
 - [ ] Implement 60-second difficulty rules and 250 ADS / 2M-block subsidy schedule, treasury, masternode split and money-range checks.
 - [ ] Rework activation heights, LLMQ bootstrap, ChainLocks and InstantSend thresholds, governance and collateral.
