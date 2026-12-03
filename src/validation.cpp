@@ -6764,7 +6764,8 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         // Only explicitly configured networks recognize these profiles.
         // Larger profiles are registered for future activation, not selected yet.
         return GetParams().GetLLMQ(llmqType).has_value() &&
-               llmqType == GetConsensus().llmqTypeChainLocks &&
+               (llmqType == GetConsensus().llmqTypeChainLocks ||
+                llmqType == GetConsensus().llmqTypeDIP0024InstantSend) &&
                DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
     }
 
