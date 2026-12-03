@@ -27,6 +27,18 @@ inline bool HasTreasuryOutput(const CTransaction& tx)
     }
     return false;
 }
+// One closed-gate predicate for all admission/replay paths. Activation must
+// replace this with explicit height-based consensus rules, not a runtime flag.
+inline bool IsTreasuryTransaction(const CTransaction& tx)
+{
+    return tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND ||
+           tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL ||
+           tx.nType == TRANSACTION_ADSCOIN_TREASURY_VOTE;
+}
+inline bool ViolatesClosedTreasuryGate(const CTransaction& tx)
+{
+    return IsTreasuryTransaction(tx) || HasTreasuryOutput(tx);
+}
 // No minting or retrospective accumulation while the spend gate is closed.
 inline constexpr CAmount TreasuryIssuance(int64_t /*height*/) { return 0; }
 }
