@@ -8,13 +8,21 @@ Treasury issuance is zero until the complete funding and spending rules are impl
 
 - Treasury allocation: floor(total scheduled subsidy / 10), once per post-genesis block after explicit consensus activation. No fee share and no extra budget inflation.
 - Exact reserved script, version 1; recognize it by byte equality. After activation only coinbase and authorized treasury change outputs may use it. Require exactly one allocation output of the scheduled amount when nonzero.
-- Native treasury spend transaction type, to be assigned after special transaction registry review. No ordinary transaction may consume reserved outputs.
+- Native treasury spend transaction type 32, reserved and explicitly rejected pending activation. No ordinary transaction may consume reserved outputs.
 - Authorization must commit to network genesis, protocol version, proposal ID, authorization epoch, expiry height, every input outpoint and sequence, every output script and value, fees and locktime. The authorization field itself is excluded from its canonical digest.
 - Governance approval is distinct from threshold signature authentication. Use deterministic eligible Masternode snapshots and on-chain proposal approvals, then a dedicated governance quorum certificate; ChainLocks and InstantSend keys do not authorize treasury spends.
 - Require positive matured treasury inputs, no mixed ordinary inputs, bounded fees, exact output conservation, unique proposal execution, and at most one treasury change output. No issuance through withdrawal. Canonical order and serialization must be specified before activation.
 - A quorum must have a non-null mined commitment on the candidate parent chain, satisfy the dedicated type and authorization epoch, and be inside its permitted signing interval. Validation must not consult wall time, mutable spork messages or a different active tip.
 - Proposal execution and authorization state must connect/disconnect atomically with UTXO updates. Reorgs must restore consumed proposal IDs. Mempool admission uses the same rules against the next-block state.
 - Fail closed on unavailable governance history. Keep PoW mining independent of governance quorum availability; treasury remains locked during quorum outages.
+
+## Reserved authorization format v1
+
+Payload: version u8, proposal ID 32 bytes, epoch height u32, expiry height u32, quorum hash 32 bytes, explicit fee i64, signature 96 bytes. Total 177 bytes with standard little-endian integral serialization. Signature bytes are not yet interpreted or verified.
+
+AuthorizationHash uses SHA256d of the CompactSize-prefixed domain string AdsCoin/Treasury/Authorization/v1, genesis hash, all payload fields except signature, transaction version i16, type u16, CompactSize input count, ordered outpoints and sequences, serialized output vector and locktime u32. Empty scriptSig and unique non-null inputs are mandatory; explicit fee must match the UTXO-derived fee. Neither the raw extra payload nor txid is signed, avoiding a circular signature dependency.
+
+Reserved dedicated quorum type 25 (25 members, 22 valid participants for DKG commitment, 19 threshold shares); this profile is not registered or activated yet. It is separate from ChainLocks and InstantSend. The minimum population and governance approval rules are provisional until adversarial tests.
 
 ## Required tests before funding
 
