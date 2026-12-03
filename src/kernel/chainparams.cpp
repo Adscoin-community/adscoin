@@ -252,6 +252,7 @@ public:
 
         // long living quorum params
         AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_IS_10_70);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
@@ -261,7 +262,7 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_400_85);
         AddLLMQ(Consensus::LLMQType::LLMQ_100_67);
         consensus.llmqTypeChainLocks = Consensus::LLMQType::ADSCOIN_10_70;
-        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
+        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::ADSCOIN_IS_10_70;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_100_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_400_85;
 
@@ -406,6 +407,7 @@ public:
 
         // long living quorum params
         AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_IS_10_70);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_25_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_50_76);
         AddLLMQ(Consensus::LLMQType::ADSCOIN_100_75);
@@ -416,7 +418,7 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_100_67);
         AddLLMQ(Consensus::LLMQType::LLMQ_25_67);
         consensus.llmqTypeChainLocks = Consensus::LLMQType::ADSCOIN_10_70;
-        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
+        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::ADSCOIN_IS_10_70;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_25_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_50_60;
 
