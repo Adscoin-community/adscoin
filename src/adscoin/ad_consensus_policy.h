@@ -33,7 +33,7 @@ inline std::optional<AdDispatchPolicy> BuildAdConsensusPolicy(
     if (!policy.epochs.Valid() || !policy.liability.Valid(policy.epochs) ||
         policy.min_verifier_age == 0 || policy.max_events == 0 ||
         policy.max_events > AdSettlement::MAX_EVENTS ||
-        AdSettlement::HEADER_SIZE + 3 + uint64_t{policy.max_events} * 330 > MAX_TX_EXTRA_PAYLOAD || policy.max_bids == 0 ||
+        AdSettlement::HEADER_SIZE + AdSettlement::BFT_EXTRA_SIZE + 3 + uint64_t{policy.max_events} * 330 > MAX_TX_EXTRA_PAYLOAD || policy.max_bids == 0 ||
         policy.max_bids > AdAwardPayload::MAX_BIDS ||
         2048 + uint64_t{policy.max_bids} * 300 > MAX_TX_EXTRA_PAYLOAD ||
         policy.max_campaign_blocks <= policy.epochs.award_lifetime ||
