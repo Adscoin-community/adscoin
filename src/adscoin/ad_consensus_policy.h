@@ -13,8 +13,8 @@ inline bool AdvertisingScheduledAt(int64_t height, const Consensus::Params& p)
         height >= p.adscoinAdvertisingHeight;
 }
 
-// Construct only the objective chain rules. Campaign/placement authorization
-// still requires authenticated terms; absent authorization remains fail closed.
+// Derive objective rules from chain parameters; award authorization is
+// verified against the committed terms carried by the transaction.
 inline std::optional<AdDispatchPolicy> BuildAdConsensusPolicy(
     const Consensus::Params& p, const CBlockIndex& parent)
 {
@@ -43,17 +43,10 @@ inline std::optional<AdDispatchPolicy> BuildAdConsensusPolicy(
     const auto median = parent.GetMedianTimePast();
     if (median < 0 || uint64_t{static_cast<uint64_t>(median)} >
         std::numeric_limits<uint64_t>::max()/1000) return std::nullopt;
-    const uint64_t now = static_cast<uint64_t>(median)*1000;
-    const uint64_t skew = p.adscoinAdMaxClockSkewMs;
-    const uint64_t auction = p.adscoinAdMaxAuctionMs;
-    const uint64_t delivery = p.adscoinAdMaxDeliveryMs;
-    policy.valid_opportunity = [now,skew,auction,delivery](const AdOpportunity& request) {
-        if (!request.ValidShape() || request.closes_ms-request.opens_ms > auction ||
-            request.delivery_end_ms-request.closes_ms > delivery) return false;
-        // MTP is deterministic across nodes. Do not read wall-clock time.
-        return request.closes_ms <= now ? now-request.closes_ms <= skew :
-            request.closes_ms-now <= skew;
-    };
+    policy.median_ms = static_cast<uint64_t>(median)*1000;
+    policy.max_clock_skew_ms = p.adscoinAdMaxClockSkewMs;
+    policy.max_auction_ms = p.adscoinAdMaxAuctionMs;
+    policy.max_delivery_ms = p.adscoinAdMaxDeliveryMs;
     return policy;
 }
 }
