@@ -7517,11 +7517,14 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         node.IsFeelerConn() || node.IsAddrFetchConn() || RejectIncomingTxs(node) ||
         m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
     const auto now = std::chrono::steady_clock::now();
-    // Small evidence messages have an independent paced cursor, so a busy
-    // PoAD queue cannot delay a penalty report until its challenge expires.
+    // Small evidence messages have an independent paced cursor. Replay a
+    // bounded batch below the receiver's per-peer message limit, leaving
+    // room for live evidence and the other advertising message classes.
     if (now >= peer.m_ad_evidence_next) {
         peer.m_ad_evidence_next = now + std::chrono::seconds{5};
-        std::optional<adscoin::AdEquivocationProof> evidence;
+        static constexpr size_t MAX_EVIDENCE_REPLAY_BATCH{8};
+        std::vector<std::pair<uint256, adscoin::AdEquivocationProof>> evidence;
+        bool exhausted{false};
         {
             LOCK(cs_main);
             const auto* tip = m_chainman.ActiveChain().Tip();
@@ -7534,20 +7537,30 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
                         auto it = peer.m_ad_evidence_cursor
                             ? m_ad_equivocation.upper_bound(*peer.m_ad_evidence_cursor)
                             : m_ad_equivocation.begin();
-                        if (it != m_ad_equivocation.end()) evidence = it->second;
-                        else {
-                            peer.m_ad_evidence_cursor.reset();
-                            peer.m_ad_evidence_next = now + std::chrono::seconds{30};
+                        for (; it != m_ad_equivocation.end() &&
+                            evidence.size() < MAX_EVIDENCE_REPLAY_BATCH; ++it) {
+                            evidence.emplace_back(it->first, it->second);
                         }
+                        exhausted = it == m_ad_equivocation.end();
                     }
                 } catch (const EvoDbInconsistencyError& e) {
                     LogPrint(BCLog::NET, "Advertising evidence replay unavailable: %s\n", e.what());
                 }
             }
         }
-        if (evidence && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*evidence))) {
-            MakeAndPushMessage(node, NetMsgType::ADEQUIVOCATION, *evidence);
-            peer.m_ad_evidence_cursor = evidence->Id(m_chainparams.GetConsensus().hashGenesisBlock);
+        // Advance only after enqueueing each proof. A paused connection or
+        // exhausted global outbound budget must not skip unsent evidence.
+        size_t sent{0};
+        for (const auto& [id, proof] : evidence) {
+            if (node.fPauseSend || node.fDisconnect ||
+                !m_ad_peer_cache.AdmitOutbound(GetSerializeSize(proof))) break;
+            MakeAndPushMessage(node, NetMsgType::ADEQUIVOCATION, proof);
+            peer.m_ad_evidence_cursor = id;
+            ++sent;
+        }
+        if (exhausted && sent == evidence.size()) {
+            peer.m_ad_evidence_cursor.reset();
+            peer.m_ad_evidence_next = now + std::chrono::seconds{30};
         }
     }
     if (now >= peer.m_ad_view_next) {
