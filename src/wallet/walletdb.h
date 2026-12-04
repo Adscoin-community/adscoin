@@ -257,6 +257,25 @@ public:
         return TxnCommit();
     }
 
+    // Round state is updated atomically under cs_wallet. A missing record
+    // is distinguishable from an unreadable existing record.
+    template <typename State, typename Transition>
+    bool UpdateAdPoADRound(const uint256& slot, Transition&& transition)
+    {
+        if (slot.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        State state;
+        const bool exists = m_batch->Exists(key);
+        if (exists && (!m_batch->Read(key, state) || !state.ValidShape())) return false;
+        if (!transition(state) || !state.ValidShape()) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, state, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     // Call under cs_wallet. The lifetime reservation is keyed by genesis,
     // not the wallet filename, and moves with the wallet database.
     bool HasAdSettlementBudget(const uint256& genesis)
