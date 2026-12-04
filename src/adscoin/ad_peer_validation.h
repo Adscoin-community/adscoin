@@ -62,15 +62,21 @@ public:
         const auto tip = parent.GetBlockHash();
         return campaigns.IsAtTip(tip) && nodes.IsAtTip(tip) && reservations.IsAtTip(tip);
     }
-    [[nodiscard]] bool Verify(const AdPeerRequest& p) const {
-        if (!Request(p, false)) return false;
+    [[nodiscard]] bool Revalidate(const AdPeerRequest& p) const {
+        if (!Request(p, now >= p.opportunity.closes_ms)) return false;
         const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
         return snapshot && Eligible(p.opportunity, *snapshot);
     }
-    [[nodiscard]] bool Verify(const AdPeerBid& p) const {
-        if (!Verify(p.request)) return false;
+    [[nodiscard]] bool Revalidate(const AdPeerBid& p) const {
+        if (!Revalidate(p.request)) return false;
         const auto campaign = campaigns.Read(p.bid.campaign_id);
         return campaign && p.Verify(genesis, *campaign) && Budget(*campaign, p.bid);
+    }
+    [[nodiscard]] bool Verify(const AdPeerRequest& p) const {
+        return now < p.opportunity.closes_ms && Revalidate(p);
+    }
+    [[nodiscard]] bool Verify(const AdPeerBid& p) const {
+        return now < p.request.opportunity.closes_ms && Revalidate(p);
     }
     [[nodiscard]] bool Verify(const AdAwardPayload& p) const {
         if (!p.ValidShape() || p.bids.size() > policy.max_bids ||
