@@ -726,8 +726,8 @@ RPCHelpMan getadvertisingresolutioncertificate()
 RPCHelpMan publishadvertisingdelegation()
 {
     return RPCHelpMan{"publishadvertisingdelegation",
-        "Publish a jointly signed delivery delegation proposal. Does not activate replacement settlement rights.",
-        {{"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Complete delegation certificate"}},
+        "Publish a partially or jointly signed delivery delegation proposal. Does not activate replacement settlement rights.",
+        {{"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delegation with at least one valid party signature"}},
         RPCResult{RPCResult::Type::BOOL, "", "Accepted by local proposal pool"},
         RPCExamples{""},
         [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
@@ -757,7 +757,10 @@ RPCHelpMan listadvertisingdelegations()
             {RPCResult::Type::ARR, "proposals", "Locally authenticated proposals", {{RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "commitment", "Delegation commitment"},
                 {RPCResult::Type::STR_HEX, "replacement", "Replacement node"},
-                {RPCResult::Type::STR_HEX, "payload", "Signed certificate"}
+                {RPCResult::Type::BOOL, "advertiser_signed", "Advertiser signature present"},
+                {RPCResult::Type::BOOL, "publisher_signed", "Publisher signature present"},
+                {RPCResult::Type::BOOL, "complete", "Both signatures present in authenticated proposal"},
+                {RPCResult::Type::STR_HEX, "payload", "Partial or complete signed certificate"}
             }}}}
         }},
         RPCExamples{""},
@@ -798,6 +801,12 @@ RPCHelpMan listadvertisingdelegations()
                 UniValue entry{UniValue::VOBJ};
                 entry.pushKV("commitment", delegation.Commitment(genesis).GetHex());
                 entry.pushKV("replacement", delegation.replacement.GetHex());
+                const std::array<uint8_t, 65> empty{};
+                const bool advertiser = delegation.advertiser_signature != empty;
+                const bool publisher = delegation.publisher_signature != empty;
+                entry.pushKV("advertiser_signed", advertiser);
+                entry.pushKV("publisher_signed", publisher);
+                entry.pushKV("complete", advertiser && publisher);
                 entry.pushKV("payload", HexStr(raw));
                 entries.push_back(entry);
             }
