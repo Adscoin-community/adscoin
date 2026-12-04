@@ -94,6 +94,61 @@ class AdReservationDb {
         }
         if (hashes != prior) db.Write(BudgetHashKey(), hashes);
     }
+    // Apply the changed records to authenticated campaign aggregates.
+    // Remove old contributions before adding new ones to avoid transient
+    // overflow when multiple awards for the same campaign change together.
+    bool ApplyBudgetDelta(const uint256& tip, const AdReservationRecords& removed,
+                          const AdReservationRecords& added,
+                          const AdReservedBudget* candidate = nullptr,
+                          bool require_empty = false) {
+        auto hashes = ReadBudgetHashes();
+        const auto original = hashes;
+        CampaignBudgets updates;
+        const auto load = [&](const uint256& campaign) -> CampaignBudget& {
+            auto it = updates.find(campaign);
+            if (it != updates.end()) return it->second;
+            auto [total, awards] = ReadCampaignBudget(tip, campaign);
+            return updates.emplace(campaign, CampaignBudget{total, std::move(awards)}).first->second;
+        };
+        for (const auto& [id, record] : removed) {
+            auto& budget = load(record.campaign);
+            const auto amount = record.Outstanding();
+            if (amount == 0) {
+                if (budget.awards.count(id)) return false;
+                continue;
+            }
+            if (budget.total < amount || budget.awards.erase(id) != 1) return false;
+            budget.total -= amount;
+        }
+        for (const auto& [id, record] : added) {
+            auto& budget = load(record.campaign);
+            const auto amount = record.Outstanding();
+            if (amount == 0) {
+                if (budget.awards.count(id)) return false;
+                continue;
+            }
+            if (!MoneyRange(amount) || amount > MAX_MONEY - budget.total ||
+                !budget.awards.insert(id).second) return false;
+            budget.total += amount;
+        }
+        for (const auto& [campaign, budget] : updates) {
+            if (!MoneyRange(budget.total) || (budget.total == 0) != budget.awards.empty()) return false;
+            if (candidate && (candidate->Reserved(campaign) != budget.total ||
+                candidate->OutstandingAwards(campaign) != budget.awards)) return false;
+            if (budget.total == 0) hashes.erase(campaign);
+            else hashes[campaign] = BudgetHash(campaign, budget);
+        }
+        if (require_empty && !hashes.empty()) return false;
+        for (const auto& [campaign, budget] : updates) {
+            if (budget.total == 0) {
+                if (original.count(campaign)) db.Erase(BudgetKey(campaign));
+            } else if (!original.count(campaign) || original.at(campaign) != hashes.at(campaign)) {
+                db.Write(BudgetKey(campaign), budget);
+            }
+        }
+        if (hashes != original) db.Write(BudgetHashKey(), hashes);
+        return true;
+    }
     static std::string V4TipKey() { return "ads_ad_reservation_tip_v4"; }
     using ShardHashes = std::map<uint8_t, uint256>;
     static std::string ShardHashesKey() { return "ads_ad_reservation_shard_hashes_v5"; }
@@ -281,10 +336,12 @@ public:
     }
     [[nodiscard]] AdReservedBudget BeginLedger(const uint256& parent) const {
         auto records = ReadLazy(parent);
-        return AdReservedBudget(genesis, std::move(records),
+        AdReservedBudget ledger(genesis, std::move(records),
             [this, parent](const uint256& campaign) {
                 return ReadCampaignBudget(parent, campaign);
             });
+        ledger.parent_tip = parent;
+        return ledger;
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
@@ -302,42 +359,40 @@ public:
         if (!db.HasActiveTransaction() || !IsAtTip(parent) || block.IsNull() ||
             block == parent || height == 0 || !ledger.Valid() || db.Exists(UndoKey(block)))
             return false;
-        const auto previous = Read(parent);
-        const auto& next = ledger.Records();
-        if (!AdReservedBudget(genesis, next).Valid() || !ValidTransition(previous, next, height))
-            return false;
+        if (ledger.parent_tip != parent || ledger.genesis != genesis) return false;
+        const auto& changes = ledger.Changes();
         AdReservationUndo undo;
         undo.parent = parent;
         undo.height = height;
         const auto before_hashes = ReadHashes();
         undo.previous_hash = HashDirectory(before_hashes);
-        for (const auto& [id, now] : next) {
+        std::set<uint8_t> affected;
+        for (const auto& [id, now] : changes) {
+            if (id.IsNull() || !now.ValidShape()) return false;
+            affected.insert(Shard(id));
+        }
+        AdReservationRecords previous;
+        for (const auto shard : affected) {
+            auto records = ReadShard(shard, before_hashes);
+            previous.merge(records);
+        }
+        auto next = previous;
+        for (const auto& [id, now] : changes) {
             const auto it = previous.find(id);
             if (it == previous.end()) {
+                if (db.Exists(RecordKey(id)))
+                    throw EvoDbInconsistencyError("Unindexed reservation record");
                 undo.inserted.insert(id);
-                continue;
-            }
-            DataStream before{}, after{};
-            before << it->second;
-            after << now;
-            if (before.size() != after.size() ||
-                !std::equal(before.begin(), before.end(), after.begin()))
+            } else {
                 undo.previous.emplace(id, it->second);
+            }
+            next.insert_or_assign(id, now);
         }
-        std::set<uint8_t> affected;
-        for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
-        for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        if (!ValidTransition(previous, next, height)) return false;
         const auto after_hashes = UpdateHashes(before_hashes, next, affected);
         undo.next_hash = HashDirectory(after_hashes);
-        // Validate new keys before staging any writes.
-        for (const auto& id : undo.inserted)
-            if (db.Exists(RecordKey(id)))
-                throw EvoDbInconsistencyError("Unindexed reservation record");
-        for (const auto& [id, old] : undo.previous)
-            db.Write(RecordKey(id), next.at(id));
-        for (const auto& id : undo.inserted)
-            db.Write(RecordKey(id), next.at(id));
-        WriteBudgets(BuildBudgets(previous), BuildBudgets(next));
+        if (!ApplyBudgetDelta(parent, undo.previous, changes, &ledger)) return false;
+        for (const auto& [id, now] : changes) db.Write(RecordKey(id), now);
         UpdateIndex(next, undo.inserted);
         if (before_hashes != after_hashes) {
             db.Write(ShardHashesKey(), after_hashes);
@@ -353,30 +408,38 @@ public:
         if (!db.HasActiveTransaction() || !IsAtTip(block) || parent.IsNull() ||
             parent == block || height == 0 || !db.Read(UndoKey(block), undo) ||
             undo.parent != parent || undo.height != height) return false;
-        const auto current = Read(block);
         const auto after_hashes = ReadHashes();
         if (HashDirectory(after_hashes) != undo.next_hash) return false;
-        auto previous = current;
-        for (const auto& id : undo.inserted) {
-            if (undo.previous.count(id) || previous.erase(id) != 1) return false;
-        }
-        for (const auto& [id, old] : undo.previous) {
-            const auto it = previous.find(id);
-            if (it == previous.end()) return false;
-            it->second = old;
-        }
         std::set<uint8_t> affected;
         for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
         for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        AdReservationRecords current;
+        for (const auto shard : affected) {
+            auto records = ReadShard(shard, after_hashes);
+            current.merge(records);
+        }
+        auto previous = current;
+        AdReservationRecords removed;
+        for (const auto& id : undo.inserted) {
+            const auto it = current.find(id);
+            if (undo.previous.count(id) || it == current.end()) return false;
+            removed.emplace(id, it->second);
+            previous.erase(id);
+        }
+        for (const auto& [id, old] : undo.previous) {
+            const auto it = current.find(id);
+            if (it == current.end() || !old.ValidShape()) return false;
+            removed.emplace(id, it->second);
+            previous.insert_or_assign(id, old);
+        }
         const auto before_hashes = UpdateHashes(after_hashes, previous, affected);
         if (HashDirectory(before_hashes) != undo.previous_hash ||
-            !AdReservedBudget(genesis, previous).Valid() ||
             !ValidTransition(previous, current, height) ||
-            (first_block && !previous.empty())) return false;
+            (first_block && !before_hashes.empty())) return false;
+        if (!ApplyBudgetDelta(block, removed, undo.previous, nullptr, first_block)) return false;
         for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
         for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
-        WriteBudgets(BuildBudgets(current), BuildBudgets(previous));
         UpdateIndex(previous, undo.inserted);
         if (first_block) {
             db.Erase(TipKey());
