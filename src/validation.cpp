@@ -443,9 +443,14 @@ static void RevalidateAdvertisingPool(CTxMemPool& pool, CEvoDB& db,
     AssertLockHeld(cs_main);
     AssertLockHeld(pool.cs);
     std::map<uint256, CTransactionRef> actions;
-    for (const auto& entry : pool.mapTx)
-        if (adscoin::IsAdTransaction(entry.GetTx()))
-            actions.emplace(entry.GetTx().GetHash(), entry.GetSharedTx());
+    for (const auto& id : pool.GetAdvertisingTxids()) {
+        const auto entry = pool.GetIter(id);
+        if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx())) {
+            LogError("Advertising mempool index mismatch\n");
+            return;
+        }
+        actions.emplace(id, (*entry)->GetSharedTx());
+    }
     if (actions.empty()) return;
     std::vector<CTransactionRef> accepted, rejected;
     try {
@@ -1095,9 +1100,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                 m_active_chainstate.CoinsTip()};
             if (!pending.Ready()) return state.Error("Advertising pending state unavailable");
             std::map<uint256, const CTransaction*> actions;
-            for (const auto& held : m_pool.mapTx)
-                if (adscoin::IsAdTransaction(held.GetTx()))
-                    actions.emplace(held.GetTx().GetHash(), &held.GetTx());
+            for (const auto& id : m_pool.GetAdvertisingTxids()) {
+                const auto held = m_pool.GetIter(id);
+                if (!held || !adscoin::IsAdTransaction((*held)->GetTx()))
+                    return state.Error("Advertising mempool index mismatch");
+                actions.emplace(id, &(*held)->GetTx());
+            }
             actions.emplace(tx.GetHash(), &tx);
             // Bound repeated signature and ledger replay work on admission.
             if (actions.size() > 64)
