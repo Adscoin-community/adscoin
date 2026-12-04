@@ -275,6 +275,109 @@ bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
     }
 }
 
+static adscoin::AdPoADPrepareMessage SignAdvertisingPrepare(CWallet& wallet,
+    const node::NodeContext* node, const uint256& id,
+    const adscoin::AdPoADProposal& proposal, uint32_t round)
+{
+    if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+    LOCK(cs_main);
+    auto& chainman = *node->chainman;
+    const auto* tip = chainman.ActiveChain().Tip();
+    const auto& params = Params().GetConsensus();
+    auto* evo = chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+    if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising policy or database unavailable");
+    auto candidate = state.Begin(*tip);
+    const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, proposal);
+    if (!checked) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoAD proposal");
+    const auto& quorum = checked->quorum;
+    const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+        [&](const auto& m) { return m.id == id; });
+    if (member == quorum.members.end())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned verifier");
+    const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
+        quorum.anchor_height, member->sequence};
+    adscoin::AdPoADPrepareMessage message;
+    message.proposal = proposal;
+    message.prepare.round = round;
+    message.prepare.commitment = proposal.batch.Commitment(params.hashGenesisBlock);
+    message.prepare.vote.member_index = static_cast<uint8_t>(member - quorum.members.begin());
+    LOCK(wallet.cs_wallet);
+    EnsureWalletIsUnlocked(wallet);
+    std::vector<unsigned char> signature;
+    const auto digest = adscoin::AdPoADPrepareHash(params.hashGenesisBlock, slot, round,
+        message.prepare.commitment);
+    if (!wallet.SignSpecialTxPayload(digest, CKeyID{member->operator_key}, signature) || signature.size() != 65)
+        throw JSONRPCError(RPC_WALLET_ERROR, "Assigned operator key unavailable");
+    std::copy(signature.begin(), signature.end(), message.prepare.vote.signature.begin());
+    if (!adscoin::VerifyAdPoADPrepare(params.hashGenesisBlock, quorum, message.prepare))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Invalid prepare signature");
+    WalletBatch journal(wallet.GetDatabase());
+    if (!journal.UpdateAdPoADRound<adscoin::AdPoADRoundState>(
+            adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot), [&](auto& durable) {
+                // Higher rounds require a future authenticated view-change proof.
+                // An operator-supplied number alone cannot advance the state.
+                return durable.round == round && durable.Prepare(message.prepare.commitment);
+            }))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Conflicting prepare or unavailable round journal");
+    return message;
+}
+
+RPCHelpMan prepareadvertisingpoad()
+{
+    return RPCHelpMan{"prepareadvertisingpoad",
+        "Sign and optionally submit a PoAD prepare vote after durable round-state reservation. "
+        "This does not authorize settlement or advance the round.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node ID"},
+            {"proposal", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized PoAD proposal"},
+            {"round", RPCArg::Type::NUM, RPCArg::Default{0}, "Current durable round"},
+            {"broadcast", RPCArg::Type::BOOL, RPCArg::Default{true}, "Submit prepare to peers"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Signed prepare message"},
+            {RPCResult::Type::BOOL, "broadcast", "Locally submitted"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto id = ParseHashV(request.params[0], "node");
+            const auto& hex = request.params[1].get_str();
+            if (hex.size() > 2 * adscoin::AdPoADProposal::MAX_WIRE_BYTES)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Proposal too large");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+                input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+            if (!proposal) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed proposal");
+            const auto round = request.params[2].isNull() ? 0 : request.params[2].getInt<int64_t>();
+            if (round < 0 || round > std::numeric_limits<uint32_t>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid round");
+            auto* node = EnsureWalletContext(request.context).node_context;
+            const auto message = SignAdvertisingPrepare(*wallet, node, id, *proposal, static_cast<uint32_t>(round));
+            DataStream output{};
+            output << message;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(output));
+            const bool broadcast = request.params[3].isNull() || request.params[3].get_bool();
+            if (broadcast) {
+                if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Peer manager unavailable");
+                if (const auto error = node->peerman->SubmitAdvertising(NetMsgType::ADPOADPREP, output))
+                    throw JSONRPCError(RPC_MISC_ERROR, *error);
+            }
+            result.pushKV("broadcast", broadcast);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertisingpoad()
 {
     return RPCHelpMan{"signadvertisingpoad",
