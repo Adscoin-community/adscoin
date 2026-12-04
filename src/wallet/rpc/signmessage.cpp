@@ -202,7 +202,8 @@ RPCHelpMan signadvertising()
     };
 }
 static adscoin::AdPoADVoteMessage SignAdvertisingPoAD(CWallet& wallet, const node::NodeContext* node,
-    const uint256& id, const adscoin::AdPoADProposal& proposal)
+    const uint256& id, const adscoin::AdPoADProposal& proposal,
+    const adscoin::AdPoADPrepareCertificate& certificate)
 {
     if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
     auto& chainman = *node->chainman;
@@ -229,6 +230,9 @@ static adscoin::AdPoADVoteMessage SignAdvertisingPoAD(CWallet& wallet, const nod
     const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
         quorum.anchor_height, member->sequence};
     const auto commitment = proposal.batch.Commitment(params.hashGenesisBlock);
+    if (certificate.commitment != commitment ||
+        !adscoin::VerifyAdPoADPrepareCertificate(params.hashGenesisBlock, quorum, certificate))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Valid prepare certificate required");
     const auto digest = adscoin::AdVerifierDecisionHash(params.hashGenesisBlock, slot, commitment);
     LOCK(wallet.cs_wallet);
     EnsureWalletIsUnlocked(wallet);
@@ -245,9 +249,15 @@ static adscoin::AdPoADVoteMessage SignAdvertisingPoAD(CWallet& wallet, const nod
         throw JSONRPCError(RPC_WALLET_ERROR, "Invalid verifier signature");
     // Never return a signature before the write-once decision commits.
     WalletBatch journal(wallet.GetDatabase());
-    if (!journal.ReserveAdVerifierDecision(
-            adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot), commitment))
+    const auto journal_key = adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot);
+    // The legacy decision journal remains authoritative across upgrades.
+    // Reserve it first so a conflicting old signature cannot be bypassed.
+    if (!journal.ReserveAdVerifierDecision(journal_key, commitment))
         throw JSONRPCError(RPC_WALLET_ERROR, "Conflicting verifier decision or journal failure");
+    if (!journal.UpdateAdPoADRound<adscoin::AdPoADRoundState>(journal_key, [&](auto& durable) {
+            return durable.Lock(params.hashGenesisBlock, quorum, certificate) && durable.Finalize(commitment);
+        }))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Prepare lock or final state journal rejected");
     return message;
 }
 
@@ -260,10 +270,10 @@ bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
         wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
     try {
         DataStream input{Span<const uint8_t>{bytes}};
-        const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
-            input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
-        if (!proposal) return false;
-        const auto vote = SignAdvertisingPoAD(wallet, &node, id, *proposal);
+        const auto prepared = adscoin::DecodeAdPeerPayload<adscoin::AdPoADPreparedProposal>(
+            input, adscoin::AdPoADPreparedProposal::MAX_WIRE_BYTES);
+        if (!prepared || !prepared->ValidShape()) return false;
+        const auto vote = SignAdvertisingPoAD(wallet, &node, id, prepared->proposal, prepared->certificate);
         DataStream output{};
         output << vote;
         return !node.peerman->SubmitAdvertising(NetMsgType::ADPOADVOTE, output);
@@ -403,12 +413,12 @@ RPCHelpMan prepareadvertisingpoad()
 RPCHelpMan signadvertisingpoad()
 {
     return RPCHelpMan{"signadvertisingpoad",
-        "Authenticate a PoAD proposal against confirmed advertising state and sign as an assigned verifier. "
+        "Authenticate a prepared PoAD proposal against confirmed advertising state and sign as an assigned verifier. "
         "A conflicting decision for the same slot is permanently refused by this wallet. "
         "Does not submit or broadcast the vote.",
         {
             {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node identifier"},
-            {"proposal", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized PoAD proposal including signed delivery events"},
+            {"proposal", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized PoAD proposal with 4-of-5 prepare certificate"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "payload", "Serialized signed PoAD vote"},
@@ -421,17 +431,17 @@ RPCHelpMan signadvertisingpoad()
             if (!wallet) return UniValue::VNULL;
             const auto id = ParseHashV(request.params[0], "node");
             const auto& hex = request.params[1].get_str();
-            if (hex.empty() || hex.size() > 2 * adscoin::AdPoADProposal::MAX_WIRE_BYTES || hex.size() % 2)
+            if (hex.empty() || hex.size() > 2 * adscoin::AdPoADPreparedProposal::MAX_WIRE_BYTES || hex.size() % 2)
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoAD proposal length");
             const auto bytes = TryParseHex<unsigned char>(hex);
             if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal hex");
             DataStream input{Span<const uint8_t>{*bytes}};
-            const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
-                input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
-            if (!proposal) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed PoAD proposal");
+            const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADPreparedProposal>(
+                input, adscoin::AdPoADPreparedProposal::MAX_WIRE_BYTES);
+            if (!proposal || !proposal->ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed PoAD proposal");
             const auto message = SignAdvertisingPoAD(*wallet,
-                EnsureWalletContext(request.context).node_context, id, *proposal);
-            const auto commitment = proposal->batch.Commitment(Params().GetConsensus().hashGenesisBlock);
+                EnsureWalletContext(request.context).node_context, id, proposal->proposal, proposal->certificate);
+            const auto commitment = proposal->proposal.batch.Commitment(Params().GetConsensus().hashGenesisBlock);
             DataStream output{};
             output << message;
             UniValue result{UniValue::VOBJ};
