@@ -434,6 +434,49 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+// Rebuild the same txid-ordered projection used for admission after a tip
+// change. Reject only actions that no longer fit the accepted prefix.
+static void RevalidateAdvertisingPool(CTxMemPool& pool, CEvoDB& db,
+    const Consensus::Params& params, const CBlockIndex& tip, const CCoinsViewCache& coins)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main, pool.cs)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pool.cs);
+    std::map<uint256, CTransactionRef> actions;
+    for (const auto& entry : pool.mapTx)
+        if (adscoin::IsAdTransaction(entry.GetTx()))
+            actions.emplace(entry.GetTx().GetHash(), entry.GetSharedTx());
+    if (actions.empty()) return;
+    std::vector<CTransactionRef> accepted, rejected;
+    try {
+        auto pending = std::make_unique<adscoin::AdPendingView>(db, params, tip, coins);
+        if (!pending->Ready()) {
+            // A missing local state is not evidence of an invalid peer tx.
+            if (adscoin::AdvertisingScheduledAt(int64_t{tip.nHeight}+1, params)) return;
+            for (const auto& [id, tx] : actions) rejected.push_back(tx);
+        } else {
+            for (const auto& [id, tx] : actions) {
+                if (accepted.size() < 64 && pending->Apply(*tx)) {
+                    accepted.push_back(tx);
+                    continue;
+                }
+                rejected.push_back(tx);
+                // A failed projection is poisoned. Rebuild the accepted
+                // prefix before considering another independent action.
+                pending = std::make_unique<adscoin::AdPendingView>(db, params, tip, coins);
+                if (!pending->Ready()) return;
+                for (const auto& prior : accepted)
+                    if (!pending->Apply(*prior)) return;
+            }
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogError("Advertising mempool revalidation unavailable: %s\n", e.what());
+        return;
+    }
+    for (const auto& tx : rejected)
+        pool.removeRecursive(*tx, MemPoolRemovalReason::REORG);
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -541,6 +584,8 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
+    if (m_chain.Tip()) RevalidateAdvertisingPool(*m_mempool, m_evoDb,
+        m_chainman.GetConsensus(), *m_chain.Tip(), CoinsTip());
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -3755,6 +3800,8 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         }
         for (const auto& tx : stale_treasury)
             m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+        RevalidateAdvertisingPool(*m_mempool, m_evoDb,
+            m_chainman.GetConsensus(), *pindexNew, CoinsTip());
     }
     UpdateTip(pindexNew);
     if (this == &m_chainman.ActiveChainstate()) {
