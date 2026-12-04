@@ -5,22 +5,28 @@
 #include <adscoin/ad_claim_db.h>
 #include <adscoin/ad_state.h>
 #include <coins.h>
+#include <adscoin/ad_poad_round.h>
 
 namespace adscoin {
 struct AdSettlement {
     uint8_t version{3};
     AdPoADBatch batch;
     AdQuorumCertificate certificate;
+    AdPoADPrepareCertificate prepare;
+    AdQuorumSignature fourth;
     static constexpr size_t MAX_EVENTS = 256;
     std::vector<AdDeliveryEvent> events;
     SERIALIZE_METHODS(AdSettlement, obj) {
         READWRITE(obj.version, obj.batch, obj.certificate, LIMITED_VECTOR(obj.events, MAX_EVENTS));
+        if (obj.version == 4) READWRITE(obj.prepare, obj.fourth);
     }
     static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32 + 4)
         + (1 + 32 + AD_QUORUM_THRESHOLD * (1 + 65));
-    static constexpr size_t MAX_WIRE_BYTES = HEADER_SIZE + 3 + MAX_EVENTS * 330;
+    static constexpr size_t BFT_EXTRA_SIZE = 1 + 4 + 32 + AD_POAD_PREPARE_THRESHOLD * 66 + 66;
+    static constexpr size_t MAX_WIRE_BYTES = HEADER_SIZE + BFT_EXTRA_SIZE + 3 + MAX_EVENTS * 330;
     [[nodiscard]] bool ValidShape() const {
-        return version == 3 && batch.ValidShape() && events.size() == batch.count &&
+        return (version == 3 || (version == 4 && prepare.version == 1 &&
+            prepare.commitment == certificate.commitment && fourth.member_index < AD_QUORUM_SIZE)) && batch.ValidShape() && events.size() == batch.count &&
             events.size() <= MAX_EVENTS && certificate.version == 1 && !certificate.commitment.IsNull();
     }
 };
@@ -30,18 +36,37 @@ inline std::optional<AdSettlement> DecodeAdSettlement(const CTransaction& tx)
     if (tx.nVersion != CTransaction::SPECIAL_VERSION ||
         tx.nType != TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
         tx.vExtraPayload.size() <= AdSettlement::HEADER_SIZE ||
-        tx.vExtraPayload.size() > AdSettlement::HEADER_SIZE + 3 + AdSettlement::MAX_EVENTS * 330) return std::nullopt;
+        tx.vExtraPayload.size() > AdSettlement::MAX_WIRE_BYTES) return std::nullopt;
     try {
         DataStream wire{Span<const uint8_t>{tx.vExtraPayload}};
         AdSettlement p;
         wire >> p;
-        if (!wire.empty() || p.version != 3 || !p.batch.ValidShape() ||
-            p.events.size() != p.batch.count ||
-            p.certificate.version != 1 || p.certificate.commitment.IsNull()) return std::nullopt;
+        if (!wire.empty() || !p.ValidShape()) return std::nullopt;
         return p;
     } catch (const std::ios_base::failure&) {
         return std::nullopt;
     }
+}
+
+// Version 4 proves four distinct final authorizations and a matching
+// four-member prepare quorum. Legacy final signatures retain their
+// permanent assignment-scoped slashing semantics.
+inline bool VerifyAdSettlementCertificate(const uint256& genesis, const AdQuorum& quorum,
+    const AdSettlement& settlement)
+{
+    if (!settlement.ValidShape() || settlement.certificate.commitment != settlement.batch.Commitment(genesis) ||
+        settlement.batch.anchor != quorum.anchor || settlement.batch.anchor_height != quorum.anchor_height ||
+        settlement.batch.Assignment(genesis) != quorum.assignment ||
+        !VerifyAdQuorumCertificate(genesis, quorum, settlement.certificate)) return false;
+    if (settlement.version == 3) return true;
+    if (!VerifyAdPoADPrepareCertificate(genesis, quorum, settlement.prepare) ||
+        settlement.prepare.round != 0) return false;
+    const auto& vote = settlement.fourth;
+    if (vote.member_index <= settlement.certificate.signatures.back().member_index) return false;
+    const auto& member = quorum.members[vote.member_index];
+    const AdVerifierSlot slot{quorum.anchor, quorum.assignment, member.id, quorum.anchor_height, member.sequence};
+    return VerifyAdVerifierDecision(genesis, slot,
+        AdVerifierDecision{settlement.certificate.commitment, vote.signature}, member.operator_key);
 }
 
 // Prices and recipients must be derived from authenticated auction terms.
@@ -154,7 +179,7 @@ bool AdCampaignOverlay::Settle(const uint256& genesis, const CTransaction& tx,
     FactsResolver&& facts, StrictVerifier&& verify, PriceResolver&& price)
 {
     const auto p = DecodeAdSettlement(tx);
-    if (!p || events.size() != p->events.size()) return false;
+    if (!p || !VerifyAdSettlementCertificate(genesis, quorum, *p) || events.size() != p->events.size()) return false;
     for (size_t i = 0; i < events.size(); ++i) {
         DataStream supplied{}, embedded{};
         supplied << events[i];
