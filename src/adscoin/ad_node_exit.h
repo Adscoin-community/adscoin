@@ -52,7 +52,7 @@ inline bool CheckAdNodeExit(const uint256& genesis, const CTransaction& tx,
                             const CCoinsViewCache& view)
 {
     const auto p = DecodeAdNodeExit(tx);
-    if (!p || genesis.IsNull() || !state.ValidShape() || state.IsExited() ||
+    if (!p || genesis.IsNull() || !state.ValidShape() || !state.IsActive() ||
         p->node_id != state.registration.Id(genesis) ||
         p->expected_sequence != state.update_sequence ||
         !exit_not_before || *exit_not_before == 0 || height < *exit_not_before ||
