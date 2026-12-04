@@ -24,7 +24,76 @@ struct AdReservationUndo {
 class AdReservationDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_reservation_tip_v5"; }
+    static std::string TipKey() { return "ads_ad_reservation_tip_v6"; }
+    static std::string V5TipKey() { return "ads_ad_reservation_tip_v5"; }
+    struct CampaignBudget {
+        CAmount total{0};
+        std::set<uint256> awards;
+        SERIALIZE_METHODS(CampaignBudget, obj) { READWRITE(obj.total, obj.awards); }
+    };
+    using CampaignBudgets = std::map<uint256, CampaignBudget>;
+    static auto BudgetKey(const uint256& campaign) {
+        return std::make_pair(std::string{"ads_ad_reservation_campaign_v6"}, campaign);
+    }
+    static std::string BudgetHashKey() { return "ads_ad_reservation_campaign_hashes_v6"; }
+    uint256 BudgetHash(const uint256& campaign, const CampaignBudget& value) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Reservation/Campaign/v1"} << genesis << campaign << value;
+        return h.GetHash();
+    }
+    static CampaignBudgets BuildBudgets(const AdReservationRecords& records) {
+        CampaignBudgets result;
+        for (const auto& [id, record] : records) {
+            const auto amount = record.Outstanding();
+            if (!amount) continue;
+            auto& budget = result[record.campaign];
+            if (!MoneyRange(amount) || amount > MAX_MONEY - budget.total)
+                throw EvoDbInconsistencyError("Invalid campaign reservation sum");
+            budget.total += amount;
+            budget.awards.insert(id);
+        }
+        return result;
+    }
+    using BudgetHashes = std::map<uint256, uint256>;
+    BudgetHashes ReadBudgetHashes() const {
+        BudgetHashes hashes;
+        if (!db.Read(BudgetHashKey(), hashes))
+            throw EvoDbInconsistencyError("Missing campaign reservation directory");
+        return hashes;
+    }
+    void VerifyBudgets(const CampaignBudgets& expected, const BudgetHashes& hashes) const {
+        if (expected.size() != hashes.size())
+            throw EvoDbInconsistencyError("Campaign reservation directory mismatch");
+        for (const auto& [campaign, budget] : expected) {
+            CampaignBudget stored;
+            const auto it = hashes.find(campaign);
+            if (it == hashes.end() || !db.Read(BudgetKey(campaign), stored) ||
+                stored.total != budget.total || stored.awards != budget.awards ||
+                BudgetHash(campaign, stored) != it->second)
+                throw EvoDbInconsistencyError("Campaign reservation index mismatch");
+        }
+    }
+    void WriteBudgets(const CampaignBudgets& before, const CampaignBudgets& after) {
+        auto hashes = ReadBudgetHashes();
+        VerifyBudgets(before, hashes);
+        const auto prior = hashes;
+        for (const auto& [campaign, value] : before) {
+            if (!after.count(campaign)) {
+                db.Erase(BudgetKey(campaign));
+                hashes.erase(campaign);
+            }
+        }
+        for (const auto& [campaign, value] : after) {
+            const auto hash = BudgetHash(campaign, value);
+            const auto it = hashes.find(campaign);
+            if (it != hashes.end() && it->second == hash) continue;
+            if (it == hashes.end() && db.Exists(BudgetKey(campaign)))
+                throw EvoDbInconsistencyError("Unindexed campaign reservation budget");
+            db.Write(BudgetKey(campaign), value);
+            hashes[campaign] = hash;
+        }
+        if (hashes != prior) db.Write(BudgetHashKey(), hashes);
+    }
     static std::string V4TipKey() { return "ads_ad_reservation_tip_v4"; }
     using ShardHashes = std::map<uint8_t, uint256>;
     static std::string ShardHashesKey() { return "ads_ad_reservation_shard_hashes_v5"; }
@@ -160,6 +229,7 @@ public:
             auto members = ReadShard(shard, hashes);
             records.merge(members);
         }
+        VerifyBudgets(BuildBudgets(records), ReadBudgetHashes());
         if (!AdReservedBudget(genesis, records).Valid())
             throw EvoDbInconsistencyError("Invalid reservation ledger");
         return records;
@@ -190,10 +260,30 @@ public:
         }
         return it->second;
     }
+    // Read a single campaign aggregate without scanning reservation records.
+    // Full reads additionally cross-check every aggregate against its records.
+    [[nodiscard]] std::pair<CAmount, std::set<uint256>> ReadCampaignBudget(
+        const uint256& parent, const uint256& campaign) const {
+        if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Reservation ledger parent mismatch");
+        const auto hashes = ReadBudgetHashes();
+        const auto it = hashes.find(campaign);
+        CampaignBudget value;
+        if (it == hashes.end()) {
+            if (db.Exists(BudgetKey(campaign)))
+                throw EvoDbInconsistencyError("Unindexed campaign reservation budget");
+            return {};
+        }
+        if (!db.Read(BudgetKey(campaign), value) || value.total <= 0 ||
+            !MoneyRange(value.total) || value.awards.empty() ||
+            BudgetHash(campaign, value) != it->second)
+            throw EvoDbInconsistencyError("Invalid campaign reservation budget");
+        return {value.total, std::move(value.awards)};
+    }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
-            db.Exists(IndexKey()) || db.Exists(HashKey())) return false;
+            db.Exists(TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
+            db.Exists(IndexKey()) || db.Exists(HashKey()) || db.Exists(BudgetHashKey())) return false;
+        db.Write(BudgetHashKey(), BudgetHashes{});
         db.Write(IndexKey(), std::set<uint8_t>{});
         db.Write(ShardHashesKey(), ShardHashes{});
         db.Write(HashKey(), HashDirectory(ShardHashes{}));
@@ -240,6 +330,7 @@ public:
             db.Write(RecordKey(id), next.at(id));
         for (const auto& id : undo.inserted)
             db.Write(RecordKey(id), next.at(id));
+        WriteBudgets(BuildBudgets(previous), BuildBudgets(next));
         UpdateIndex(next, undo.inserted);
         if (before_hashes != after_hashes) {
             db.Write(ShardHashesKey(), after_hashes);
@@ -278,12 +369,14 @@ public:
         for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
         for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
+        WriteBudgets(BuildBudgets(current), BuildBudgets(previous));
         UpdateIndex(previous, undo.inserted);
         if (first_block) {
             db.Erase(TipKey());
             db.Erase(IndexKey());
             db.Erase(HashKey());
             db.Erase(ShardHashesKey());
+            db.Erase(BudgetHashKey());
         } else {
             if (before_hashes != after_hashes) {
                 db.Write(ShardHashesKey(), before_hashes);
