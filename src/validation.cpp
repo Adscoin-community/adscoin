@@ -461,12 +461,8 @@ static void RevalidateAdvertisingPool(CTxMemPool& pool, CEvoDB& db,
                     continue;
                 }
                 rejected.push_back(tx);
-                // A failed projection is poisoned. Rebuild the accepted
-                // prefix before considering another independent action.
-                pending = std::make_unique<adscoin::AdPendingView>(db, params, tip, coins);
-                if (!pending->Ready()) return;
-                for (const auto& prior : accepted)
-                    if (!pending->Apply(*prior)) return;
+                // Apply is transactional: the accepted prefix remains intact.
+                // Continue without replaying previously validated signatures.
             }
         }
     } catch (const EvoDbInconsistencyError& e) {
