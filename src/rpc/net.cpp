@@ -6,6 +6,8 @@
 #include <rpc/server.h>
 
 #include <addrman.h>
+#include <adscoin/ad_award_signing.h>
+#include <streams.h>
 #include <addrman_impl.h>
 #include <banman.h>
 #include <chainparams.h>
@@ -1246,11 +1248,48 @@ static RPCHelpMan getrawaddrman()
     };
 }
 
+static RPCHelpMan submitadvertising()
+{
+    return RPCHelpMan{
+        "submitadvertising",
+        "Validate and submit a signed advertising protocol message to the local RTB engine and eligible peers.\n"
+        "Acceptance is local and does not guarantee peer delivery or on-chain confirmation.",
+        {
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig or adaward"},
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized signed message body without network header"},
+        },
+        RPCResult{RPCResult::Type::BOOL, "", "True if locally accepted"},
+        RPCExamples{HelpExampleCli("submitadvertising", "\"adrequest\" \"<hex>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto& command = request.params[0].get_str();
+            size_t limit{0};
+            if (command == NetMsgType::ADREQUEST) limit = adscoin::AD_PEER_REQUEST_LIMIT;
+            else if (command == NetMsgType::ADBID) limit = adscoin::AD_PEER_BID_LIMIT;
+            else if (command == NetMsgType::ADAWARD) limit = adscoin::AD_PEER_AWARD_LIMIT;
+            else if (command == NetMsgType::ADAWARDSIG) limit = adscoin::AD_PEER_SIGNATURE_LIMIT;
+            else throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown advertising command");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > limit * 2 || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid advertising payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes || bytes->empty())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid advertising payload hex");
+            DataStream stream{Span<const uint8_t>{*bytes}};
+            NodeContext& node = EnsureAnyNodeContext(request.context);
+            PeerManager& peerman = EnsurePeerman(node);
+            if (auto error = peerman.SubmitAdvertising(command, stream))
+                throw JSONRPCError(RPC_MISC_ERROR, *error);
+            return true;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
         {"network", &getconnectioncount},
         {"network", &ping},
+        {"network", &submitadvertising},
         {"network", &getpeerinfo},
         {"network", &addnode},
         {"network", &disconnectnode},
