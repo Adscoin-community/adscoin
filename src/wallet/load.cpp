@@ -700,7 +700,7 @@ void StartWallets(WalletContext& context)
                     for (const auto& wallet : GetWallets(context)) {
                         if (wallet->GetName() != name || wallet->IsLocked()) continue;
                         uint256 commitment;
-                        const auto payload = node->peerman->NextAdvertisingPoADProposal(*cursor, commitment);
+                        const auto payload = node->peerman->NextAdvertisingPoADProposal(id, *cursor, commitment);
                         if (!payload) { cursor->reset(); return; }
                         *cursor = commitment;
                         (void)TryAutomaticAdvertisingVote(*wallet, *node, id, *payload);
