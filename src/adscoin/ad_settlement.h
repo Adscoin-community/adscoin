@@ -16,14 +16,20 @@ struct AdSettlement {
     std::vector<AdDeliveryEvent> events;
     AdPoADPrepareCertificate prepare;
     AdQuorumSignature fourth;
+    AdPoADViewCertificate view;
     SERIALIZE_METHODS(AdSettlement, obj) {
         READWRITE(obj.version, obj.batch, obj.certificate, LIMITED_VECTOR(obj.events, MAX_EVENTS));
-        if (obj.version == 4) READWRITE(obj.prepare, obj.fourth);
+        if (obj.version == 4) {
+            READWRITE(obj.prepare, obj.fourth);
+            if (obj.prepare.round != 0) READWRITE(obj.view);
+        }
     }
     static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32 + 4)
         + (1 + 32 + AD_QUORUM_THRESHOLD * (1 + 65));
     static constexpr size_t BFT_EXTRA_SIZE = 1 + 4 + 32 + AD_POAD_PREPARE_THRESHOLD * 66 + 66;
-    static constexpr size_t MAX_WIRE_BYTES = HEADER_SIZE + BFT_EXTRA_SIZE + 3 + MAX_EVENTS * 330;
+    static constexpr size_t VIEW_EXTRA_SIZE = 1 + 4 + AD_POAD_PREPARE_THRESHOLD * (1 + 4 + 4 + 32 + 66) +
+        1 + AD_POAD_PREPARE_THRESHOLD * (1 + 4 + 32 + AD_POAD_PREPARE_THRESHOLD * 66);
+    static constexpr size_t MAX_WIRE_BYTES = HEADER_SIZE + BFT_EXTRA_SIZE + VIEW_EXTRA_SIZE + 3 + MAX_EVENTS * 330;
     [[nodiscard]] bool ValidShape() const {
         return (version == 3 || (version == 4 && prepare.version == 1 &&
             prepare.commitment == certificate.commitment && fourth.member_index < AD_QUORUM_SIZE)) && batch.ValidShape() && events.size() == batch.count &&
@@ -59,8 +65,12 @@ inline bool VerifyAdSettlementCertificate(const uint256& genesis, const AdQuorum
         settlement.batch.Assignment(genesis) != quorum.assignment ||
         !VerifyAdQuorumCertificate(genesis, quorum, settlement.certificate)) return false;
     if (settlement.version == 3) return true;
-    if (!VerifyAdPoADPrepareCertificate(genesis, quorum, settlement.prepare) ||
-        settlement.prepare.round != 0) return false;
+    if (!VerifyAdPoADPrepareCertificate(genesis, quorum, settlement.prepare)) return false;
+    if (settlement.prepare.round != 0) {
+        const auto choice = VerifyAdPoADViewCertificate(genesis, quorum, settlement.view);
+        if (!choice || settlement.view.next_round != settlement.prepare.round ||
+            (!choice->commitment.IsNull() && choice->commitment != settlement.prepare.commitment)) return false;
+    }
     const auto& vote = settlement.fourth;
     if (vote.member_index <= settlement.certificate.signatures.back().member_index) return false;
     const auto& member = quorum.members[vote.member_index];
