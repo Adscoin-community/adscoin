@@ -1284,7 +1284,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     node::NodeContext* node, const std::string& hex, COutPoint fee_input,
     bool automatic, bool estimate_fee, CAmount fee, bool broadcast, bool wait_callback,
     std::optional<CAmount> auto_fee_cap = std::nullopt,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee = {})
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee = {})
 {
     if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
     constexpr size_t limit = adscoin::AdSettlement::MAX_WIRE_BYTES;
@@ -1437,7 +1437,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
             ? node::BroadcastTransactionWithAdmission(broadcast_node, signed_ref, error,
                 fee, /*relay=*/true, wait_callback, [&](CAmount actual_fee) {
                     return actual_fee == fee && actual_fee <= *auto_fee_cap &&
-                        reserve_fee && reserve_fee(signed_ref->GetHash(), actual_fee);
+                        reserve_fee && reserve_fee(*signed_ref, actual_fee);
                 })
             : BroadcastTransaction(broadcast_node, signed_ref, error, fee, /*relay=*/true, wait_callback);
         if (err != TransactionError::OK)
@@ -1450,7 +1450,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
 // Called by the wallet scheduler. Never wait on validation callbacks here.
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee)
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee)
 {
     if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
         !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||
@@ -1475,7 +1475,7 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext* node, const std::string& hex, COutPoint fee_input,
     bool estimate_fee, CAmount fee, bool broadcast, bool wait_callback,
     std::optional<CAmount> auto_fee_cap = std::nullopt,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee = {})
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee = {})
 {
     if (!node || !node->chainman || !node->mempool || !node->peerman)
         throw JSONRPCError(RPC_MISC_ERROR, "Chainstate or mempool unavailable");
@@ -1624,7 +1624,7 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
             ? node::BroadcastTransactionWithAdmission(*node, signed_ref, error,
                 fee, /*relay=*/true, wait_callback, [&](CAmount actual_fee) {
                     return actual_fee == fee && actual_fee <= *auto_fee_cap &&
-                        reserve_fee && reserve_fee(signed_ref->GetHash(), actual_fee);
+                        reserve_fee && reserve_fee(*signed_ref, actual_fee);
                 })
             : BroadcastTransaction(*node, signed_ref, error, fee, /*relay=*/true, wait_callback);
         if (err != TransactionError::OK) throw JSONRPCTransactionError(err, error.original);
@@ -1635,7 +1635,7 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
 
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee)
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee)
 {
     if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
         !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||

@@ -373,10 +373,27 @@ public:
     // Atomically record a reservation by exact signed transaction ID and
     // advance the independent lifetime budget. Replays of the same signed
     // transaction do not consume a second allowance. Call under cs_wallet.
-    bool ReserveAdTransactionFee(const uint256& genesis, const uint256& txid,
-        bool penalty, int64_t fee, int64_t limit, int64_t& total)
+    bool HasAdTransactionFeeReceipt(const uint256& genesis, const uint256& txid,
+        bool penalty, int64_t fee)
     {
-        if (genesis.IsNull() || txid.IsNull() || fee <= 0 || limit <= 0 ||
+        int64_t saved{0};
+        return fee > 0 && m_batch->Read(std::make_pair(std::string{penalty ?
+            "adpenaltyfeev1" : "adsettlementfeev1"}, std::make_pair(genesis, txid)), saved) &&
+            saved == fee;
+    }
+
+    bool ReadAdReservedTransaction(const uint256& genesis, const uint256& work,
+        bool penalty, std::pair<int64_t, CMutableTransaction>& saved)
+    {
+        return m_batch->Read(std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work)), saved);
+    }
+
+    bool ReserveAdTransactionFee(const uint256& genesis, const uint256& work,
+        const CTransaction& tx, bool penalty, int64_t fee, int64_t limit, int64_t& total)
+    {
+        const auto txid = tx.GetHash();
+        if (genesis.IsNull() || work.IsNull() || txid.IsNull() || fee <= 0 || limit <= 0 ||
             total < 0 || HasActiveTxn()) return false;
         const auto budget_key = std::make_pair(std::string{penalty ?
             "adpenaltybudgetv1" : "adsettlementbudgetv1"}, genesis);
@@ -385,21 +402,23 @@ public:
         int64_t stored{0};
         if (!m_batch->Read(budget_key, stored) || stored < total || stored > limit)
             return false;
-        if (m_batch->Exists(receipt_key)) {
+        const bool reserved = m_batch->Exists(receipt_key);
+        if (reserved) {
             int64_t previous{0};
             if (!m_batch->Read(receipt_key, previous) || previous != fee ||
                 previous > stored) return false;
-            total = stored;
-            return true;
-        }
-        if (fee > limit - stored || !TxnBegin()) return false;
-        if (!WriteIC(receipt_key, fee, false) ||
-            !WriteIC(budget_key, stored + fee, true)) {
+        } else if (fee > limit - stored) return false;
+        const auto signed_key = std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work));
+        if (!TxnBegin()) return false;
+        if ((!reserved && (!WriteIC(receipt_key, fee, false) ||
+                !WriteIC(budget_key, stored + fee, true))) ||
+            !WriteIC(signed_key, std::make_pair(fee, CMutableTransaction{tx}), true)) {
             TxnAbort();
             return false;
         }
         if (!TxnCommit()) return false;
-        total = stored + fee;
+        total = reserved ? stored : stored + fee;
         return true;
     }
 

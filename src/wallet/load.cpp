@@ -8,6 +8,7 @@
 #include <wallet/rpc/util.h>
 #include <rpc/util.h>
 #include <node/context.h>
+#include <node/transaction.h>
 #include <net_processing.h>
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
@@ -48,7 +49,7 @@
 namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee);
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee);
 bool TryAutomaticAdvertisingRecovery(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes,
     std::map<uint256, std::pair<uint32_t, std::chrono::steady_clock::time_point>>& deadlines);
@@ -58,9 +59,39 @@ bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes);
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(const uint256&, CAmount)>& reserve_fee);
+    const std::function<bool(const CTransaction&, CAmount)>& reserve_fee);
 
 namespace {
+// Retry the exact previously funded bytes before constructing a replacement.
+// The normal mempool checks still apply; no new budget is reserved on replay.
+static std::optional<uint256> ReplayReservedAdTransaction(CWallet& wallet,
+    node::NodeContext& node, const uint256& genesis, const uint256& work,
+    bool penalty, const std::vector<uint8_t>& payload, CAmount max_fee)
+{
+    std::pair<int64_t, CMutableTransaction> saved;
+    {
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch(wallet.GetDatabase());
+        if (!batch.ReadAdReservedTransaction(genesis, work, penalty, saved))
+            return std::nullopt;
+    }
+    const auto& [fee, tx] = saved;
+    if (fee <= 0 || fee > max_fee || tx.vExtraPayload != payload ||
+        tx.nType != (penalty ? TRANSACTION_ADSCOIN_AD_NODE_SLASH : TRANSACTION_ADSCOIN_AD_SETTLEMENT))
+        return std::nullopt;
+    const auto signed_ref = MakeTransactionRef(tx);
+    bilingual_str error;
+    if (node::BroadcastTransactionWithAdmission(node, signed_ref, error, fee, true, false,
+        [&](CAmount actual_fee) {
+            if (actual_fee != fee) return false;
+            LOCK(wallet.cs_wallet);
+            WalletBatch batch(wallet.GetDatabase());
+            return batch.HasAdTransactionFeeReceipt(genesis, signed_ref->GetHash(), penalty, fee);
+        }) != TransactionError::OK)
+        return std::nullopt;
+    return signed_ref->GetHash();
+}
+
 struct AdvertisingPenaltyWorker {
     using Clock = std::chrono::steady_clock;
     std::optional<std::pair<uint32_t, uint256>> cursor;
@@ -183,13 +214,14 @@ struct AdvertisingPenaltyWorker {
             // Apply the durable intent's cooldown immediately, including
             // when a subsequent submission or history write fails.
             deadlines[state.node] = now + std::chrono::seconds{state.delay};
-            const auto reserve = [&](const uint256& txid, CAmount fee) {
+            const auto reserve = [&](const CTransaction& tx, CAmount fee) {
                 if (fee <= 0 || fee > max_fee) return false;
                 LOCK(selected->cs_wallet);
                 WalletBatch batch(selected->GetDatabase());
-                return batch.ReserveAdTransactionFee(genesis, txid, true, fee, budget, total);
+                return batch.ReserveAdTransactionFee(genesis, id, tx, true, fee, budget, total);
             };
-            const auto sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
+            auto sent = ReplayReservedAdTransaction(*selected, *node, genesis, id, true, payload, max_fee);
+            if (!sent) sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
                 max_fee, reserve);
             if (sent) {
                 state.failures = 0;
@@ -344,12 +376,12 @@ struct AdvertisingSettlementWorker {
         return batch.WriteAdSettlementBudget(genesis, reserved_total);
     }
 
-    bool ReserveBudget(CWallet& wallet, const uint256& txid, CAmount limit, CAmount fee)
+    bool ReserveBudget(CWallet& wallet, const uint256& commitment, const CTransaction& tx, CAmount limit, CAmount fee)
     {
         LOCK(wallet.cs_wallet);
         WalletBatch batch(wallet.GetDatabase());
         return batch.ReserveAdTransactionFee(Params().GetConsensus().hashGenesisBlock,
-            txid, false, fee, limit, reserved_total);
+            commitment, tx, false, fee, limit, reserved_total);
     }
 
     static fs::path JournalPath(WalletContext& context, const std::string& name)
@@ -625,15 +657,17 @@ struct AdvertisingSettlementWorker {
                 } catch (const std::exception&) { continue; }
             }
             if (reserved_total > budget) return;
-            const auto reserve = [&](const uint256& txid, CAmount fee) {
+            const auto reserve = [&](const CTransaction& tx, CAmount fee) {
                 if (!budget_ready || fee <= 0 || fee > max_fee) return false;
-                if (!ReserveBudget(*selected, txid, budget, fee)) {
+                if (!ReserveBudget(*selected, commitment, tx, budget, fee)) {
                     budget_ready = false;
                     return false;
                 }
                 return true;
             };
-            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node,
+            auto submitted = ReplayReservedAdTransaction(*selected, *node,
+                Params().GetConsensus().hashGenesisBlock, commitment, false, state.payload, max_fee);
+            if (!submitted) submitted = TryAutomaticAdvertisingSettlement(selected, *node,
                 state.payload, max_fee, reserve);
             if (submitted) {
                 state.txid = *submitted;
