@@ -88,8 +88,15 @@ public:
         const std::vector<AdDeliveryKey>& keys, const std::set<uint256>& active = {},
         const std::set<uint256>& active_exchange = {},
         const std::map<uint256, uint32_t>& exchange_load = {},
-        const std::map<uint256, uint32_t>& delivery_load = {}) const {
+        const std::map<uint256, uint32_t>& delivery_load = {},
+        bool require_live_auto = false) const {
         if (!Ready() || keys.empty() || keys.size() > 256) return false;
+        // Automatic production assignments must have fresh authenticated
+        // heartbeats. Explicit IDs remain available for intentional/manual use.
+        const bool auto_exchange = r.exchange_id.IsNull();
+        const bool auto_delivery = r.delivery_id.IsNull();
+        if (require_live_auto && ((auto_exchange && active_exchange.empty()) ||
+            (auto_delivery && active.empty()))) return false;
         const auto snapshot = nodes.ReadAt(parent, r.anchor_height, policy.epochs.max_history_depth);
         if (!snapshot) return false;
         std::map<uint256, AdDeliveryKey> known;
@@ -124,11 +131,13 @@ public:
                 current->current_service_hash != state.current_service_hash) continue;
             if (state.registration.role == static_cast<uint8_t>(AdNodeRole::EXCHANGE) &&
                 (r.exchange_id.IsNull() || r.exchange_id == id)) {
+                if (require_live_auto && auto_exchange && !active_exchange.count(id)) continue;
                 const Rank rank{active_exchange.count(id) == 0,
                     band(exchange_load, id), score(id, state.registration.role).first, id};
                 if (!exchange || rank < *exchange) exchange = rank;
             } else if (state.registration.role == static_cast<uint8_t>(AdNodeRole::DELIVERY) &&
                 (r.delivery_id.IsNull() || r.delivery_id == id)) {
+                if (require_live_auto && auto_delivery && !active.count(id)) continue;
                 const auto key = known.find(state.current_service_hash);
                 if (key == known.end()) continue;
                 const Rank rank{active.count(id) == 0,

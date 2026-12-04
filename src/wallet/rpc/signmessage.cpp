@@ -102,8 +102,8 @@ RPCHelpMan requestadvertising()
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Publisher P2PKH wallet address"},
             {"placement_nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Registered placement nonce"},
             {"nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unique application request nonce"},
-            {"exchange", RPCArg::Type::STR, RPCArg::Optional::NO, "Exchange node ID or auto"},
-            {"delivery", RPCArg::Type::STR, RPCArg::Optional::NO, "Delivery node ID or auto"},
+            {"exchange", RPCArg::Type::STR, RPCArg::Optional::NO, "Exchange node ID or auto (fresh authenticated heartbeat required)"},
+            {"delivery", RPCArg::Type::STR, RPCArg::Optional::NO, "Delivery node ID or auto (fresh authenticated heartbeat required)"},
             {"delivery_key", RPCArg::Type::STR, RPCArg::Optional::NO, "Delivery Ed25519 public key or auto (configured public key directory)"},
             {"event", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 impression, 2 click, 3 conversion"},
             {"reserve", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Minimum bid"},
@@ -165,6 +165,10 @@ RPCHelpMan requestadvertising()
             }
             const auto active_delivery = auto_delivery ? node->peerman->ActiveAdvertisingDeliveryNodes() : std::set<uint256>{};
             const auto active_exchange = auto_exchange ? node->peerman->ActiveAdvertisingExchangeNodes() : std::set<uint256>{};
+            if (auto_exchange && active_exchange.empty())
+                throw JSONRPCError(RPC_MISC_ERROR, "No exchange node with a fresh authenticated heartbeat; retry after discovery");
+            if (auto_delivery && active_delivery.empty())
+                throw JSONRPCError(RPC_MISC_ERROR, "No delivery node with a fresh authenticated heartbeat; retry after discovery");
             const auto load = (auto_exchange || auto_delivery)
                 ? node->peerman->AdvertisingAssignmentLoad()
                 : std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>{};
@@ -207,8 +211,8 @@ RPCHelpMan requestadvertising()
                 r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
                 r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
                 const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, r.opens_ms);
-                if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys, active_delivery, active_exchange, load.first, load.second))
-                    throw JSONRPCError(RPC_MISC_ERROR, "No eligible assignment with known delivery public key");
+                if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys, active_delivery, active_exchange, load.first, load.second, /*require_live_auto=*/true))
+                    throw JSONRPCError(RPC_MISC_ERROR, "No eligible assignment with known delivery public key and required live heartbeat");
                 if (!validator.Ready() || !validator.CanSign(message, key))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Placement or delivery assignment rejected");
                 LOCK(wallet->cs_wallet);
