@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_POAD_PROPOSAL_H
 #include <adscoin/ad_consensus_policy.h>
 #include <adscoin/ad_poad_signing.h>
+#include <adscoin/ad_poad_round.h>
 #include <crypto/ed25519_verify.h>
 
 namespace adscoin {
@@ -31,6 +32,75 @@ struct AdPoADVoteMessage {
     [[nodiscard]] bool ValidShape() const {
         return version == 1 && proposal.ValidShape() && vote.member_index < AD_QUORUM_SIZE;
     }
+};
+
+struct AdPoADPrepareMessage {
+    AdPoADProposal proposal;
+    AdPoADPrepare prepare;
+    static constexpr size_t MAX_WIRE_BYTES = AdPoADProposal::MAX_WIRE_BYTES + 103;
+    SERIALIZE_METHODS(AdPoADPrepareMessage, obj) {
+        READWRITE(obj.proposal, obj.prepare);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return proposal.ValidShape() && prepare.version == 1 &&
+            !prepare.commitment.IsNull() && prepare.vote.member_index < AD_QUORUM_SIZE;
+    }
+};
+
+class AdPoADPreparePool {
+    using Key = std::pair<uint256, uint32_t>;
+    struct Entry {
+        AdPoADProposal proposal;
+        std::map<uint8_t, AdQuorumSignature> votes;
+    };
+    std::map<Key, Entry> entries;
+public:
+    bool Accept(const uint256& genesis, const AdQuorum& quorum, const AdPoADPrepareMessage& message) {
+        if (!message.ValidShape() || message.prepare.commitment != message.proposal.batch.Commitment(genesis) ||
+            quorum.anchor != message.proposal.batch.anchor ||
+            quorum.anchor_height != message.proposal.batch.anchor_height ||
+            quorum.assignment != message.proposal.batch.Assignment(genesis) ||
+            !VerifyAdPoADPrepare(genesis, quorum, message.prepare)) return false;
+        const Key key{message.prepare.commitment, message.prepare.round};
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            if (entries.size() >= 256) return false;
+            it = entries.emplace(key, Entry{message.proposal, {}}).first;
+        }
+        return it->second.votes.emplace(message.prepare.vote.member_index, message.prepare.vote).second;
+    }
+    std::optional<AdPoADPrepareCertificate> Complete(const uint256& genesis, const AdQuorum& quorum,
+        const uint256& commitment, uint32_t round) const {
+        const auto it = entries.find({commitment, round});
+        if (it == entries.end() || it->second.votes.size() < AD_POAD_PREPARE_THRESHOLD) return std::nullopt;
+        AdPoADPrepareCertificate cert;
+        cert.round = round;
+        cert.commitment = commitment;
+        size_t n{0};
+        for (const auto& [index, vote] : it->second.votes) {
+            cert.signatures[n++] = vote;
+            if (n == cert.signatures.size()) break;
+        }
+        if (!VerifyAdPoADPrepareCertificate(genesis, quorum, cert)) return std::nullopt;
+        return cert;
+    }
+    template <typename Validator>
+    void Revalidate(const uint256& genesis, Validator&& validate) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            const auto quorum = validate(it->second.proposal.batch, it->second.proposal.events);
+            if (!quorum) { it = entries.erase(it); continue; }
+            auto& votes = it->second.votes;
+            for (auto v = votes.begin(); v != votes.end();) {
+                if (!VerifyAdPoADPrepare(genesis, *quorum,
+                        AdPoADPrepare{1, it->first.second, it->first.first, v->second}))
+                    v = votes.erase(v);
+                else ++v;
+            }
+            if (votes.empty()) it = entries.erase(it);
+            else ++it;
+        }
+    }
+    void Clear() { entries.clear(); }
 };
 
 struct AdPoADPreflight {
