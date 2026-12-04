@@ -6,7 +6,7 @@
 
 namespace adscoin {
 enum class AdDisputeParty : uint8_t { ADVERTISER = 1, PUBLISHER = 2 };
-enum class AdDisputeVerdict : uint8_t { PENDING = 0, UPHOLD_AWARD = 1, CANCEL_AWARD = 2 };
+enum class AdDisputeVerdict : uint8_t { PENDING = 0, UPHOLD_AWARD = 1, CANCEL_AWARD = 2, EXPIRED = 3 };
 
 struct AdDispute {
     uint8_t version{1};
@@ -88,10 +88,16 @@ struct AdDisputeState {
     [[nodiscard]] bool Pending() const { return verdict == 0; }
     [[nodiscard]] bool ValidShape() const {
         if (!opening.ValidShape() || campaign.IsNull() || opened_height == 0 ||
-            resolve_by <= opened_height || verdict > 2) return false;
+            resolve_by <= opened_height || verdict > 3) return false;
         if (Pending()) return resolution.IsNull() && resolved_height == 0;
         return !resolution.IsNull() && resolved_height > opened_height &&
-            resolved_height <= resolve_by;
+            (verdict == 3 ? resolved_height > resolve_by : resolved_height <= resolve_by);
+    }
+    [[nodiscard]] uint256 TimeoutCommitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/Timeout/v1"} << genesis
+          << opening.Commitment(genesis) << opened_height << resolve_by;
+        return h.GetHash();
     }
     [[nodiscard]] uint256 Assignment(const uint256& genesis) const {
         HashWriter h;
@@ -155,6 +161,16 @@ public:
         for (const auto& [id, record] : records)
             if (!record.ValidShape() || id != record.opening.award_id)
                 throw EvoDbInconsistencyError("Invalid dispute record");
+    }
+    // Timeout does not establish fraud or authorize payment. The expired
+    // award remains blocked; ordinary reservation expiry releases its funds.
+    void Expire(uint32_t height) {
+        for (auto& [id, state] : records) {
+            if (!state.Pending() || height <= state.resolve_by) continue;
+            state.verdict = static_cast<uint8_t>(AdDisputeVerdict::EXPIRED);
+            state.resolution = state.TimeoutCommitment(genesis);
+            state.resolved_height = height;
+        }
     }
     [[nodiscard]] bool BlocksSettlement(const uint256& id) const {
         const auto it = records.find(id);
