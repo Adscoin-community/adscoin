@@ -61,6 +61,37 @@ inline bool ViolatesTreasuryGovernanceGate(const CTransaction& tx, bool active)
            (IsTreasuryTransaction(tx) && (!active || !IsTreasuryGovernance(tx) ||
                                          !tx.IsSpecialTxVersion() || tx.IsCoinBase()));
 }
+// Funding and spending activate together, strictly after governance starts.
+inline constexpr bool TreasurySpendActiveAt(int64_t height, const Consensus::Params& params)
+{
+    return TreasuryScheduledAt(height, params) &&
+           params.adscoinTreasurySpendHeight > params.adscoinTreasuryHeight &&
+           params.adscoinTreasurySpendHeight != std::numeric_limits<int>::max() &&
+           height >= params.adscoinTreasurySpendHeight;
+}
+inline constexpr CAmount TreasuryIssuance(int64_t height, const Consensus::Params& params)
+{
+    return TreasurySpendActiveAt(height, params) ? SplitSubsidy(height).treasury : 0;
+}
+inline bool ViolatesTreasuryGate(const CTransaction& tx, int64_t height,
+                                 const Consensus::Params& params)
+{
+    if (!TreasurySpendActiveAt(height, params))
+        return ViolatesTreasuryGovernanceGate(tx, TreasuryScheduledAt(height, params));
+    if (tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND)
+        return !tx.IsSpecialTxVersion() || tx.IsCoinBase();
+    if (tx.IsCoinBase()) return IsTreasuryTransaction(tx);
+    return ViolatesTreasuryGovernanceGate(tx, true);
+}
+inline bool ValidTreasuryCoinbase(const CTransaction& coinbase, CAmount expected)
+{
+    size_t count = 0;
+    for (const auto& out : coinbase.vout) {
+        if (!IsTreasuryScript(out.scriptPubKey)) continue;
+        if (++count > 1 || expected <= 0 || out.nValue != expected) return false;
+    }
+    return count == (expected > 0 ? 1u : 0u);
+}
 // No minting or retrospective accumulation while the spend gate is closed.
 inline constexpr CAmount TreasuryIssuance(int64_t /*height*/) { return 0; }
 }
