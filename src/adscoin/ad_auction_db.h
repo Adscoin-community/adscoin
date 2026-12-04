@@ -63,17 +63,20 @@ public:
             throw EvoDbInconsistencyError("Unreadable advertising award block index");
         return undo.ids;
     }
-    [[nodiscard]] bool OpportunityUsed(const uint256& opportunity) const {
+    [[nodiscard]] std::optional<AdAwardRecord> ReadOpportunity(const uint256& opportunity) const {
         uint256 id;
         const auto key = OpportunityKey(opportunity);
         if (!db.Read(key, id)) {
             if (db.Exists(key)) throw EvoDbInconsistencyError("Unreadable advertising opportunity");
-            return false;
+            return std::nullopt;
         }
         const auto record = Read(id);
         if (!record || record->award.opportunity != opportunity)
             throw EvoDbInconsistencyError("Invalid advertising opportunity index");
-        return true;
+        return record;
+    }
+    [[nodiscard]] bool OpportunityUsed(const uint256& opportunity) const {
+        return ReadOpportunity(opportunity).has_value();
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||

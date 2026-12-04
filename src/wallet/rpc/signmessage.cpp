@@ -4,6 +4,8 @@
 
 #include <key_io.h>
 #include <adscoin/ad_creative_store.h>
+#include <adscoin/ad_auction_db.h>
+#include <adscoin/ad_reservation_db.h>
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
 #include <limits>
@@ -148,6 +150,106 @@ RPCHelpMan getadvertisingcreative()
             const auto bytes = store.Read(hash);
             if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "Creative missing or corrupt");
             return HexStr(*bytes);
+        },
+    };
+}
+
+// Resolve the opportunity against the confirmed chain both before and after
+// disk/network work. Merely reading bytes is never a billable delivery event.
+RPCHelpMan serveadvertising()
+{
+    return RPCHelpMan{"serveadvertising",
+        "Resolve a confirmed advertising opportunity and return its verified creative if available. "
+        "Does not create an impression, receipt or charge.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Opportunity ID returned by requestadvertising"},
+            {"publisher", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected publisher ID"},
+            {"placement", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected placement ID"},
+            {"event", RPCArg::Type::NUM, RPCArg::Optional::NO, "Authorized event type (1, 2 or 3)"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR, "status", "pending, unavailable, fetching or ready"},
+            {RPCResult::Type::STR_HEX, "auction", true, "Confirmed auction ID"},
+            {RPCResult::Type::STR_HEX, "creative", true, "Creative hash"},
+            {RPCResult::Type::NUM, "expires_ms", true, "Delivery deadline"},
+            {RPCResult::Type::STR_HEX, "data", true, "Verified raw creative bytes when ready"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto opportunity = ParseHashV(request.params[0], "opportunity");
+            const auto publisher = ParseHashV(request.params[1], "publisher");
+            const auto placement = ParseHashV(request.params[2], "placement");
+            const auto event = request.params[3].getInt<int>();
+            if (opportunity.IsNull() || publisher.IsNull() || placement.IsNull() || event < 1 || event > 3)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid placement or event");
+            const auto configured = gArgs.GetArg("-addeliverynode", "");
+            if (configured.size() != 64 || !IsHex(configured))
+                throw JSONRPCError(RPC_MISC_ERROR, "Configure the local delivery node first");
+            const auto delivery = uint256S(configured);
+            if (delivery.IsNull()) throw JSONRPCError(RPC_MISC_ERROR, "Invalid local delivery node");
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman || !node->peerman)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            const auto resolve = [&]() -> std::pair<std::string, std::optional<adscoin::AdAwardRecord>> {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                const auto now = GetTime<std::chrono::milliseconds>().count();
+                if (!tip || !evo || !evo->evodb || now <= 0 || tip->nHeight < 0 ||
+                    node->chainman->IsInitialBlockDownload() ||
+                    !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                    return {"unavailable", std::nullopt};
+                adscoin::AdAwardDb awards(*evo->evodb, genesis);
+                adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                const auto parent = tip->GetBlockHash();
+                if (!awards.IsAtTip(parent) || !reservations.IsAtTip(parent) || !campaigns.IsAtTip(parent))
+                    return {"unavailable", std::nullopt};
+                const auto record = awards.ReadOpportunity(opportunity);
+                if (!record) return {"pending", std::nullopt};
+                const auto& award = record->award;
+                if (award.publisher_id != publisher || award.placement_id != placement ||
+                    award.delivery_id != delivery || static_cast<uint64_t>(now) < award.earliest_ms ||
+                    static_cast<uint64_t>(now) > award.latest_ms)
+                    return {"unavailable", std::nullopt};
+                const auto reservation = reservations.ReadRecord(parent, award.Id(genesis));
+                const auto campaign = campaigns.Read(award.campaign_id);
+                if (!reservation || !campaign || !campaign->IsOpen() ||
+                    static_cast<uint64_t>(tip->nHeight) + 1 >= campaign->campaign.expiry_height ||
+                    reservation->campaign != award.campaign_id ||
+                    reservation->award_commitment != award.Commitment(genesis) ||
+                    reservation->released || static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
+                    reservation->prices[event - 1] <= 0 || (reservation->consumed & (1U << (event - 1))))
+                    return {"unavailable", std::nullopt};
+                return {"ready", record};
+            };
+            UniValue result{UniValue::VOBJ};
+            try {
+                const auto [status, record] = resolve();
+                if (!record) { result.pushKV("status", status); return result; }
+                const auto& award = record->award;
+                const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(award.creative_hash);
+                if (!bytes) {
+                    const bool queued = node->peerman->RequestAdvertisingCreative(award.creative_hash);
+                    result.pushKV("status", queued ? "fetching" : "unavailable");
+                } else {
+                    const auto [current_status, current] = resolve();
+                    if (!current || current->award.Commitment(genesis) != award.Commitment(genesis)) {
+                        result.pushKV("status", current ? "unavailable" : current_status);
+                        return result;
+                    }
+                    result.pushKV("status", "ready");
+                    result.pushKV("data", HexStr(*bytes));
+                }
+                result.pushKV("auction", award.Id(genesis).GetHex());
+                result.pushKV("creative", award.creative_hash.GetHex());
+                result.pushKV("expires_ms", static_cast<int64_t>(award.latest_ms));
+                return result;
+            } catch (const EvoDbInconsistencyError&) {
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state inconsistent");
+            }
         },
     };
 }
