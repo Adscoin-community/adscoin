@@ -1259,7 +1259,7 @@ static RPCHelpMan submitadvertising()
         "Validate and submit a signed advertising protocol message to the local RTB engine and eligible peers.\n"
         "Acceptance is local and does not guarantee peer delivery or on-chain confirmation.",
         {
-            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig, adaward or adpoadvote"},
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig, adaward, adpoadvote or adpoadcert"},
             {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized signed message body without network header"},
         },
         RPCResult{RPCResult::Type::BOOL, "", "True if locally accepted"},
@@ -1272,6 +1272,7 @@ static RPCHelpMan submitadvertising()
             else if (command == NetMsgType::ADAWARD) limit = adscoin::AD_PEER_AWARD_LIMIT;
             else if (command == NetMsgType::ADAWARDSIG) limit = adscoin::AD_PEER_SIGNATURE_LIMIT;
             else if (command == NetMsgType::ADPOADVOTE) limit = adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES;
+            else if (command == NetMsgType::ADPOADCERT) limit = adscoin::AdSettlement::MAX_WIRE_BYTES;
             else throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown advertising command");
             const auto& hex = request.params[1].get_str();
             if (hex.empty() || hex.size() > limit * 2 || hex.size() % 2)
