@@ -124,6 +124,16 @@ public:
         reservations.ReplaceWith(std::move(trial));
         return true;
     }
+    [[nodiscard]] std::optional<AdBudgetReservation> ReadReservation(const uint256& id) const {
+        const auto it = reservations.Records().find(id);
+        if (it == reservations.Records().end()) return std::nullopt;
+        return it->second;
+    }
+    [[nodiscard]] std::optional<AdDisputeState> ReadDispute(const uint256& id) const {
+        const auto it = disputes.Records().find(id);
+        if (it == disputes.Records().end()) return std::nullopt;
+        return it->second;
+    }
     [[nodiscard]] bool OpenDispute(const CTransaction& tx, uint32_t resolve_by) {
         if (staged || failed) return false;
         const auto p = DecodeAdDisputePayload<AdDispute>(tx, TRANSACTION_ADSCOIN_AD_DISPUTE);
