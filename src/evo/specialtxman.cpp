@@ -318,9 +318,9 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
         case TRANSACTION_ADSCOIN_AD_NODE_SLASH:
         case TRANSACTION_ADSCOIN_AD_AWARD:
         case TRANSACTION_ADSCOIN_AD_NODE_RETIRE: {
-            // Only block prepass is supported here. Full authorization is
-            // performed in Chainstate against the ordered UTXO view.
-            if (!chain || !pindexPrev || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
+            // Block prepass checks shape; standalone admission and mining
+            // validate against confirmed advertising state without DB writes.
+            if (!pindexPrev || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
                 !adscoin::AdvertisingScheduledAt(int64_t{pindexPrev->nHeight}+1, m_consensus_params))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-context");
             bool valid = false;
@@ -339,6 +339,23 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             default: break;
             }
             if (!valid) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-payload");
+            if (!chain) {
+                try {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(m_consensus_params, *pindexPrev);
+                    adscoin::AdChainState db{m_evodb, m_consensus_params.hashGenesisBlock};
+                    if (!policy || !db.IsAtTip(pindexPrev->GetBlockHash()))
+                        return state.Error("Advertising confirmed state unavailable");
+                    for (const auto& in : tx.vin)
+                        if (view.AccessCoin(in.prevout).IsSpent())
+                            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-unconfirmed-input");
+                    auto candidate = db.Begin(*pindexPrev);
+                    if (!adscoin::ProcessAdTransaction(*candidate, tx, view,
+                            m_consensus_params.hashGenesisBlock, *policy))
+                        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-state");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
             return true;
         }
         case TRANSACTION_ADSCOIN_TREASURY_SPEND:
