@@ -48,6 +48,9 @@ public:
         return !staged && !failed && !HasAdNodeBondOutput(tx) &&
             campaigns.Register(genesis, tx, height);
     }
+    [[nodiscard]] std::optional<AdAwardRecord> ReadAward(const uint256& id) const {
+        return awards.Read(id);
+    }
     [[nodiscard]] std::optional<AdCampaignState> ReadCampaign(const uint256& id) const {
         return campaigns.Read(id);
     }
