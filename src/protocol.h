@@ -319,6 +319,7 @@ inline constexpr const char* ADEQUIVOCATION{"adequivoc"};
 inline constexpr const char* ADPOADVOTE{"adpoadvote"};
 inline constexpr const char* ADDISPVOTE{"addispvote"};
 inline constexpr const char* ADDISPKEY{"addispkey"};
+inline constexpr const char* ADDISPEVID{"addispevid"};
 inline constexpr const char* ADPOADCERT{"adpoadcert"};
 }; // namespace NetMsgType
 
@@ -421,6 +422,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADPOADVOTE,
     NetMsgType::ADDISPVOTE,
     NetMsgType::ADDISPKEY,
+    NetMsgType::ADDISPEVID,
     NetMsgType::ADEQUIVOCATION,
 })};
 

@@ -89,6 +89,28 @@ struct AdDisputeEncryptionKey {
     }
 };
 
+struct AdPrivateEvidenceNotice {
+    uint8_t version{1};
+    uint256 award, assignment, anchor, evidence, recipient, key_commitment, content;
+    std::array<uint8_t, 65> signature{};
+    static constexpr size_t WIRE_SIZE = 1 + 32 * 7 + 65;
+    SERIALIZE_METHODS(AdPrivateEvidenceNotice, obj) {
+        READWRITE(obj.version, obj.award, obj.assignment, obj.anchor, obj.evidence,
+            obj.recipient, obj.key_commitment, obj.content, obj.signature);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return version == 1 && !award.IsNull() && !assignment.IsNull() &&
+            !anchor.IsNull() && !evidence.IsNull() && !recipient.IsNull() &&
+            !key_commitment.IsNull() && !content.IsNull();
+    }
+    [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/EvidenceNotice/v1"} << genesis
+          << version << award << assignment << anchor << evidence << recipient << key_commitment << content;
+        return h.GetHash();
+    }
+};
+
 struct AdDisputeVote {
     uint256 award;
     uint256 findings;

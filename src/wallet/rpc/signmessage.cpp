@@ -722,13 +722,84 @@ RPCHelpMan getadvertisingresolutioncertificate()
 
 // The encryption key is generated and retained by the verifier's encryption
 // service. Only its public half crosses this RPC boundary.
+RPCHelpMan publishadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"publishadvertisingdisputeevidence",
+        "Authenticate and announce a locally stored encrypted evidence packet as the dispute opener.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
+         {"content", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Encrypted content hash"}},
+        RPCResult{RPCResult::Type::BOOL, "", "Announcement accepted"},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Network unavailable");
+            const auto award_id = ParseHashV(request.params[0], "award");
+            const auto content = ParseHashV(request.params[1], "content");
+            const auto raw = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(content);
+            if (!raw) throw JSONRPCError(RPC_INVALID_PARAMETER, "Encrypted packet unavailable");
+            DataStream stream{Span<const uint8_t>{*raw}};
+            adscoin::AdPrivateEvidence packet;
+            stream >> packet;
+            if (!stream.empty() || !packet.ValidShape() || packet.award != award_id)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encrypted packet");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            adscoin::AdPrivateEvidenceNotice notice;
+            notice.award = award_id;
+            notice.assignment = packet.assignment;
+            notice.anchor = packet.anchor;
+            notice.evidence = packet.evidence;
+            notice.recipient = packet.recipient;
+            notice.content = content;
+            for (const auto& raw_key : node->peerman->GetAdvertisingDisputeKeys(award_id)) {
+                DataStream input{Span<const uint8_t>{raw_key}};
+                adscoin::AdDisputeEncryptionKey key;
+                input >> key;
+                if (input.empty() && key.slot.node_id == packet.recipient &&
+                    key.slot.anchor == packet.anchor && key.slot.assignment == packet.assignment &&
+                    key.encryption_key == packet.recipient_key)
+                    notice.key_commitment = key.Commitment(genesis);
+            }
+            if (!notice.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Recipient authorization unavailable");
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                adscoin::AdAwardDb awards(*evo->evodb, genesis);
+                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                const auto block = tip->GetBlockHash();
+                if (!disputes.IsAtTip(block) || !awards.IsAtTip(block) || !campaigns.IsAtTip(block))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Dispute state unavailable");
+                const auto state = disputes.ReadRecord(block, award_id);
+                const auto award = awards.Read(award_id);
+                if (!state || !award || !state->Pending() || state->opening.evidence != notice.evidence ||
+                    state->Assignment(genesis) != notice.assignment)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Dispute mismatch");
+                const auto campaign = campaigns.Read(award->award.campaign_id);
+                if (!campaign) throw JSONRPCError(RPC_MISC_ERROR, "Campaign unavailable");
+                const CKeyID signer{state->opening.party == 1 ? campaign->campaign.advertiser_key : award->award.publisher_key};
+                LOCK(wallet->cs_wallet);
+                EnsureWalletIsUnlocked(*wallet);
+                if (!SignAdWalletAuthorization(*wallet, notice.Commitment(genesis), signer, notice.signature))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Dispute opener signature unavailable");
+            }
+            DataStream wire{};
+            wire << notice;
+            return !node->peerman->SubmitAdvertising(NetMsgType::ADDISPEVID, wire);
+        },
+    };
+}
+
 RPCHelpMan decryptadvertisingdisputeevidence()
 {
     return RPCHelpMan{"decryptadvertisingdisputeevidence",
         "Retrieve and decrypt evidence addressed to an assigned verifier using its encrypted wallet key. Returns plaintext only through the local authenticated RPC.",
         {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
          {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Verifier ID"},
-         {"content", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Encrypted content hash"}},
+         {"content", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Encrypted content hash; omit to use authenticated announcement"}},
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::BOOL, "available", "Verified plaintext available"},
             {RPCResult::Type::BOOL, "requested", "Encrypted content requested"},
@@ -742,7 +813,17 @@ RPCHelpMan decryptadvertisingdisputeevidence()
             if (!node || !node->peerman || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
             const auto award = ParseHashV(request.params[0], "award");
             const auto id = ParseHashV(request.params[1], "node");
-            const auto hash = ParseHashV(request.params[2], "content");
+            uint256 hash;
+            if (!request.params[2].isNull()) hash = ParseHashV(request.params[2], "content");
+            else {
+                for (const auto& raw : node->peerman->GetAdvertisingEvidenceNotices(award)) {
+                    DataStream input{Span<const uint8_t>{raw}};
+                    adscoin::AdPrivateEvidenceNotice notice;
+                    input >> notice;
+                    if (input.empty() && notice.recipient == id) hash = notice.content;
+                }
+                if (hash.IsNull()) throw JSONRPCError(RPC_MISC_ERROR, "Authenticated evidence announcement unavailable");
+            }
             const auto keys = node->peerman->GetAdvertisingDisputeKeys(award);
             std::optional<adscoin::AdDisputeEncryptionKey> recipient;
             for (const auto& raw : keys) {
