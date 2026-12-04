@@ -9,6 +9,8 @@
 #include <net_processing.h>
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
+#include <adscoin/ad_poad_proposal.h>
+#include <key_io.h>
 #include <validation.h>
 #include <evo/evochainstate.h>
 #include <chainparams.h>
@@ -108,29 +110,7 @@ struct AdvertisingSettlementWorker {
             fs::u8path("adsettlement-budget-" + WalletId(name).GetHex() + ".dat");
     }
 
-    bool SaveBudget(WalletContext& context, const std::string& name, CAmount total)
-    {
-        const auto path = BudgetPath(context, name);
-        const auto tmp = context.args->GetDataDirNet() /
-            fs::u8path(strprintf("adsettlement-budget.%016x.tmp", GetRand<uint64_t>()));
-        AutoFile file{fsbridge::fopen(tmp, "wb")};
-        if (file.IsNull()) return false;
-        bool written{false};
-        try {
-            HashedSourceWriter writer{file};
-            writer << Budget{1, Params().GetConsensus().hashGenesisBlock, WalletId(name), total};
-            file << writer.GetHash();
-            written = FileCommit(file.Get());
-        } catch (const std::exception& e) {
-            LogPrintf("Settlement budget write failed: %s\n", e.what());
-        }
-        const bool closed = file.fclose() == 0;
-        if (written && closed && RenameOver(tmp, path)) return true;
-        remove(tmp);
-        return false;
-    }
-
-    bool LoadBudget(WalletContext& context, const std::string& name)
+    bool LoadLegacyBudget(WalletContext& context, const std::string& name)
     {
         const auto path = BudgetPath(context, name);
         AutoFile file{fsbridge::fopen(path, "rb")};
@@ -139,7 +119,7 @@ struct AdvertisingSettlementWorker {
             if (fs::exists(path, ec) || ec) return false;
             // Do not recreate a missing ledger once initialized in this process.
             if (reserved_total != 0) return false;
-            return SaveBudget(context, name, 0);
+            return true;
         }
         try {
             Budget budget;
@@ -157,9 +137,52 @@ struct AdvertisingSettlementWorker {
         } catch (const std::exception&) { return false; }
     }
 
+    bool LoadBudget(WalletContext& context, CWallet& wallet, const std::string& name)
+    {
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        // Read the legacy file before acquiring the wallet lock. If a legacy
+        // ledger exists but is corrupt, do not initialize a fresh counter.
+        const bool legacy_ok = LoadLegacyBudget(context, name);
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch(wallet.GetDatabase());
+        int64_t stored{0};
+        if (batch.HasAdSettlementBudget(genesis)) {
+            if (!batch.ReadAdSettlementBudget(genesis, stored) || !MoneyRange(stored)) return false;
+            // The database survives a missing legacy file and a wallet rename.
+            reserved_total = std::max<CAmount>(reserved_total, stored);
+            if (reserved_total != stored && !batch.WriteAdSettlementBudget(genesis, reserved_total)) return false;
+            return true;
+        }
+        if (!legacy_ok || !MoneyRange(reserved_total)) return false;
+        return batch.WriteAdSettlementBudget(genesis, reserved_total);
+    }
+
+    bool ReserveBudget(CWallet& wallet, CAmount limit, CAmount fee)
+    {
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch(wallet.GetDatabase());
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        int64_t stored{0};
+        if (!batch.ReadAdSettlementBudget(genesis, stored) || !MoneyRange(stored) ||
+            stored < reserved_total || stored > limit || fee <= 0 || fee > limit - stored) return false;
+        const auto total = stored + fee;
+        if (!batch.WriteAdSettlementBudget(genesis, total)) return false;
+        reserved_total = total;
+        return true;
+    }
+
+    static fs::path JournalPath(WalletContext& context, const std::string& name)
+    {
+        return context.args->GetDataDirNet() /
+            fs::u8path("adsettlement-" + WalletId(name).GetHex() + ".dat");
+    }
+
     void Load(WalletContext& context, const std::string& name)
     {
-        const auto path = context.args->GetDataDirNet() / "adsettlement.dat";
+        auto path = JournalPath(context, name);
+        std::error_code ec;
+        if (!fs::exists(path, ec) && !ec)
+            path = context.args->GetDataDirNet() / "adsettlement.dat";
         AutoFile file{fsbridge::fopen(path, "rb")};
         if (file.IsNull()) { loaded = true; return; }
         try {
@@ -211,7 +234,7 @@ struct AdvertisingSettlementWorker {
             LogPrintf("Settlement journal write failed: %s\n", e.what());
         }
         const bool closed = file.fclose() == 0;
-        if (written && closed && RenameOver(tmp, dir / "adsettlement.dat")) return true;
+        if (written && closed && RenameOver(tmp, JournalPath(context, name))) return true;
         remove(tmp);
         return false;
     }
@@ -226,7 +249,7 @@ struct AdvertisingSettlementWorker {
         }
         if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions()) return;
         if (!budget_ready) {
-            budget_ready = LoadBudget(context, name);
+            budget_ready = LoadBudget(context, *selected, name);
             if (!budget_ready) {
                 LogPrintf("Automatic settlement paused: budget ledger unavailable\n");
                 return;
@@ -304,6 +327,22 @@ struct AdvertisingSettlementWorker {
                     stream >> settlement;
                     if (!stream.empty() || !settlement.ValidShape() || settlement.events.empty() ||
                         settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) != commitment) continue;
+                    {
+                        LOCK(cs_main);
+                        const auto* tip = node->chainman->ActiveChain().Tip();
+                        auto* evo = node->chainman->ActiveEvoIfLoaded();
+                        if (!tip || !evo || !evo->evodb) continue;
+                        adscoin::AdChainState chain(*evo->evodb, Params().GetConsensus().hashGenesisBlock);
+                        if (!chain.IsAtTip(tip->GetBlockHash())) continue;
+                        auto candidate = chain.Begin(*tip);
+                        const auto campaign = candidate->Market().ReadCampaign(settlement.batch.campaign_id);
+                        if (!campaign) continue;
+                        LOCK(selected->cs_wallet);
+                        if (!(selected->IsMine(CTxDestination{PKHash(CKeyID{campaign->campaign.advertiser_key})}) & ISMINE_SPENDABLE)) {
+                            state.next = now + std::chrono::minutes{10};
+                            continue;
+                        }
+                    }
                     state.claim = settlement.events.front().ClaimKey(Params().GetConsensus().hashGenesisBlock);
                     state.payload = *payload;
                     // Persist before broadcasting so a crash cannot lose the claim reference.
@@ -320,12 +359,10 @@ struct AdvertisingSettlementWorker {
             const auto reserve = [&](CAmount fee) {
                 if (!budget_ready || fee <= 0 || fee > max_fee ||
                     fee > budget - reserved_total) return false;
-                const auto total = reserved_total + fee;
-                if (!SaveBudget(context, name, total)) {
+                if (!ReserveBudget(*selected, budget, fee)) {
                     budget_ready = false;
                     return false;
                 }
-                reserved_total = total;
                 return true;
             };
             const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node,
