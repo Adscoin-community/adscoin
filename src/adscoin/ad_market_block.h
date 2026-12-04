@@ -5,6 +5,7 @@
 #include <adscoin/ad_db.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_refund.h>
+#include <adscoin/ad_dispute_db.h>
 
 namespace adscoin {
 // Owns the market candidate. All transitions use trial copies, so a rejected
@@ -17,24 +18,28 @@ class AdMarketBlock {
     AdAwardDb& award_db;
     AdClaimDb& claim_db;
     AdReservationDb& reservation_db;
+    AdDisputeDb& dispute_db;
     AdCampaignOverlay campaigns;
     AdAwardOverlay awards;
     AdClaimOverlay claims;
     AdReservedBudget reservations;
+    AdDisputeLedger disputes;
     bool staged{false};
     bool failed{false};
 public:
     AdMarketBlock(const uint256& chain_genesis, const uint256& candidate_parent,
         uint32_t candidate_height, AdCampaignDb& c, AdAwardDb& a,
-        AdClaimDb& p, AdReservationDb& r)
+        AdClaimDb& p, AdReservationDb& r, AdDisputeDb& d)
         : genesis(chain_genesis), parent(candidate_parent), height(candidate_height),
-          campaign_db(c), award_db(a), claim_db(p), reservation_db(r),
+          campaign_db(c), award_db(a), claim_db(p), reservation_db(r), dispute_db(d),
           campaigns([&c](const uint256& id) { return c.Read(id); }),
           awards(a, chain_genesis, candidate_parent), claims(p, candidate_parent),
-          reservations(chain_genesis, r.Read(candidate_parent)) {
+          reservations(chain_genesis, r.Read(candidate_parent)),
+          disputes(chain_genesis, d.Read(candidate_parent)) {
         if (genesis.IsNull() || height == 0 || !c.IsAtTip(parent) ||
             !a.IsAtTip(parent) || !p.IsAtTip(parent) || !reservations.Valid())
             throw EvoDbInconsistencyError("Advertising market parent mismatch");
+        disputes.Expire(height);
     }
     AdMarketBlock(const AdMarketBlock&) = delete;
     AdMarketBlock& operator=(const AdMarketBlock&) = delete;
@@ -91,6 +96,7 @@ public:
         std::map<uint256, AdAuthorizedClaim> authorized;
         CAmount gross = 0;
         for (const auto& event : events) {
+            if (disputes.BlocksSettlement(event.auction_id)) return false;
             const auto record = awards.Read(event.auction_id);
             if (!record || record->award.campaign_id != batch.campaign_id ||
                 record->award.anchor != batch.anchor ||
@@ -118,15 +124,41 @@ public:
         reservations.ReplaceWith(std::move(trial));
         return true;
     }
-    [[nodiscard]] bool Release(const uint256& id, bool dispute_cleared) {
-        return !staged && !failed && reservations.Release(id, height, dispute_cleared);
+    [[nodiscard]] bool OpenDispute(const CTransaction& tx, uint32_t resolve_by) {
+        if (staged || failed) return false;
+        const auto p = DecodeAdDisputePayload<AdDispute>(tx, TRANSACTION_ADSCOIN_AD_DISPUTE);
+        if (!p) return false;
+        const auto award = awards.Read(p->award_id);
+        const auto it = reservations.Records().find(p->award_id);
+        if (!award || it == reservations.Records().end()) return false;
+        const auto campaign = campaigns.Read(award->award.campaign_id);
+        return campaign && disputes.Open(tx, *award, *campaign, it->second, height, resolve_by);
     }
-    [[nodiscard]] bool Refund(const CTransaction& tx, const CCoinsViewCache& view,
-                              bool dispute_cleared) {
-        if (staged || failed || !dispute_cleared) return false;
+    [[nodiscard]] bool ResolveDispute(const CTransaction& tx, const AdQuorum& quorum) {
+        if (staged || failed) return false;
+        return disputes.Resolve(tx, quorum, height);
+    }
+    [[nodiscard]] bool Release(const uint256& id) {
+        return !staged && !failed && !disputes.PendingAward(id) &&
+            reservations.Release(id, height, true);
+    }
+    [[nodiscard]] bool Refund(const CTransaction& tx, const CCoinsViewCache& view) {
+        if (staged || failed) return false;
         const auto payload = DecodeAdRefund(tx);
-        return payload && reservations.Reserved(payload->campaign_id) == 0 &&
-            campaigns.Refund(genesis, tx, height, view);
+        if (!payload || disputes.PendingCampaign(payload->campaign_id)) return false;
+        // Expired reservations are released on a trial ledger so a rejected
+        // refund cannot modify any reservation. Cancelled or timed-out
+        // disputes never authorize payment; funds unlock at normal expiry.
+        auto trial = reservations;
+        for (const auto& [id, record] : reservations.Records()) {
+            if (record.campaign != payload->campaign_id || record.released ||
+                record.Outstanding() == 0) continue;
+            if (disputes.PendingAward(id) || !trial.Release(id, height, true)) return false;
+        }
+        if (trial.Reserved(payload->campaign_id) != 0 ||
+            !campaigns.Refund(genesis, tx, height, view)) return false;
+        reservations.ReplaceWith(std::move(trial));
+        return true;
     }
     // Stage once after complete block validation; on any failure the caller
     // MUST roll back the enclosing EvoDB transaction.
@@ -138,7 +170,8 @@ public:
         if (!campaign_db.Connect(parent, block, campaigns.Changes()) ||
             !award_db.Connect(parent, block, height, awards.Changes()) ||
             !claim_db.Connect(parent, block, height, claims.Changes()) ||
-            !reservation_db.Connect(parent, block, height, reservations)) return false;
+            !reservation_db.Connect(parent, block, height, reservations) ||
+            !dispute_db.Connect(parent, block, height, disputes)) return false;
         staged = true;
         failed = false;
         return true;
