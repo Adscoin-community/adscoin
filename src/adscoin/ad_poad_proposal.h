@@ -129,6 +129,18 @@ public:
         }
         return std::nullopt;
     }
+    std::optional<AdPoADViewCertificate> Latest(const uint256& genesis, const AdQuorum& quorum) const {
+        auto it = entries.upper_bound({quorum.anchor, quorum.assignment,
+            std::numeric_limits<uint32_t>::max()});
+        while (it != entries.begin()) {
+            --it;
+            if (std::get<0>(it->first) != quorum.anchor ||
+                std::get<1>(it->first) != quorum.assignment) break;
+            const auto certificate = Complete(genesis, quorum, std::get<2>(it->first));
+            if (certificate) return certificate;
+        }
+        return std::nullopt;
+    }
     // Admit a full verified view certificate without depending on earlier
     // individual messages. Preserve existing entries on failure.
     bool AcceptCertificate(const uint256& genesis, const AdQuorum& quorum,
