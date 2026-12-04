@@ -108,7 +108,7 @@ template <typename AssignmentResolver>
         proof.slot.anchor_height >= height || *challenge_end <= proof.slot.anchor_height ||
         height > *challenge_end) return false;
     const auto state = resolve(proof.slot);
-    if (!state || !state->ValidShape() || state->IsExited() ||
+    if (!state || !state->ValidShape() || !state->IsActive() ||
         state->registration.Id(genesis) != proof.slot.node_id ||
         state->registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER) ||
         state->registered_height > proof.slot.anchor_height ||
@@ -125,7 +125,7 @@ inline bool CheckAdSlashBond(const uint256& genesis, const AdEquivocationProof& 
                              const AdNodeState& state, const CCoinsViewCache& view)
 {
     if (genesis.IsNull() || !proof.ValidShape() || !state.ValidShape() ||
-        state.IsExited() || state.bond.IsNull() ||
+        !state.IsActive() || state.bond.IsNull() ||
         state.registration.Id(genesis) != proof.slot.node_id ||
         state.registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER))
         return false;
@@ -134,6 +134,69 @@ inline bool CheckAdSlashBond(const uint256& genesis, const AdEquivocationProof& 
     return amount && *amount > 0 && !coin.IsSpent() && !coin.IsCoinBase() &&
         coin.nHeight == state.registered_height && coin.out.nValue == *amount &&
         coin.out.scriptPubKey == AdNodeBondScript(proof.slot.node_id);
+}
+// Policy is derived from consensus, not the slash payload. An absent policy
+// or unresolved dispute must prevent the caller from authorizing this path.
+// Burn the penalty in a provably unspendable output and return any remainder
+// to the original owner. No part of the bond can become a miner fee.
+struct AdSlashPolicy {
+    CAmount penalty{0};
+    uint32_t challenge_end{0};
+};
+template <typename AssignmentResolver>
+[[nodiscard]] bool CheckAdNodeSlash(const uint256& genesis, const CTransaction& tx,
+                                    const AdNodeState& state, uint32_t height,
+                                    const std::optional<AdSlashPolicy>& policy,
+                                    const CCoinsViewCache& view,
+                                    AssignmentResolver&& resolve)
+{
+    const auto proof = DecodeAdNodeSlash(tx);
+    if (!proof || !policy || height < state.updated_height ||
+        !VerifyAdEquivocation(genesis, *proof, height, policy->challenge_end, resolve) ||
+        !CheckAdSlashBond(genesis, *proof, state, view) ||
+        tx.IsCoinBase() || tx.vin.empty() || tx.vout.empty() ||
+        HasAdEscrowOutput(tx) || HasAdNodeBondOutput(tx)) return false;
+    const auto amount = AdNodeCollateral(state.registration.role);
+    if (!amount || policy->penalty <= 0 || policy->penalty > *amount) return false;
+    const CAmount remainder = *amount - policy->penalty;
+    const auto& owner = state.registration.owner_key;
+    const CScript refund = CScript{} << OP_DUP << OP_HASH160
+        << std::vector<unsigned char>(owner.begin(), owner.end()) << OP_EQUALVERIFY << OP_CHECKSIG;
+    const auto evidence = proof->Id(genesis);
+    const CScript burn = CScript{} << OP_RETURN
+        << std::vector<unsigned char>(evidence.begin(), evidence.end());
+    // Canonical first outputs: penalty, then optional owner refund.
+    if (tx.vout[0] != CTxOut{policy->penalty, burn}) return false;
+    size_t fixed = 1;
+    if (remainder > 0) {
+        if (tx.vout.size() < 2 || tx.vout[1] != CTxOut{remainder, refund}) return false;
+        ++fixed;
+    }
+    std::set<COutPoint> seen;
+    size_t bonds = 0;
+    CAmount ordinary = 0;
+    for (const auto& in : tx.vin) {
+        if (in.prevout.IsNull() || !seen.insert(in.prevout).second) return false;
+        const auto& coin = view.AccessCoin(in.prevout);
+        if (coin.IsSpent() || !MoneyRange(coin.out.nValue)) return false;
+        if (in.prevout == state.bond) {
+            if (!in.scriptSig.empty()) return false;
+            ++bonds;
+        } else {
+            if (AdNodeBondId(coin.out.scriptPubKey) || AdEscrowCampaign(coin.out.scriptPubKey) ||
+                ordinary > MAX_MONEY - coin.out.nValue) return false;
+            ordinary += coin.out.nValue;
+        }
+    }
+    if (bonds != 1 || ordinary > MAX_MONEY - *amount) return false;
+    CAmount change = 0;
+    for (size_t i = fixed; i < tx.vout.size(); ++i) {
+        const auto& out = tx.vout[i];
+        if (!MoneyRange(out.nValue) || change > MAX_MONEY - out.nValue ||
+            out.scriptPubKey == burn) return false;
+        change += out.nValue;
+    }
+    return change <= ordinary;
 }
 }
 #endif
