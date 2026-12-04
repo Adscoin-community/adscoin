@@ -21,6 +21,7 @@
 #include <util/fs_helpers.h>
 #include <random.h>
 #include <util/moneystr.h>
+#include <util/strencodings.h>
 #include <map>
 #include <functional>
 #include <optional>
@@ -45,6 +46,8 @@
 #include <system_error>
 
 namespace wallet {
+bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
+    const uint256& id, const std::vector<uint8_t>& bytes);
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(CAmount)>& reserve_fee);
@@ -683,6 +686,32 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
+    if (context.args->IsArgSet("-adverifierwallet") &&
+        context.args->IsArgSet("-adverifiernode")) {
+        const auto name = context.args->GetArg("-adverifierwallet", "");
+        const auto id_hex = context.args->GetArg("-adverifiernode", "");
+        if (id_hex.size() == 64 && IsHex(id_hex)) {
+            const auto id = uint256S(id_hex);
+            if (!id.IsNull()) {
+                auto cursor = std::make_shared<std::optional<uint256>>();
+                context.scheduler->scheduleEvery([&context, name, id, cursor] {
+                    auto* node = context.node_context;
+                    if (!node || !node->peerman || !node->chainman) return;
+                    for (const auto& wallet : GetWallets(context)) {
+                        if (wallet->GetName() != name || wallet->IsLocked()) continue;
+                        uint256 commitment;
+                        const auto payload = node->peerman->NextAdvertisingPoADProposal(*cursor, commitment);
+                        if (!payload) { cursor->reset(); return; }
+                        *cursor = commitment;
+                        (void)TryAutomaticAdvertisingVote(*wallet, *node, id, *payload);
+                        return;
+                    }
+                }, 10s);
+            }
+        } else {
+            LogPrintf("Automatic PoAD verifier disabled: invalid node identifier\n");
+        }
+    }
     if (context.args->IsArgSet("-adsettlementwallet") &&
         context.args->IsArgSet("-adsettlementmaxfee") &&
         context.args->IsArgSet("-adsettlementbudget")) {
