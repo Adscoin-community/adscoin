@@ -36,29 +36,30 @@ inline std::optional<uint256> AdPoADRoot(std::vector<uint256> level)
 }
 
 struct AdPoADBatch {
-    uint8_t version{1};
+    uint8_t version{2};
     uint256 campaign_id;
     uint256 anchor;
     uint32_t anchor_height{0};
     uint32_t epoch{0};
     uint32_t count{0};
     uint256 root;
+    uint32_t sequence{0}; // campaign-global settlement sequence, starting at one
     SERIALIZE_METHODS(AdPoADBatch, obj) {
         READWRITE(obj.version, obj.campaign_id, obj.anchor, obj.anchor_height,
-                  obj.epoch, obj.count, obj.root);
+                  obj.epoch, obj.count, obj.root, obj.sequence);
     }
     [[nodiscard]] bool ValidShape() const {
-        return version == 1 && !campaign_id.IsNull() && !anchor.IsNull() &&
+        return version == 2 && sequence > 0 && !campaign_id.IsNull() && !anchor.IsNull() &&
             anchor_height > 0 && count > 0 && !root.IsNull();
     }
     [[nodiscard]] uint256 Assignment(const uint256& genesis) const {
         HashWriter h;
-        h << std::string_view{"AdsCoin/PoAD/Assignment/v1"} << genesis << campaign_id << epoch;
+        h << std::string_view{"AdsCoin/PoAD/Assignment/v2"} << genesis << campaign_id << epoch << sequence;
         return h.GetHash();
     }
     [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
         HashWriter h;
-        h << std::string_view{"AdsCoin/PoAD/Batch/v1"} << genesis << *this;
+        h << std::string_view{"AdsCoin/PoAD/Batch/v2"} << genesis << *this;
         return h.GetHash();
     }
 };
@@ -67,10 +68,11 @@ struct AdPoADBatch {
 // The caller must still resolve confirmed awards and check reservations.
 inline std::optional<AdPoADBatch> BuildAdPoADBatch(const uint256& genesis,
     const uint256& campaign, const uint256& anchor, uint32_t anchor_height,
-    uint32_t epoch, std::vector<AdDeliveryEvent>& events, uint32_t max_events)
+    uint32_t epoch, std::vector<AdDeliveryEvent>& events, uint32_t max_events,
+    uint32_t sequence)
 {
     if (genesis.IsNull() || campaign.IsNull() || anchor.IsNull() ||
-        !anchor_height || events.empty() || events.size() > max_events ||
+        !anchor_height || !sequence || events.empty() || events.size() > max_events ||
         events.size() > std::numeric_limits<uint32_t>::max()) return std::nullopt;
     auto sorted = events;
     std::sort(sorted.begin(), sorted.end(), [&](const auto& a, const auto& b) {
@@ -92,6 +94,7 @@ inline std::optional<AdPoADBatch> BuildAdPoADBatch(const uint256& genesis,
     batch.anchor = anchor;
     batch.anchor_height = anchor_height;
     batch.epoch = epoch;
+    batch.sequence = sequence;
     batch.count = static_cast<uint32_t>(sorted.size());
     batch.root = *root;
     events.swap(sorted);
