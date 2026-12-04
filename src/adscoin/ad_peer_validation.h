@@ -26,12 +26,14 @@ class AdPeerValidation {
     AdNodeDb nodes;
     AdReservationDb reservations;
     uint64_t now;
-    [[nodiscard]] bool Request(const AdPeerRequest& p, bool closed) const {
+    [[nodiscard]] bool Request(const AdPeerRequest& p, bool closed, bool signed_request = true) const {
         const auto& r = p.opportunity;
         const auto epoch = AdEpochAt(policy.epochs, static_cast<uint32_t>(parent.nHeight) + 1);
         return epoch && *epoch == r.epoch && ValidAdPeerTime(r, policy, now, closed) &&
             ValidAdEpochAnchor(policy.epochs, parent, r.epoch, r.anchor_height, r.anchor) &&
-            p.Verify(genesis);
+            p.ValidShape() && r.publisher_id == AdPublisherId(genesis, r.publisher_key) &&
+            r.placement_id == AdPlacementId(genesis, r.publisher_id, p.placement_nonce) &&
+            (!signed_request || p.Verify(genesis));
     }
     [[nodiscard]] bool Eligible(const AdOpportunity& r,
                                  const std::map<uint256, AdNodeState>& snapshot) const {
@@ -77,6 +79,21 @@ public:
     }
     [[nodiscard]] bool Verify(const AdPeerBid& p) const {
         return now < p.request.opportunity.closes_ms && Revalidate(p);
+    }
+    [[nodiscard]] bool CanSign(const AdPeerRequest& p, const uint160& key) const {
+        if (p.opportunity.publisher_key != key || !Request(p, false, false)) return false;
+        const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
+        return snapshot && Eligible(p.opportunity, *snapshot);
+    }
+    [[nodiscard]] bool CanSign(const AdPeerBid& p, const uint160& key) const {
+        if (!p.ValidShape() || !Verify(p.request)) return false;
+        const auto& r = p.request.opportunity;
+        const auto c = campaigns.Read(p.bid.campaign_id);
+        return c && c->ValidShape() && c->IsOpen() && c->campaign.Id(genesis) == p.bid.campaign_id &&
+            c->campaign.advertiser_key == key && c->registered_height <= r.anchor_height &&
+            r.anchor_height < c->campaign.expiry_height &&
+            p.bid.request == r.Commitment(genesis) && p.terms.Authenticates(genesis, c->campaign) &&
+            p.terms.Allows(r, p.bid) && Budget(*c, p.bid);
     }
     struct AwardSigners { uint160 advertiser; uint160 exchange; };
     [[nodiscard]] std::optional<AwardSigners> ResolveAwardSigners(const AdAwardPayload& p) const {
