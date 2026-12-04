@@ -312,10 +312,23 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
     const bool treasury_governance = pindexPrev &&
         adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, consensusParams);
     const int64_t treasury_height = pindexPrev ? int64_t{pindexPrev->nHeight} + 1 : 0;
-    // Do not admit any reserved advertising transaction or escrow funding
-    // until the complete authorized spending and refund paths are activated.
-    if (adscoin::IsAdTransaction(tx) || adscoin::HasAdEscrowOutput(tx) || adscoin::HasAdNodeBondOutput(tx))
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-advertising-disabled");
+    const bool advertising = adscoin::IsAdTransaction(tx);
+    const bool advertising_active = pindexPrev &&
+        adscoin::AdvertisingScheduledAt(treasury_height, consensusParams);
+    const bool escrow_output = adscoin::HasAdEscrowOutput(tx);
+    const bool bond_output = adscoin::HasAdNodeBondOutput(tx);
+    if (advertising || escrow_output || bond_output) {
+        if (!advertising_active)
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-advertising-disabled");
+        if (!advertising || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
+            !DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003) ||
+            tx.nType == TRANSACTION_ADSCOIN_AD_ESCROW)
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-advertising-type");
+        if ((escrow_output && tx.nType != TRANSACTION_ADSCOIN_AD_CAMPAIGN &&
+             tx.nType != TRANSACTION_ADSCOIN_AD_SETTLEMENT) ||
+            (bond_output && tx.nType != TRANSACTION_ADSCOIN_AD_NODE_REGISTER))
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-advertising-output");
+    }
     if (adscoin::IsTreasuryTransaction(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
     }
@@ -349,6 +362,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                !(advertising_active && advertising) &&
                 !(treasury_governance && adscoin::IsTreasuryGovernance(tx)) &&
                 !(adscoin::TreasurySpendActiveAt(treasury_height, consensusParams) && tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
@@ -855,6 +869,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
+
+    // Until candidate-local reservation/conflict tracking exists in the pool,
+    // advertising transactions may only enter through fully validated blocks.
+    if (adscoin::IsAdTransaction(tx))
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "advertising-mempool-disabled");
 
     if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         // quorum commitment is not allowed outside of blocks
