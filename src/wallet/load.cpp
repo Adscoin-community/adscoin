@@ -677,7 +677,15 @@ struct AdvertisingSettlementWorker {
         if (ids->empty()) { cursor.reset(); return; }
         auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
         if (it == ids->end()) it = ids->begin();
+        // Bound funded work per scheduler tick. Serial admission makes each
+        // accepted transaction visible to subsequent fee-input selection.
+        static constexpr size_t MAX_SETTLEMENT_ATTEMPTS_PER_TICK{4};
+        size_t attempts{0};
+        std::set<uint256> attempted_campaigns;
         for (size_t scanned = 0; scanned < ids->size(); ++scanned) {
+            if (attempts >= MAX_SETTLEMENT_ATTEMPTS_PER_TICK ||
+                !budget_ready || reserved_total > budget || selected->IsLocked() ||
+                !selected->GetBroadcastTransactions()) break;
             const auto commitment = *it;
             cursor = commitment;
             if (++it == ids->end()) it = ids->begin();
@@ -733,7 +741,21 @@ struct AdvertisingSettlementWorker {
                     }
                 } catch (const std::exception&) { continue; }
             }
-            if (reserved_total > budget) return;
+            // Different commitments may spend the same campaign escrow.
+            // Decode archived and newly acquired certificates identically
+            // before permitting one attempt per campaign in this tick.
+            uint256 campaign_id;
+            try {
+                DataStream stream{Span<const uint8_t>{state.payload}};
+                adscoin::AdSettlement settlement;
+                stream >> settlement;
+                if (!stream.empty() || !settlement.ValidShape() ||
+                    settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) != commitment)
+                    continue;
+                campaign_id = settlement.batch.campaign_id;
+            } catch (const std::exception&) { continue; }
+            if (!attempted_campaigns.insert(campaign_id).second) continue;
+            ++attempts;
             const auto reserve = [&](const CTransaction& tx, CAmount fee) {
                 if (!budget_ready || fee <= 0 || fee > max_fee) return false;
                 if (!ReserveBudget(*selected, commitment, tx, budget, fee)) {
@@ -756,10 +778,13 @@ struct AdvertisingSettlementWorker {
                 state.next = now + std::chrono::seconds{30 * (1U << state.failures)};
             }
             dirty = true;
-            if (Save(context, name)) dirty = false;
-            else LogPrintf("Unable to persist automatic settlement journal; will retry\n");
-            // One attempted transaction per scheduler tick.
-            return;
+            if (!Save(context, name)) {
+                LogPrintf("Unable to persist automatic settlement journal; will retry\n");
+                return; // Do not fund further work until the journal is durable.
+            }
+            dirty = false;
+            // A failed durable budget operation must be reconciled next tick.
+            if (!budget_ready) return;
         }
     }
 };
