@@ -24,6 +24,7 @@
 #include <util/moneystr.h>
 #include <util/strencodings.h>
 #include <map>
+#include <set>
 #include <functional>
 #include <optional>
 
@@ -295,6 +296,9 @@ struct AdvertisingPenaltyWorker {
 struct AdvertisingSettlementWorker {
     using Clock = std::chrono::steady_clock;
     std::optional<uint256> cursor;
+    // Independent discovery cursor: a busy archived retry queue must not
+    // pin discovery to the first 256 network certificates.
+    std::optional<uint256> discovery_cursor;
     struct Retry {
         Clock::time_point next;
         unsigned failures{0};
@@ -542,8 +546,15 @@ struct AdvertisingSettlementWorker {
         }
         if (!loaded) Load(context, name);
         if (!journal_readable) return;
-        auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
+        auto ids = node->peerman->ListAdvertisingPoAD(discovery_cursor, 256);
         if (!ids) return;
+        if (ids->empty() && discovery_cursor) {
+            discovery_cursor.reset();
+            ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
+            if (!ids) return;
+        }
+        // Advance discovery only as candidates are inspected below, not
+        // merely because the network returned a page.
         const auto now = Clock::now();
         uint32_t compact_before{0};
         // The claim index is authoritative even after later settlements of
@@ -581,6 +592,7 @@ struct AdvertisingSettlementWorker {
         for (auto it = retry.begin(); it != retry.end();) {
             if (it->second.claim.IsNull() && it->second.payload.empty() &&
                 (it->second.txid.IsNull() || !node->mempool->get(it->second.txid)) &&
+                it->second.next <= now &&
                 std::find(ids->begin(), ids->end(), it->first) == ids->end()) {
                 it = retry.erase(it);
                 dirty = true;
@@ -646,6 +658,11 @@ struct AdvertisingSettlementWorker {
                 dirty = true;
             }
         }
+        // Preserve page order separately from archived retries. Discovery
+        // advances only through a contiguous inspected prefix of this page.
+        const auto discovered = *ids;
+        size_t discovery_progress{0};
+        std::set<uint256> inspected;
         // Include archived, no-longer-confirmed certificates even if the
         // network signing pool discarded them while they were confirmed.
         for (const auto& [commitment, state] : retry) {
@@ -664,6 +681,13 @@ struct AdvertisingSettlementWorker {
             const auto commitment = *it;
             cursor = commitment;
             if (++it == ids->end()) it = ids->begin();
+            if (std::binary_search(discovered.begin(), discovered.end(), commitment)) {
+                inspected.insert(commitment);
+                while (discovery_progress < discovered.size() &&
+                    inspected.count(discovered[discovery_progress])) {
+                    discovery_cursor = discovered[discovery_progress++];
+                }
+            }
             // Keep the journal bounded without silently dropping submitted history.
             if (!retry.count(commitment) && retry.size() >= MAX_HISTORY) {
                 LogPrint(BCLog::NET, "Automatic settlement history full; refusing new entries\n");
