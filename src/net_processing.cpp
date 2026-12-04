@@ -582,6 +582,10 @@ struct CNodeState {
     CNodeState(bool is_inbound) : m_is_inbound(is_inbound) {}
 };
 
+namespace {
+std::optional<adscoin::AdPoADSigningPool::Snapshot> ReadPoADSnapshot();
+}
+
 class PeerManagerImpl final : public PeerManager
 {
 public:
@@ -595,10 +599,7 @@ public:
                     llmq::CInstantSendManager& isman,
                     LLMQContext& llmq_ctx, Options opts);
 
-    ~PeerManagerImpl()
-    {
-        RemoveHandlers();
-    }
+    ~PeerManagerImpl();
 
     /** Overridden from CValidationInterface. */
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override
@@ -901,8 +902,9 @@ private:
     adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
+    std::optional<adscoin::AdPoADSigningPool::Snapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
+    void FlushAdvertisingPoAD(bool final_save) EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool m_ad_poad_dirty GUARDED_BY(g_msgproc_mutex){false};
-    std::chrono::steady_clock::time_point m_ad_poad_next_save GUARDED_BY(g_msgproc_mutex){};
     std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
     void TickAdvertising() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
 
@@ -2228,6 +2230,12 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
       m_clhandler{clhandler},
       m_opts{opts}
 {
+    // Load the untrusted disk snapshot before network workers start.
+    if (!opts.ignore_incoming_txs) {
+        auto saved = ReadPoADSnapshot();
+        LOCK(g_msgproc_mutex);
+        m_ad_poad_restore = std::move(saved);
+    }
     // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
     // This argument can go away after Erlay support is complete.
     if (opts.reconcile_txs) {
@@ -2237,6 +2245,7 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
 
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
+    scheduler.scheduleEvery([this] { FlushAdvertisingPoAD(false); }, std::chrono::seconds{30});
     // Stale tip checking and peer eviction are on two different timers, but we
     // don't want them to get out of sync due to drift in the scheduler, so we
     // combine them in one function and schedule at the quicker (peer-eviction)
@@ -6525,6 +6534,33 @@ bool WritePoADSnapshot(const PoADSnapshot& saved)
 }
 } // namespace
 
+PeerManagerImpl::~PeerManagerImpl()
+{
+    RemoveHandlers();
+    // Init stops network workers and the scheduler before destroying us.
+    FlushAdvertisingPoAD(true);
+}
+
+void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
+{
+    std::optional<PoADSnapshot> saved;
+    {
+        LOCK(g_msgproc_mutex);
+        // Do not replace a persisted snapshot before successful chain validation.
+        if (!m_ad_poad_loaded || !m_ad_poad_dirty ||
+            m_ad_poad_signing.IsAtTip(uint256{})) return;
+        saved = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
+        m_ad_poad_dirty = false;
+    }
+    // Disk I/O must not hold either the message-processing or chain lock.
+    if (!WritePoADSnapshot(*saved)) {
+        LOCK(g_msgproc_mutex);
+        m_ad_poad_dirty = true;
+        LogPrintf("Unable to persist PoAD signing pool%s\n",
+                  final_save ? " during shutdown" : "; will retry");
+    }
+}
+
 bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db,
     const adscoin::AdDispatchPolicy& policy)
 {
@@ -6546,10 +6582,11 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
             return validated->quorum;
         };
     if (!m_ad_poad_loaded) {
-        const auto saved = ReadPoADSnapshot();
-        if (saved && m_ad_poad_signing.Restore(genesis, tip.GetBlockHash(), *saved, validate)) {
+        if (m_ad_poad_restore && m_ad_poad_signing.Restore(
+                genesis, tip.GetBlockHash(), *m_ad_poad_restore, validate)) {
             m_ad_poad_dirty = true;
         }
+        m_ad_poad_restore.reset();
         m_ad_poad_loaded = true;
     }
     m_ad_poad_signing.RevalidateTip(tip.GetBlockHash(), validate);
@@ -6813,14 +6850,6 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
         m_ad_award_signing.ResetTip(tip->GetBlockHash());
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
-        if (m_ad_poad_dirty && steady_now >= m_ad_poad_next_save) {
-            m_ad_poad_next_save = steady_now + std::chrono::seconds{30};
-            if (WritePoADSnapshot(m_ad_poad_signing.Save(params.hashGenesisBlock))) {
-                m_ad_poad_dirty = false;
-            } else {
-                LogPrintf("Unable to persist PoAD signing pool; will retry\n");
-            }
-        }
         m_ad_award_signing.Prune(static_cast<uint64_t>(now), policy->max_clock_skew_ms);
         const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
             policy->max_clock_skew_ms, 32);
