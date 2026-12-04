@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_NODE_STATE_H
 #include <adscoin/ad_node_update.h>
 #include <adscoin/ad_node_exit.h>
+#include <adscoin/ad_node_slash.h>
 #include <functional>
 #include <map>
 #include <utility>
@@ -66,6 +67,24 @@ public:
         state->exited_height = height;
         if (!state->IsExited() || !state->ValidShape()) return false;
         changes.insert_or_assign(payload->node_id, *state);
+        return true;
+    }
+
+    template <typename AssignmentResolver>
+    [[nodiscard]] bool Slash(const CTransaction& tx, uint32_t height,
+                             const std::optional<AdSlashPolicy>& policy,
+                             const CCoinsViewCache& view, AssignmentResolver&& resolve) {
+        const auto proof = DecodeAdNodeSlash(tx);
+        if (!proof || !policy) return false;
+        auto state = Read(proof->slot.node_id);
+        if (!state || !CheckAdNodeSlash(genesis, tx, *state, height, policy, view,
+                                        std::forward<AssignmentResolver>(resolve))) return false;
+        state->slash_txid = tx.GetHash().ToUint256();
+        state->slash_evidence = proof->Id(genesis);
+        state->slashed_height = height;
+        state->slashed_amount = policy->penalty;
+        if (!state->IsSlashed() || !state->ValidShape()) return false;
+        changes.insert_or_assign(proof->slot.node_id, *state);
         return true;
     }
 
