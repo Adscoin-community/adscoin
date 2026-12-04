@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_CONSENSUS_POLICY_H
 #include <adscoin/ad_dispatch.h>
 #include <consensus/params.h>
+#include <consensus/consensus.h>
 
 namespace adscoin {
 inline bool AdvertisingScheduledAt(int64_t height, const Consensus::Params& p)
@@ -31,8 +32,10 @@ inline std::optional<AdDispatchPolicy> BuildAdConsensusPolicy(
     policy.max_campaign_blocks = p.adscoinAdMaxCampaignBlocks;
     if (!policy.epochs.Valid() || !policy.liability.Valid(policy.epochs) ||
         policy.min_verifier_age == 0 || policy.max_events == 0 ||
-        policy.max_events > AdSettlement::MAX_EVENTS || policy.max_bids == 0 ||
+        policy.max_events > AdSettlement::MAX_EVENTS ||
+        AdSettlement::HEADER_SIZE + 3 + uint64_t{policy.max_events} * 330 > MAX_TX_EXTRA_PAYLOAD || policy.max_bids == 0 ||
         policy.max_bids > AdAwardPayload::MAX_BIDS ||
+        2048 + uint64_t{policy.max_bids} * 300 > MAX_TX_EXTRA_PAYLOAD ||
         policy.max_campaign_blocks <= policy.epochs.award_lifetime ||
         p.adscoinAdMaxAuctionMs == 0 || p.adscoinAdMaxDeliveryMs == 0 ||
         p.adscoinAdMaxClockSkewMs == 0 || p.adscoinAdFeeKey.IsNull())
