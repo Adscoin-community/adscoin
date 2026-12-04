@@ -6851,6 +6851,34 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingRecovery(
         adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
         if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
         auto candidate = state.Begin(*tip);
+        using AssignmentKey = std::pair<uint256, uint256>;
+        using Rank = std::tuple<size_t, size_t, uint256>;
+        std::map<AssignmentKey, Rank> preferred;
+        for (const auto& [id, proposal] : m_ad_poad_proposals) {
+            const auto& batch = proposal.batch;
+            if (HasPreparedPoADSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, proposal);
+            if (!checked) continue;
+            const auto& quorum = checked->quorum;
+            if (std::none_of(quorum.members.begin(), quorum.members.end(),
+                    [&](const auto& m) { return m.id == verifier; })) continue;
+            uint32_t round{0};
+            size_t lock_rank{1};
+            if (const auto view = m_ad_poad_view.Latest(params.hashGenesisBlock, quorum)) {
+                const auto choice = adscoin::VerifyAdPoADViewCertificate(params.hashGenesisBlock, quorum, *view);
+                if (!choice) continue;
+                round = view->next_round;
+                if (!choice->commitment.IsNull()) {
+                    if (choice->commitment != id) continue;
+                    lock_rank = 0;
+                }
+            }
+            const Rank rank{lock_rank, adscoin::AD_QUORUM_SIZE - m_ad_poad_prepare.VoteCount(id, round), id};
+            const AssignmentKey assignment{quorum.anchor, quorum.assignment};
+            auto [entry, inserted] = preferred.try_emplace(assignment, rank);
+            if (!inserted && rank < entry->second) entry->second = rank;
+        }
         for (auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
              it != m_ad_poad_proposals.end(); ++it) {
             const auto& batch = it->second.batch;
@@ -6859,6 +6887,8 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingRecovery(
                 batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
                 policy->epochs.max_history_depth);
             if (!quorum) continue;
+            const auto selected = preferred.find({quorum->anchor, quorum->assignment});
+            if (selected == preferred.end() || std::get<2>(selected->second) != it->first) continue;
             const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
                 [&](const auto& m) { return m.id == verifier; });
             if (member == quorum->members.end()) continue;
