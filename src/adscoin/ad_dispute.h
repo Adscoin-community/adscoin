@@ -3,6 +3,7 @@
 #ifndef ADSCOIN_AD_DISPUTE_H
 #define ADSCOIN_AD_DISPUTE_H
 #include <adscoin/ad_reserved_budget.h>
+#include <memory>
 
 namespace adscoin {
 enum class AdDisputeParty : uint8_t { ADVERTISER = 1, PUBLISHER = 2 };
@@ -153,29 +154,36 @@ inline bool CheckAdDisputeResolution(const uint256& genesis, const CTransaction&
 
 class AdDisputeLedger {
     const uint256 genesis;
-    std::map<uint256, AdDisputeState> records;
-    std::map<uint256, std::set<uint256>> pending_by_campaign;
-    std::multimap<uint32_t, uint256> deadlines;
+    struct Storage {
+        std::map<uint256, AdDisputeState> records;
+        std::map<uint256, std::set<uint256>> pending_by_campaign;
+        std::multimap<uint32_t, uint256> deadlines;
+    };
+    std::shared_ptr<Storage> storage;
+    void Detach() {
+        if (!storage.unique()) storage = std::make_shared<Storage>(*storage);
+    }
     void IndexPending(const uint256& id, const AdDisputeState& state) {
-        pending_by_campaign[state.campaign].insert(id);
-        deadlines.emplace(state.resolve_by, id);
+        storage->pending_by_campaign[state.campaign].insert(id);
+        storage->deadlines.emplace(state.resolve_by, id);
     }
     void RemovePending(const uint256& id, const AdDisputeState& state) {
-        auto it = pending_by_campaign.find(state.campaign);
-        if (it != pending_by_campaign.end()) {
+        auto it = storage->pending_by_campaign.find(state.campaign);
+        if (it != storage->pending_by_campaign.end()) {
             it->second.erase(id);
-            if (it->second.empty()) pending_by_campaign.erase(it);
+            if (it->second.empty()) storage->pending_by_campaign.erase(it);
         }
-        auto [first, last] = deadlines.equal_range(state.resolve_by);
+        auto [first, last] = storage->deadlines.equal_range(state.resolve_by);
         for (auto d = first; d != last; ++d) {
-            if (d->second == id) { deadlines.erase(d); break; }
+            if (d->second == id) { storage->deadlines.erase(d); break; }
         }
     }
 public:
     AdDisputeLedger(const uint256& chain_genesis, std::map<uint256, AdDisputeState> parent)
-        : genesis(chain_genesis), records(std::move(parent)) {
+        : genesis(chain_genesis), storage(std::make_shared<Storage>()) {
+        storage->records = std::move(parent);
         if (genesis.IsNull()) throw EvoDbInconsistencyError("Invalid dispute chain");
-        for (const auto& [id, record] : records) {
+        for (const auto& [id, record] : storage->records) {
             if (!record.ValidShape() || id != record.opening.award_id)
                 throw EvoDbInconsistencyError("Invalid dispute record");
             if (record.Pending()) IndexPending(id, record);
@@ -184,9 +192,11 @@ public:
     // Timeout does not establish fraud or authorize payment. The expired
     // award remains blocked; ordinary reservation expiry releases its funds.
     void Expire(uint32_t height) {
-        while (!deadlines.empty() && deadlines.begin()->first < height) {
-            const auto id = deadlines.begin()->second;
-            auto& state = records.at(id);
+        if (storage->deadlines.empty() || storage->deadlines.begin()->first >= height) return;
+        Detach();
+        while (!storage->deadlines.empty() && storage->deadlines.begin()->first < height) {
+            const auto id = storage->deadlines.begin()->second;
+            auto& state = storage->records.at(id);
             RemovePending(id, state);
             state.verdict = static_cast<uint8_t>(AdDisputeVerdict::EXPIRED);
             state.resolution = state.TimeoutCommitment(genesis);
@@ -194,41 +204,45 @@ public:
         }
     }
     [[nodiscard]] bool BlocksSettlement(const uint256& id) const {
-        const auto it = records.find(id);
-        return it != records.end() && it->second.verdict !=
+        const auto it = storage->records.find(id);
+        return it != storage->records.end() && it->second.verdict !=
             static_cast<uint8_t>(AdDisputeVerdict::UPHOLD_AWARD);
     }
     [[nodiscard]] bool PendingAward(const uint256& id) const {
-        const auto it = records.find(id);
-        return it != records.end() && it->second.Pending();
+        const auto it = storage->records.find(id);
+        return it != storage->records.end() && it->second.Pending();
     }
     [[nodiscard]] bool PendingCampaign(const uint256& campaign) const {
-        return pending_by_campaign.count(campaign) != 0;
+        return storage->pending_by_campaign.count(campaign) != 0;
     }
     [[nodiscard]] bool Open(const CTransaction& tx, const AdAwardRecord& award,
         const AdCampaignState& campaign, const AdBudgetReservation& reservation,
         uint32_t height, uint32_t resolve_by) {
         const auto state = BuildAdDispute(genesis, tx, award, campaign, reservation, height, resolve_by);
-        if (!state || !records.emplace(state->opening.award_id, *state).second) return false;
+        if (!state || storage->records.count(state->opening.award_id)) return false;
+        Detach();
+        storage->records.emplace(state->opening.award_id, *state);
         IndexPending(state->opening.award_id, *state);
         return true;
     }
     [[nodiscard]] bool Resolve(const CTransaction& tx, const AdQuorum& quorum, uint32_t height) {
         const auto p = DecodeAdDisputePayload<AdDisputeResolution>(tx, TRANSACTION_ADSCOIN_AD_RESOLUTION);
         if (!p) return false;
-        const auto it = records.find(p->award_id);
-        if (it == records.end() || !CheckAdDisputeResolution(genesis, tx, it->second, quorum, height))
+        const auto it = storage->records.find(p->award_id);
+        if (it == storage->records.end() || !CheckAdDisputeResolution(genesis, tx, it->second, quorum, height))
             return false;
         auto next = it->second;
         next.verdict = p->verdict;
         next.resolution = p->Commitment(genesis);
         next.resolved_height = height;
         if (!next.ValidShape()) return false;
-        RemovePending(p->award_id, it->second);
-        it->second = next;
+        Detach();
+        auto& updated = storage->records.at(p->award_id);
+        RemovePending(p->award_id, updated);
+        updated = next;
         return true;
     }
-    [[nodiscard]] const std::map<uint256, AdDisputeState>& Records() const { return records; }
+    [[nodiscard]] const std::map<uint256, AdDisputeState>& Records() const { return storage->records; }
 };
 }
 #endif
