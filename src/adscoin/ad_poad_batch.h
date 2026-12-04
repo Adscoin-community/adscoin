@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_POAD_BATCH_H
 #include <adscoin/ad_poad.h>
 #include <adscoin/ad_quorum.h>
+#include <limits>
 
 namespace adscoin {
 // Domain-separated leaves and internal nodes. The batch commitment also
@@ -61,6 +62,41 @@ struct AdPoADBatch {
         return h.GetHash();
     }
 };
+
+// Construct one canonical batch from already authenticated receipts.
+// The caller must still resolve confirmed awards and check reservations.
+inline std::optional<AdPoADBatch> BuildAdPoADBatch(const uint256& genesis,
+    const uint256& campaign, const uint256& anchor, uint32_t anchor_height,
+    uint32_t epoch, std::vector<AdDeliveryEvent>& events, uint32_t max_events)
+{
+    if (genesis.IsNull() || campaign.IsNull() || anchor.IsNull() ||
+        !anchor_height || events.empty() || events.size() > max_events ||
+        events.size() > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+    auto sorted = events;
+    std::sort(sorted.begin(), sorted.end(), [&](const auto& a, const auto& b) {
+        return a.ClaimKey(genesis) < b.ClaimKey(genesis);
+    });
+    std::vector<uint256> leaves;
+    std::optional<uint256> previous;
+    for (const auto& event : sorted) {
+        if (!event.ValidShape() || event.campaign_id != campaign) return std::nullopt;
+        const auto key = event.ClaimKey(genesis);
+        if (previous && !(*previous < key)) return std::nullopt;
+        previous = key;
+        leaves.push_back(AdPoADLeaf(genesis, event));
+    }
+    const auto root = AdPoADRoot(std::move(leaves));
+    if (!root) return std::nullopt;
+    AdPoADBatch batch;
+    batch.campaign_id = campaign;
+    batch.anchor = anchor;
+    batch.anchor_height = anchor_height;
+    batch.epoch = epoch;
+    batch.count = static_cast<uint32_t>(sorted.size());
+    batch.root = *root;
+    events.swap(sorted);
+    return batch;
+}
 
 // The caller supplies the anchor and epoch determined by consensus and
 // a bounded event limit. Never accept an anchor chosen by the submitter.
