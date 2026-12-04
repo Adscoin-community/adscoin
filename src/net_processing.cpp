@@ -981,6 +981,7 @@ private:
     };
     void PumpCreativeChunks() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, std::chrono::steady_clock::time_point> m_ad_request_relay_next GUARDED_BY(g_msgproc_mutex);
     // Separate bulk ingress from auction/control message rate limits.
     adscoin::AdPeerCache m_ad_creative_ingress GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdDeliveryKey> m_ad_delivery_keys GUARDED_BY(g_msgproc_mutex);
@@ -8459,7 +8460,33 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             const auto accept = [&](const auto& message) {
                 if (!message) return;
                 const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
-                if (m_ad_peer_cache.Seen(key) || !validator.Verify(*message)) return;
+                if (!validator.Verify(*message)) return;
+                if (m_ad_peer_cache.Seen(key)) {
+                    // Only local wallet/RPC replay may refresh dissemination.
+                    // Never permit remote duplicates to cause relay amplification.
+                    using Payload = std::decay_t<decltype(*message)>;
+                    if constexpr (std::is_same_v<Payload, adscoin::AdPeerRequest>) {
+                        if (source != -1) return;
+                        const auto* stored = m_ad_peer_store.Find(key);
+                        if (!stored) return;
+                        const auto* original = std::get_if<adscoin::AdPeerRequest>(stored);
+                        if (!original || original->opportunity.Commitment(params.hashGenesisBlock) !=
+                            message->opportunity.Commitment(params.hashGenesisBlock) ||
+                            original->opportunity.signature != message->opportunity.signature ||
+                            original->placement_nonce != message->placement_nonce) return;
+                        const auto clock = std::chrono::steady_clock::now();
+                        for (auto it = m_ad_request_relay_next.begin(); it != m_ad_request_relay_next.end();) {
+                            if (it->second <= clock) it = m_ad_request_relay_next.erase(it);
+                            else ++it;
+                        }
+                        if (m_ad_request_relay_next.count(key) || m_ad_request_relay_next.size() >= 2048) return;
+                        if (!m_ad_bid_book.Accept(params.hashGenesisBlock, *message,
+                                static_cast<uint64_t>(now), policy->max_bids)) return;
+                        m_ad_request_relay_next.emplace(key, clock + std::chrono::seconds{30});
+                        accepted.emplace(*message);
+                    }
+                    return;
+                }
                 if (!m_ad_peer_cache.Remember(key)) return;
                 if (!m_ad_peer_store.Insert(key, *message, wire_bytes, static_cast<uint64_t>(now))) return;
                 if (!m_ad_bid_book.Accept(params.hashGenesisBlock, *message,
