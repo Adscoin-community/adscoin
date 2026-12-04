@@ -143,7 +143,7 @@ RPCHelpMan requestadvertising()
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid previous advertising payload size");
                 const auto bytes = TryParseHex<unsigned char>(hex);
                 if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid previous advertising payload");
-                DataStream input{*bytes};
+                DataStream input{Span<const uint8_t>{*bytes}};
                 previous = adscoin::DecodeAdPeerRequest(input);
                 if (!previous || !previous->Verify(Params().GetConsensus().hashGenesisBlock) ||
                     previous->opportunity.publisher_key != key ||
@@ -251,8 +251,27 @@ RPCHelpMan requestadvertising()
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Placement or delivery assignment rejected");
                 LOCK(wallet->cs_wallet);
                 EnsureWalletIsUnlocked(*wallet);
-                if (!SignAdWalletAuthorization(*wallet, r.Commitment(params.hashGenesisBlock), key, r.signature))
+                WalletBatch journal(wallet->GetDatabase());
+                const auto genesis = params.hashGenesisBlock;
+                const auto opportunity = r.Id(genesis);
+                std::vector<uint8_t> saved;
+                if (!journal.ReadAdRequestJournal(genesis, opportunity, saved))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal unreadable");
+                if (!saved.empty()) {
+                    DataStream input{Span<const uint8_t>{saved}};
+                    const auto old = adscoin::DecodeAdPeerRequest(input);
+                    if (!old || !old->Verify(genesis) || old->opportunity.Id(genesis) != opportunity)
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Invalid publisher request journal");
+                    if (!previous || previous->opportunity.Commitment(genesis) != old->opportunity.Commitment(genesis))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Request already signed; recover with the latest signed payload");
+                }
+                if (!SignAdWalletAuthorization(*wallet, r.Commitment(genesis), key, r.signature))
                     throw JSONRPCError(RPC_WALLET_ERROR, "Publisher authorization failed");
+                DataStream durable{};
+                durable << message;
+                const std::vector<uint8_t> payload(UCharCast(durable.data()), UCharCast(durable.data()) + durable.size());
+                if (!journal.WriteAdRequestJournal(genesis, opportunity, saved, payload))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal commit failed");
             }
             DataStream output{};
             output << message;
@@ -349,7 +368,27 @@ RPCHelpMan signadvertising()
                     p->opportunity.placement_id != adscoin::AdPlacementId(genesis, p->opportunity.publisher_id, p->placement_nonce) ||
                     !validator.CanSign(*p, keyid))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned publisher request");
-                sign(p->opportunity.Commitment(genesis), p->opportunity.signature);
+                WalletBatch journal(wallet->GetDatabase());
+                const auto opportunity = p->opportunity.Id(genesis);
+                std::vector<uint8_t> saved;
+                if (!journal.ReadAdRequestJournal(genesis, opportunity, saved))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal unreadable");
+                if (!saved.empty()) {
+                    DataStream old_input{Span<const uint8_t>{saved}};
+                    const auto old = adscoin::DecodeAdPeerRequest(old_input);
+                    if (!old || !old->Verify(genesis) || old->opportunity.Id(genesis) != opportunity ||
+                        old->opportunity.Commitment(genesis) != p->opportunity.Commitment(genesis))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting publisher request; use requestadvertising recovery");
+                    p->opportunity.signature = old->opportunity.signature;
+                    digest = p->opportunity.Commitment(genesis);
+                } else {
+                    sign(p->opportunity.Commitment(genesis), p->opportunity.signature);
+                    DataStream durable{};
+                    durable << *p;
+                    const std::vector<uint8_t> payload(UCharCast(durable.data()), UCharCast(durable.data()) + durable.size());
+                    if (!journal.WriteAdRequestJournal(genesis, opportunity, saved, payload))
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal commit failed");
+                }
                 output << *p;
             } else if (command == "adbid") {
                 auto p = adscoin::DecodeAdPeerBid(input);

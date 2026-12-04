@@ -425,6 +425,34 @@ public:
         return TxnCommit();
     }
 
+    // Persist the publisher's latest signed request before releasing it.
+    // Caller holds cs_wallet and validates consensus expiry before replacing.
+    bool ReadAdRequestJournal(const uint256& genesis, const uint256& opportunity,
+        std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        if (genesis.IsNull() || opportunity.IsNull()) return false;
+        const auto key = std::make_pair(std::string{"adrequestjournalv1"},
+            std::make_pair(genesis, opportunity));
+        if (!m_batch->Exists(key)) return true;
+        return m_batch->Read(key, payload) && !payload.empty() && payload.size() <= 2048;
+    }
+    bool WriteAdRequestJournal(const uint256& genesis, const uint256& opportunity,
+        const std::vector<uint8_t>& expected, const std::vector<uint8_t>& payload)
+    {
+        if (payload.empty() || payload.size() > 2048 || HasActiveTxn()) return false;
+        std::vector<uint8_t> current;
+        if (!ReadAdRequestJournal(genesis, opportunity, current) || current != expected) return false;
+        if (current == payload) return true;
+        const auto key = std::make_pair(std::string{"adrequestjournalv1"},
+            std::make_pair(genesis, opportunity));
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, payload, !current.empty())) {
+            TxnAbort(); return false;
+        }
+        return TxnCommit();
+    }
+
     // Read the exact previous decision before recomputing a competitive
     // bid on retry. Corrupt records must not be interpreted as missing.
     bool ReadAdBidDecision(const uint256& genesis, const uint256& campaign,
