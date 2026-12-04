@@ -1259,7 +1259,7 @@ static RPCHelpMan submitadvertising()
         "Validate and submit a signed advertising protocol message to the local RTB engine and eligible peers.\n"
         "Acceptance is local and does not guarantee peer delivery or on-chain confirmation.",
         {
-            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig, adaward, adpoadprep, adpoadprop, adpoadvote, adpoadcert, adequivoc or local adreceipt"},
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig, adaward, adpoadview, adpoadprep, adpoadprop, adpoadvote, adpoadcert, adequivoc or local adreceipt"},
             {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized signed message body without network header"},
         },
         RPCResult{RPCResult::Type::BOOL, "", "True if locally accepted"},
@@ -1272,6 +1272,7 @@ static RPCHelpMan submitadvertising()
             else if (command == NetMsgType::ADBID) limit = adscoin::AD_PEER_BID_LIMIT;
             else if (command == NetMsgType::ADAWARD) limit = adscoin::AD_PEER_AWARD_LIMIT;
             else if (command == NetMsgType::ADAWARDSIG) limit = adscoin::AD_PEER_SIGNATURE_LIMIT;
+            else if (command == NetMsgType::ADPOADVIEW) limit = adscoin::AdPoADViewMessage::MAX_WIRE_BYTES;
             else if (command == NetMsgType::ADPOADPREP) limit = adscoin::AdPoADPrepareMessage::MAX_WIRE_BYTES;
             else if (command == NetMsgType::ADPOADPROP) limit = adscoin::AdPoADProposal::MAX_WIRE_BYTES;
             else if (command == NetMsgType::ADPOADVOTE) limit = adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES;
