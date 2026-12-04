@@ -20,9 +20,39 @@ struct AdDisputeUndo {
 class AdDisputeDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_dispute_tip_v3"; }
+    static std::string TipKey() { return "ads_ad_dispute_tip_v4"; }
+    static std::string PreviousTipKey() { return "ads_ad_dispute_tip_v3"; }
     static std::string LegacyTipKey() { return "ads_ad_dispute_tip_v1"; }
-    static std::string IndexKey() { return "ads_ad_dispute_index_v3"; }
+    static std::string IndexKey() { return "ads_ad_dispute_shards_v4"; }
+    static uint8_t Shard(const uint256& id) { return *id.begin(); }
+    static auto ShardKey(uint8_t shard) {
+        return std::make_pair(std::string{"ads_ad_dispute_shard_v4"}, shard);
+    }
+    // Only occupied shards are enumerated. Index changes are written to
+    // affected shards, using the same EvoDB transaction as record changes.
+    void UpdateIndex(const AdDisputeRecords& records, const std::set<uint256>& changed) {
+        if (changed.empty()) return;
+        std::set<uint8_t> occupied;
+        if (!db.Read(IndexKey(), occupied))
+            throw EvoDbInconsistencyError("Missing dispute shard directory");
+        auto next_occupied = occupied;
+        std::set<uint8_t> affected;
+        for (const auto& id : changed) affected.insert(Shard(id));
+        std::map<uint8_t, std::set<uint256>> shards;
+        for (const auto& [id, record] : records)
+            if (affected.count(Shard(id))) shards[Shard(id)].insert(id);
+        for (const auto shard : affected) {
+            const auto it = shards.find(shard);
+            if (it == shards.end()) {
+                db.Erase(ShardKey(shard));
+                next_occupied.erase(shard);
+            } else {
+                db.Write(ShardKey(shard), it->second);
+                next_occupied.insert(shard);
+            }
+        }
+        if (next_occupied != occupied) db.Write(IndexKey(), next_occupied);
+    }
     static std::string HashKey() { return "ads_ad_dispute_hash_v3"; }
     static auto RecordKey(const uint256& id) {
         return std::make_pair(std::string{"ads_ad_dispute_record_v3"}, id);
@@ -78,10 +108,19 @@ public:
     }
     [[nodiscard]] AdDisputeRecords Read(const uint256& parent) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
-        std::set<uint256> ids;
+        std::set<uint8_t> occupied;
         uint256 expected;
-        if (!db.Read(IndexKey(), ids) || !db.Read(HashKey(), expected))
+        if (!db.Read(IndexKey(), occupied) || !db.Read(HashKey(), expected))
             throw EvoDbInconsistencyError("Missing dispute index or commitment");
+        std::set<uint256> ids;
+        for (const auto shard : occupied) {
+            std::set<uint256> members;
+            if (!db.Read(ShardKey(shard), members) || members.empty())
+                throw EvoDbInconsistencyError("Missing dispute index shard");
+            for (const auto& id : members)
+                if (Shard(id) != shard || !ids.insert(id).second)
+                    throw EvoDbInconsistencyError("Invalid dispute index shard");
+        }
         AdDisputeRecords records;
         for (const auto& id : ids) {
             AdDisputeState value;
@@ -95,9 +134,9 @@ public:
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(LegacyTipKey()) ||
+            db.Exists(TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
             db.Exists(IndexKey()) || db.Exists(HashKey())) return false;
-        db.Write(IndexKey(), std::set<uint256>{});
+        db.Write(IndexKey(), std::set<uint8_t>{});
         db.Write(HashKey(), Hash(AdDisputeRecords{}));
         db.Write(TipKey(), parent);
         return true;
@@ -135,11 +174,7 @@ public:
             db.Write(RecordKey(id), next.at(id));
         for (const auto& id : undo.inserted)
             db.Write(RecordKey(id), next.at(id));
-        if (!undo.inserted.empty()) {
-            std::set<uint256> ids;
-            for (const auto& [id, record] : next) ids.insert(id);
-            db.Write(IndexKey(), ids);
-        }
+        UpdateIndex(next, undo.inserted);
         if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.next_hash);
         db.Write(UndoKey(block), undo);
         db.Write(TipKey(), block);
@@ -168,16 +203,12 @@ public:
         for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
         for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
+        UpdateIndex(previous, undo.inserted);
         if (first_block) {
             db.Erase(TipKey());
             db.Erase(IndexKey());
             db.Erase(HashKey());
         } else {
-            if (!undo.inserted.empty()) {
-                std::set<uint256> ids;
-                for (const auto& [id, record] : previous) ids.insert(id);
-                db.Write(IndexKey(), ids);
-            }
             if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.previous_hash);
             db.Write(TipKey(), parent);
         }
