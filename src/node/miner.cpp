@@ -8,6 +8,7 @@
 #include <node/miner.h>
 #include <adscoin/subsidy.h>
 #include <adscoin/treasury.h>
+#include <adscoin/ad_pending.h>
 
 #include <chain.h>
 #include <chainparams.h>
@@ -557,6 +558,7 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
     // This credit pool is used only to check withdrawal limits and to find
     // duplicates of indexes. There's used `BlockSubsidy` equaled to 0
+    std::vector<CTransactionRef> accepted_advertising;
     std::optional<CCreditPoolDiff> creditPoolDiff;
     if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_V20)) {
         CCreditPool creditPool = m_chainstate.m_special_tx.m_cpoolman->GetCreditPool(pindexPrev);
@@ -822,6 +824,26 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
             }
         }
 
+        std::vector<CTransactionRef> package_advertising;
+        if (validPackage) {
+            for (const auto& entry : sortedEntries)
+                if (adscoin::IsAdTransaction(entry->GetTx()))
+                    package_advertising.push_back(entry->GetSharedTx());
+            if (!package_advertising.empty()) {
+                try {
+                    adscoin::AdPendingView trial{m_chainstate.m_special_tx.TreasuryDatabase(),
+                        chainparams.GetConsensus(), *pindexPrev, m_chainstate.CoinsTip()};
+                    validPackage = trial.Ready();
+                    for (const auto& tx : accepted_advertising)
+                        if (validPackage && !trial.Apply(*tx)) validPackage = false;
+                    for (const auto& tx : package_advertising)
+                        if (validPackage && !trial.Apply(*tx)) validPackage = false;
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogError("Advertising template state unavailable: %s\n", e.what());
+                    validPackage = false;
+                }
+            }
+        }
         if (validPackage && creditPoolDiff != std::nullopt && !creditPoolTransactions.empty()) {
             TxValidationState state;
             if (!creditPoolDiff->ProcessLockUnlockTransactions(creditPoolTransactions, state)) {
@@ -840,6 +862,7 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
         // This transaction will make it in; reset the failed counter.
         nConsecutiveFailed = 0;
+        accepted_advertising.insert(accepted_advertising.end(), package_advertising.begin(), package_advertising.end());
         signals = std::move(packageSignals);
         keyChangedMNs.insert(packageKeyChangedMNs.begin(), packageKeyChangedMNs.end());
         if (package_mn_list) {
