@@ -1223,11 +1223,12 @@ bool AppInitBasicSetup(const ArgsManager& args, std::atomic<int>& exit_status)
 
 bool AppInitParameterInteraction(const ArgsManager& args)
 {
-    // No node startup until subsidy, activation and trust migration is complete.
-    constexpr bool adscoin_node_startup_ready = false;
-    if (!adscoin_node_startup_ready) return InitError(Untranslated("AdsCoin development build: node startup disabled pending consensus migration"));
-
     const CChainParams& chainparams = Params();
+    // Allow isolated regression testing of the native consensus implementation.
+    // Public and named development networks remain unavailable until their
+    // activation, interoperability and release verification is complete.
+    if (chainparams.GetChainType() != ChainType::REGTEST)
+        return InitError(Untranslated("AdsCoin development build: only regtest startup is enabled"));
     // ********************************************************* Step 2: parameter interactions
 
     // also see: InitParameterInteraction()
