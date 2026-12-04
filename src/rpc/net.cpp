@@ -1632,6 +1632,52 @@ static RPCHelpMan listadvertisingpoad()
     };
 }
 
+static RPCHelpMan listadvertisingequivocation()
+{
+    return RPCHelpMan{"listadvertisingequivocation",
+        "List locally collected conflicting PoAD signatures validated against the active chain. "
+        "Does not construct, fund or broadcast a penalty transaction.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive evidence ID cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum evidence records (1-256)"},
+        },
+        RPCResult{RPCResult::Type::ARR, "", "", {
+            {RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "id", "Evidence ID"},
+                {RPCResult::Type::STR_HEX, "node", "Verifier node ID"},
+                {RPCResult::Type::STR_HEX, "first", "First signed commitment"},
+                {RPCResult::Type::STR_HEX, "second", "Second signed commitment"},
+                {RPCResult::Type::STR_HEX, "payload", "Serialized equivocation proof"},
+            }},
+        }},
+        RPCExamples{HelpExampleCli("listadvertisingequivocation", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const auto limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto evidence = EnsurePeerman(EnsureAnyNodeContext(request.context)).ListAdvertisingEquivocation(after, limit);
+            if (!evidence) throw JSONRPCError(RPC_MISC_ERROR, "Advertising evidence unavailable");
+            UniValue result{UniValue::VARR};
+            for (const auto& bytes : *evidence) {
+                DataStream stream{Span<const uint8_t>{bytes}};
+                adscoin::AdEquivocationProof proof;
+                stream >> proof;
+                if (!stream.empty() || !proof.ValidShape()) continue;
+                UniValue row{UniValue::VOBJ};
+                row.pushKV("id", proof.Id(Params().GetConsensus().hashGenesisBlock).GetHex());
+                row.pushKV("node", proof.slot.node_id.GetHex());
+                row.pushKV("first", proof.first.commitment.GetHex());
+                row.pushKV("second", proof.second.commitment.GetHex());
+                row.pushKV("payload", HexStr(bytes));
+                result.push_back(row);
+            }
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
@@ -1643,6 +1689,7 @@ void RegisterNetRPCCommands(CRPCTable &t)
         {"network", &createadvertisingpoad},
         {"network", &getadvertisingpoad},
         {"network", &listadvertisingpoad},
+        {"network", &listadvertisingequivocation},
         {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
