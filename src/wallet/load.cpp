@@ -1320,14 +1320,23 @@ void StartWallets(WalletContext& context)
                                 if (!policy) return;
                                 const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
                                     *tip, *policy, static_cast<uint64_t>(now));
-                                if (!validator.Ready() || !validator.CanSign(*message, key)) continue;
+                                if (!validator.Ready()) continue;
                                 LOCK(wallet->cs_wallet);
                                 if (wallet->IsLocked()) return;
-                                const auto digest = message->bid.Commitment(params.hashGenesisBlock);
-                                if (!SignAdWalletAuthorization(*wallet, digest, key, message->bid.signature)) continue;
                                 WalletBatch batch(wallet->GetDatabase());
                                 const auto& r = message->request.opportunity;
                                 const auto opportunity = r.Id(params.hashGenesisBlock);
+                                std::optional<std::pair<uint256, int64_t>> previous;
+                                if (!batch.ReadAdBidDecision(params.hashGenesisBlock, campaign, opportunity, previous))
+                                    continue;
+                                if (previous) {
+                                    if (previous->second > price || !MoneyRange(previous->second)) continue;
+                                    message->bid.price = previous->second;
+                                    if (message->bid.Commitment(params.hashGenesisBlock) != previous->first) continue;
+                                }
+                                if (!validator.CanSign(*message, key)) continue;
+                                const auto digest = message->bid.Commitment(params.hashGenesisBlock);
+                                if (!SignAdWalletAuthorization(*wallet, digest, key, message->bid.signature)) continue;
                                 // Registration is only valid in the request epoch. Wait a
                                 // further history-depth blocks before releasing a losing bid.
                                 const uint64_t release = uint64_t{policy->epochs.activation_height} +

@@ -425,6 +425,21 @@ public:
         return TxnCommit();
     }
 
+    // Read the exact previous decision before recomputing a competitive
+    // bid on retry. Corrupt records must not be interpreted as missing.
+    bool ReadAdBidDecision(const uint256& genesis, const uint256& campaign,
+        const uint256& opportunity, std::optional<std::pair<uint256, int64_t>>& decision)
+    {
+        decision.reset();
+        const auto key = std::make_pair(std::string{"adbiddecisionv1"},
+            std::make_pair(genesis, std::make_pair(campaign, opportunity)));
+        if (!m_batch->Exists(key)) return true;
+        std::pair<uint256, int64_t> saved;
+        if (!m_batch->Read(key, saved) || saved.first.IsNull() || saved.second <= 0) return false;
+        decision = saved;
+        return true;
+    }
+
     // Bid authorization remains immutable even after its exposure is released.
     bool ReserveAdBidExposure(const uint256& genesis, const uint256& campaign,
         const uint256& opportunity, const uint256& digest, int64_t price, int64_t limit,

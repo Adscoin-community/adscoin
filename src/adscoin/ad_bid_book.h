@@ -146,6 +146,27 @@ public:
             now - r.closes_ms > max_close_age) return std::nullopt;
         return it->second.proposal;
     }
+    // First-price bidding: exceed the highest currently valid competing
+    // bid by one atomic unit, unless our campaign wins the deterministic tie.
+    // Never bid above the local cap, and never chase a bid we cannot beat.
+    template <typename Validator>
+    [[nodiscard]] std::optional<CAmount> CompetitivePrice(const uint256& genesis,
+        const AdPeerRequest& request, const uint256& campaign, CAmount cap,
+        const Validator& validator) const {
+        const auto it = auctions.find(request.opportunity.Id(genesis));
+        if (it == auctions.end() || cap < request.opportunity.reserve || !MoneyRange(cap))
+            return std::nullopt;
+        CAmount price = request.opportunity.reserve;
+        for (const auto& [id, entry] : it->second.bids) {
+            if (id == campaign ||
+                !validator.Verify(AdPeerBid{1, request, entry.bid, entry.terms})) continue;
+            if (entry.bid.price > cap || (entry.bid.price == cap && id < campaign))
+                return std::nullopt;
+            const CAmount required = entry.bid.price + (id < campaign ? 1 : 0);
+            price = std::max(price, required);
+        }
+        return price <= cap ? std::optional<CAmount>{price} : std::nullopt;
+    }
     [[nodiscard]] std::vector<AdPeerRequest> OpenRequests(const uint256& campaign,
         const AdCampaignTerms& terms, uint64_t now) const {
         std::vector<AdPeerRequest> result;

@@ -6705,8 +6705,13 @@ std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisin
             message.bid.request = request.opportunity.Commitment(params.hashGenesisBlock);
             message.bid.campaign_id = campaign;
             message.bid.creative_hash = terms->creative_hash;
-            // First-price auction: bid the publisher floor, not the maximum.
-            message.bid.price = request.opportunity.reserve;
+            const auto event = request.opportunity.event_type;
+            const CAmount terms_cap = event == 1 ? terms->max_impression :
+                event == 2 ? terms->max_click : terms->max_conversion;
+            const auto price = m_ad_bid_book.CompetitivePrice(params.hashGenesisBlock,
+                request, campaign, std::min<CAmount>(price_cap, terms_cap), validator);
+            if (!price) continue;
+            message.bid.price = *price;
             if (!validator.CanSign(message, key)) continue;
             DataStream output{};
             output << message;
