@@ -312,6 +312,44 @@ public:
         return true;
     }
 
+    struct AdPenaltyHistoryRecord {
+        uint256 node;
+        uint256 evidence;
+        uint256 txid;
+        uint32_t confirmed_height{0};
+        uint32_t failures{0};
+        uint32_t delay{0};
+        uint32_t last_height{0};
+        SERIALIZE_METHODS(AdPenaltyHistoryRecord, obj) {
+            READWRITE(obj.node, obj.evidence, obj.txid, obj.confirmed_height,
+                obj.failures, obj.delay, obj.last_height);
+        }
+    };
+    struct AdPenaltyHistory {
+        uint8_t version{1};
+        std::vector<AdPenaltyHistoryRecord> records;
+        SERIALIZE_METHODS(AdPenaltyHistory, obj) {
+            READWRITE(obj.version, LIMITED_VECTOR(obj.records, 4096));
+        }
+    };
+    bool ReadAdPenaltyHistory(const uint256& genesis, AdPenaltyHistory& history)
+    {
+        const auto key = std::make_pair(std::string{"adpenaltyhistoryv1"}, genesis);
+        if (!m_batch->Exists(key)) { history = {}; return true; }
+        return m_batch->Read(key, history) && history.version == 1 && history.records.size() <= 4096;
+    }
+    bool WriteAdPenaltyHistory(const uint256& genesis, const AdPenaltyHistory& history)
+    {
+        if (genesis.IsNull() || history.version != 1 || history.records.size() > 4096 ||
+            HasActiveTxn()) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adpenaltyhistoryv1"}, genesis), history, true)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
 
