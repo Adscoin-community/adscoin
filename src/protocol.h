@@ -305,6 +305,7 @@ inline constexpr const char* ADBID{"adbid"};
 inline constexpr const char* ADAWARD{"adaward"};
 inline constexpr const char* ADAWARDSIG{"adawardsig"};
 inline constexpr const char* ADPOADVOTE{"adpoadvote"};
+inline constexpr const char* ADPOADCERT{"adpoadcert"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -391,6 +392,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
     NetMsgType::ADAWARDSIG,
+    NetMsgType::ADPOADCERT,
     NetMsgType::ADPOADVOTE,
 })};
 
