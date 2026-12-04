@@ -8485,16 +8485,39 @@ bool PeerManagerImpl::AdmitDelegation(const adscoin::AdDeliveryDelegation& deleg
         static_cast<uint64_t>(tip.nHeight) + 1 > reservation->expires_height ||
         static_cast<uint64_t>(tip.nHeight) + 1 >= campaign->campaign.expiry_height ||
         (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
-        !current || !delegation.Verify(genesis, award->award, *campaign, *current, award->recorded_height)) return false;
+        !current || !campaign->ValidShape() || !campaign->IsOpen() ||
+        campaign->campaign.Id(genesis) != award->award.campaign_id ||
+        !delegation.Matches(genesis, award->award, *current, award->recorded_height)) return false;
     const auto history = nodes.ReadAt(tip, delegation.anchor_height, policy.epochs.max_history_depth);
     if (!history) return false;
     const auto historical = history->find(delegation.replacement);
     if (historical == history->end() ||
-        !delegation.Verify(genesis, award->award, *campaign, historical->second, award->recorded_height)) return false;
+        !delegation.Matches(genesis, award->award, historical->second, award->recorded_height)) return false;
+    const auto digest = delegation.Commitment(genesis);
+    const bool advertiser = VerifyAdAwardSignature(digest, campaign->campaign.advertiser_key, delegation.advertiser_signature);
+    const bool publisher = VerifyAdAwardSignature(digest, award->award.publisher_key, delegation.publisher_signature);
+    const std::array<uint8_t, 65> empty{};
+    if ((!advertiser && !publisher) ||
+        (!advertiser && delegation.advertiser_signature != empty) ||
+        (!publisher && delegation.publisher_signature != empty)) return false;
     const auto now = GetTime<std::chrono::milliseconds>().count();
     if (now <= 0 || delegation.ends_ms < static_cast<uint64_t>(now)) return false;
     const auto id = std::make_pair(delegation.award, delegation.Commitment(genesis));
-    if (m_ad_delegations.count(id) || m_ad_delegations.size() >= 4096) return false;
+    if (auto it = m_ad_delegations.find(id); it != m_ad_delegations.end()) {
+        auto& stored = it->second;
+        bool changed{false};
+        if (advertiser && stored.advertiser_signature == empty) {
+            stored.advertiser_signature = delegation.advertiser_signature;
+            changed = true;
+        }
+        if (publisher && stored.publisher_signature == empty) {
+            stored.publisher_signature = delegation.publisher_signature;
+            changed = true;
+        }
+        if (changed) m_ad_poad_dirty = true;
+        return changed;
+    }
+    if (m_ad_delegations.size() >= 4096) return false;
     // Bound per-award memory; never silently pick the first valid certificate
     // as authoritative. The list is explicitly advisory until on-chain admission.
     size_t count{0};
@@ -8723,7 +8746,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 vRecv >> delegation;
                 if (!vRecv.empty() || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy) ||
                     !AdmitDelegation(delegation, *tip, *evo->evodb, *policy)) return false;
-                accepted_delegation = delegation;
+                accepted_delegation = m_ad_delegations.at({delegation.award, delegation.Commitment(params.hashGenesisBlock)});
             } else if (msg_type == NetMsgType::ADDISPEVID) {
                 if (vRecv.size() != adscoin::AdPrivateEvidenceNotice::WIRE_SIZE) return false;
                 adscoin::AdPrivateEvidenceNotice notice;
