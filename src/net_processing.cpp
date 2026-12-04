@@ -974,6 +974,8 @@ private:
         uint32_t total{0};
         bool verified{false};
         bool whole_fallback{false};
+        std::set<NodeId> rejected{};
+        std::set<NodeId> tried{};
         std::chrono::steady_clock::time_point retry{};
         std::chrono::steady_clock::time_point save_retry{};
     };
@@ -4737,13 +4739,16 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (!total || total > adscoin::AdCreativeStore::MAX_BYTES ||
             offset >= total || offset % AD_CHUNK_BYTES ||
             (request.total && request.total != total)) {
+            // Conflicting totals alone do not prove which peer is wrong.
             request.chunk_requests.erase(asked);
+            request.tried.insert(pfrom.GetId());
             return;
         }
         const auto count = ReadCompactSize(vRecv);
         if (count != std::min<uint32_t>(AD_CHUNK_BYTES, total - offset) ||
             count != vRecv.size()) {
             request.chunk_requests.erase(asked);
+            request.rejected.insert(pfrom.GetId());
             return;
         }
         const uint32_t bit = uint32_t{1} << (offset / AD_CHUNK_BYTES);
@@ -4771,6 +4776,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 request.chunk_requests.clear();
                 request.peers.clear();
                 request.whole_fallback = true;
+                request.tried.clear();
                 request.retry = now;
             }
         }
@@ -4827,13 +4833,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             uint256 hash;
             vRecv >> hash;
             auto pending = m_ad_creative_requests.find(hash);
-            if (pending == m_ad_creative_requests.end() || !pending->second.peers.erase(pfrom.GetId())) return;
+            if (pending == m_ad_creative_requests.end() || pending->second.verified ||
+                pending->second.rejected.count(pfrom.GetId()) ||
+                !pending->second.peers.erase(pfrom.GetId())) return;
             // Inspect the bounded length before allocating the content buffer.
             const auto size = ReadCompactSize(vRecv);
             if (!size || size > adscoin::AdCreativeStore::MAX_BYTES || size != vRecv.size()) return;
             std::vector<uint8_t> bytes(static_cast<size_t>(size));
             vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(bytes.data()), bytes.size()});
-            if (adscoin::AdCreativeStore::Digest(bytes) != hash) return;
+            if (adscoin::AdCreativeStore::Digest(bytes) != hash) {
+                pending->second.rejected.insert(pfrom.GetId());
+                return;
+            }
             if (store.Put(hash, bytes, /*cache=*/true)) {
                 m_ad_creative_requests.erase(pending);
             } else {
@@ -7218,8 +7229,10 @@ void PeerManagerImpl::PumpCreativeChunks()
             if (now < request.retry) continue;
             request.retry = now + std::chrono::seconds{10};
             request.peers.clear();
+            if (request.tried.size() >= 64) request.tried.clear();
             m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
-                if (request.peers.size() >= 4 || !target->fSuccessfullyConnected ||
+                if (request.peers.size() >= 4 || request.rejected.count(target->GetId()) ||
+                    request.tried.count(target->GetId()) || !target->fSuccessfullyConnected ||
                     target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
                     target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
                 const auto remote = GetPeerRef(target->GetId());
@@ -7227,11 +7240,15 @@ void PeerManagerImpl::PumpCreativeChunks()
                     !m_ad_peer_cache.AdmitOutbound(32)) return;
                 MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
                 request.peers.insert(target->GetId());
+                request.tried.insert(target->GetId());
             });
+            if (request.peers.empty()) request.tried.clear();
             continue;
         }
         if (now >= request.retry) {
+            for (const auto& [peer_id, offset] : request.chunk_requests) request.tried.insert(peer_id);
             request.chunk_requests.clear();
+            if (request.tried.size() >= 64) request.tried.clear();
             request.retry = now + std::chrono::seconds{6};
         }
         const uint32_t chunks = request.total ?
@@ -7241,7 +7258,8 @@ void PeerManagerImpl::PumpCreativeChunks()
             if (request.chunk_requests.size() >= 4 || !target->fSuccessfullyConnected ||
                 target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
                 target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target) ||
-                request.chunk_requests.count(target->GetId())) return;
+                request.chunk_requests.count(target->GetId()) || request.rejected.count(target->GetId()) ||
+                request.tried.count(target->GetId())) return;
             const auto remote = GetPeerRef(target->GetId());
             if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
                 !remote->m_ad_chunk_support) return;
@@ -7256,6 +7274,7 @@ void PeerManagerImpl::PumpCreativeChunks()
                 break;
             }
         });
+        if (request.chunk_requests.empty()) request.tried.clear();
     }
 }
 
