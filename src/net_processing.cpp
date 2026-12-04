@@ -667,6 +667,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingViewCertificate(const std::vector<uint8_t>& proposal_bytes, uint32_t round) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingPrepare(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -6750,6 +6751,42 @@ std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
         LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
         return std::nullopt;
     }
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingViewCertificate(
+    const std::vector<uint8_t>& proposal_bytes, uint32_t round)
+{
+    if (!round || proposal_bytes.size() > adscoin::AdPoADProposal::MAX_WIRE_BYTES) return std::nullopt;
+    DataStream input{Span<const uint8_t>{proposal_bytes}};
+    const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+        input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+    if (!proposal || !proposal->ValidShape()) return std::nullopt;
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+            *candidate, *policy, *proposal);
+        if (!checked) return std::nullopt;
+        const auto cert = m_ad_poad_view.Complete(params.hashGenesisBlock, checked->quorum, round);
+        if (!cert) return std::nullopt;
+        DataStream output{};
+        output << *cert;
+        return std::vector<uint8_t>(UCharCast(output.data()), UCharCast(output.data()) + output.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD view certificate unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
 }
 
 std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPrepare(
