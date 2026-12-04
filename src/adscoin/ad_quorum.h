@@ -51,7 +51,7 @@ inline std::optional<AdQuorum> SelectAdQuorum(
     for (const auto& [id, state] : snapshot) {
         if (id.IsNull() || !state.ValidShape() || state.registration.Id(genesis) != id ||
             state.registered_height > height || state.updated_height > height ||
-            state.exited_height > height || state.slashed_height > height)
+            state.exited_height > height || state.slashed_height > height || state.retired_height > height)
             throw EvoDbInconsistencyError("Invalid advertising quorum snapshot");
         if (!state.IsActive() ||
             state.registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER) ||
