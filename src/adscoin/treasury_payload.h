@@ -6,6 +6,7 @@
 #include <streams.h>
 #include <optional>
 #include <ios>
+#include <utility>
 
 namespace adscoin {
 // Offline parser only; all three types remain disabled in consensus.
@@ -44,6 +45,18 @@ inline std::optional<TreasuryAuthorization> DecodeTreasuryAuthorization(const CT
 {
     return DecodeTreasuryPayload<TreasuryAuthorization>(tx, TRANSACTION_ADSCOIN_TREASURY_SPEND,
         TreasuryAuthorization::WIRE_SIZE, TreasuryAuthorization::WIRE_SIZE);
+}
+// Proposal registration and a vote have separate conflict namespaces.
+// A vote is unique per proposal and registered masternode, not per txid.
+using TreasuryConflictKey = std::pair<uint256, uint256>;
+inline std::optional<TreasuryConflictKey> GetTreasuryConflictKey(
+    const CTransaction& tx, const uint256& genesis)
+{
+    if (const auto p = DecodeTreasuryProposal(tx))
+        return TreasuryConflictKey{p->Id(genesis), uint256{}};
+    if (const auto v = DecodeTreasuryVote(tx))
+        return TreasuryConflictKey{v->proposal_id, v->voter_protx_hash};
+    return std::nullopt;
 }
 }
 #endif
