@@ -7038,17 +7038,15 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 for (const auto& vote : message->certificate.signatures)
                     capture_conflicts(message->batch, validated->quorum, vote);
                 capture_conflicts(message->batch, validated->quorum, message->fourth);
-                // Merge all independently authenticated signatures, including
-                // those missing from an already partially collected proof.
-                for (const auto& vote : message->prepare.signatures)
-                    (void)m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum,
-                        adscoin::AdPoADPrepareMessage{proposal, adscoin::AdPoADPrepare{
-                            1, message->prepare.round, commitment, vote}});
-                for (const auto& vote : message->certificate.signatures)
-                    (void)m_ad_poad_signing.Accept(params.hashGenesisBlock, message->batch,
-                        validated->quorum, vote, message->events);
-                (void)m_ad_poad_signing.Accept(params.hashGenesisBlock, message->batch,
-                    validated->quorum, message->fourth, message->events);
+                // Stage both bounded pools before publishing either change.
+                auto prepares = m_ad_poad_prepare;
+                auto signing = m_ad_poad_signing;
+                if (!prepares.AcceptCertificate(params.hashGenesisBlock, validated->quorum,
+                        proposal, message->prepare) ||
+                    !signing.AcceptFour(params.hashGenesisBlock, message->batch, validated->quorum,
+                        message->certificate, message->fourth, message->events)) return false;
+                m_ad_poad_prepare = std::move(prepares);
+                m_ad_poad_signing = std::move(signing);
                 m_ad_poad_dirty = true;
                 completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
                     m_ad_poad_signing, m_ad_poad_prepare, commitment);
