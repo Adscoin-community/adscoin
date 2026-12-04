@@ -188,6 +188,24 @@ public:
         }
         return result;
     }
+    [[nodiscard]] size_t VoteCount(const uint256& commitment) const {
+        const auto it = pending.find(commitment);
+        return it == pending.end() ? 0 : it->second.votes.size();
+    }
+
+    [[nodiscard]] bool HasVote(const uint256& commitment, uint8_t member) const {
+        const auto it = pending.find(commitment);
+        return it != pending.end() && it->second.votes.count(member) != 0;
+    }
+
+    [[nodiscard]] bool HasCertifiedSequence(const uint256& campaign, uint32_t sequence) const {
+        for (const auto& [id, entry] : pending) {
+            if (entry.batch.campaign_id == campaign && entry.batch.sequence == sequence &&
+                entry.votes.size() >= AD_QUORUM_THRESHOLD) return true;
+        }
+        return false;
+    }
+
     // Retrieve one incomplete batch's next authenticated vote without
     // copying its receipt vector until the relay selects this commitment.
     [[nodiscard]] std::optional<AdQuorumSignature> NextVote(
