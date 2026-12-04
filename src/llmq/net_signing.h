@@ -14,6 +14,7 @@
 #include <validationinterface.h>
 
 #include <thread>
+#include <chrono>
 
 #include <atomic>
 #include <memory>
@@ -90,6 +91,8 @@ private:
     std::thread shares_dispatcher_thread;
     mutable ctpl::thread_pool worker_pool;
     std::atomic<int> unverified_batches{0};
+    // Accessed exclusively on the serialized P2P message-processing path.
+    std::chrono::steady_clock::time_point m_next_treasury_request{};
 
     CThreadInterrupt workInterrupt;
 };
