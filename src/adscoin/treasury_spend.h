@@ -28,7 +28,7 @@ inline std::optional<CBLSPublicKey> CheckTreasurySigningCandidate(const uint256&
         const auto& coin = view.AccessCoin(outpoint);
         if (coin.IsSpent()) return std::nullopt;
         return TreasuryCoinFacts{coin.out, coin.nHeight, coin.IsCoinBase()};
-    })) return false;
+    })) return std::nullopt;
     return ResolveTreasuryQuorumKey(processor, parent, *auth, height);
 }
 inline bool CheckTreasurySpend(const uint256& genesis, const CTransaction& tx,
