@@ -240,6 +240,7 @@ public:
     // Retrieve a currently valid certified PoAD settlement payload.
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) { return std::nullopt; }
     virtual std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
     virtual std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
 
     /** Relay recovered sigs to all interested peers */
