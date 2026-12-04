@@ -286,6 +286,7 @@ inline constexpr const char* QSIGSHARESINV{"qsigsinv"};
 inline constexpr const char* QGETSIGSHARES{"qgetsigs"};
 inline constexpr const char* QBSIGSHARES{"qbsigs"};
 inline constexpr const char* QSIGREC{"qsigrec"};
+inline constexpr const char* TREASURYREQ{"treasuryreq"};
 inline constexpr const char* QSIGSHARE{"qsigshare"};
 inline constexpr const char* QGETDATA{"qgetdata"};
 inline constexpr const char* QDATA{"qdata"};
@@ -366,6 +367,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::QGETSIGSHARES,
     NetMsgType::QBSIGSHARES,
     NetMsgType::QSIGREC,
+    NetMsgType::TREASURYREQ,
     NetMsgType::QSIGSHARE,
     NetMsgType::QGETDATA,
     NetMsgType::QDATA,
