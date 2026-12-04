@@ -636,6 +636,8 @@ public:
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayDSQ(const CCoinJoinQueue& queue) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -6472,6 +6474,60 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(cons
     }
 }
 
+bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db,
+    const adscoin::AdDispatchPolicy& policy)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    AssertLockHeld(cs_main);
+    if (m_ad_poad_signing.IsAtTip(tip.GetBlockHash())) return true;
+    const auto& genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    adscoin::AdChainState state(db, genesis);
+    if (!state.IsAtTip(tip.GetBlockHash())) return false;
+    auto candidate = state.Begin(tip);
+    m_ad_poad_signing.RevalidateTip(tip.GetBlockHash(),
+        [&](const adscoin::AdPoADBatch& batch, const std::vector<adscoin::AdDeliveryEvent>& events)
+            -> std::optional<adscoin::AdQuorum> {
+            adscoin::AdPoADProposal proposal;
+            proposal.batch = batch;
+            proposal.events = events;
+            const auto validated = adscoin::ValidateAdPoADProposal(genesis, *candidate, policy, proposal);
+            if (!validated) return std::nullopt;
+            return validated->quorum;
+        });
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingPoAD(const uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || commitment.IsNull() || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        const auto cert = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment);
+        const auto* batch = m_ad_poad_signing.Batch(commitment);
+        const auto* events = m_ad_poad_signing.Events(commitment);
+        if (!cert || !batch || !events) return std::nullopt;
+        adscoin::AdSettlement settlement;
+        settlement.batch = *batch;
+        settlement.events = *events;
+        settlement.certificate = *cert;
+        DataStream stream{};
+        stream << settlement;
+        return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD certificate unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
 bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6494,13 +6550,14 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_award_signing.ResetTip(tip ? tip->GetBlockHash() : uint256{});
-        m_ad_poad_signing.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        if (!tip) m_ad_poad_signing.ResetTip(uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return false;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
         auto* evo = m_chainman.ActiveEvoIfLoaded();
         if (!policy || !evo || !evo->evodb) return false;
         try {
             if (msg_type == NetMsgType::ADPOADVOTE) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADVoteMessage>(
                     vRecv, adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES);
                 if (!message) return false;
@@ -6516,7 +6573,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
                 if (!validated || !m_ad_poad_signing.Accept(params.hashGenesisBlock,
-                        message->proposal.batch, validated->quorum, message->vote)) return false;
+                        message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) return false;
                 // The pool also deduplicates votes; cache saturation does not
                 // invalidate a vote already admitted by the bounded pool.
                 (void)m_ad_peer_cache.Remember(key);
@@ -6645,7 +6702,7 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_store.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
         m_ad_award_signing.ResetTip(tip->GetBlockHash());
-        m_ad_poad_signing.ResetTip(tip->GetBlockHash());
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
         m_ad_award_signing.Prune(static_cast<uint64_t>(now), policy->max_clock_skew_ms);
         const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
             policy->max_clock_skew_ms, 32);
