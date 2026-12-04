@@ -83,6 +83,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "treasuryauthorize", 1, "submit" },
     { "treasurycreatespend", 1, "inputs" },
     { "treasurycreatespend", 2, "fee" },
+    { "treasurylistunspent", 0, "limit" },
     { "getassetunlockstatuses", 0, "indexes" },
     { "getassetunlockstatuses", 1, "height" },
     { "getcreditpoolinfo", 0, "height" },
