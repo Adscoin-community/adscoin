@@ -1,0 +1,56 @@
+# Development gates
+
+- [x] Confirm Dash fork baseline and inspect header serialization.
+- [x] Pin RinHash revision and implement opt-in CPU adapter and upstream-vector test source.
+- [ ] Execute adapter build/tests on supported platforms; compare native and external-oracle builds, sanitizer runs and endian vectors.
+- [x] Implement deterministic offline genesis generator and target boundary test source.
+- [x] Operator built and mined all four genesis candidates; supplied hashes pass numeric compact-target checks.
+- [x] Record fixed genesis constants and candidate network identities; implement full recomputation test.
+- [ ] Execute fixed genesis regression test and independent oracle comparison; remove inherited trust anchors and seeds; activate network identity in Core.
+- [ ] Verify DNS seeder with reachable AdsCoin nodes; deploy seed.ads.rin.vc after chain activation.
+- [x] Switch CBlockHeader::GetHash and all four base genesis constructors to RinHash; make dependency mandatory.
+- [x] Wire network magic, P2P/RPC/Tor ports, DNS seed, address prefixes and default data directories; remove inherited checkpoint/snapshot/assume-valid hashes and spork addresses.
+- [x] Full default Core and adapter build verified on 2026-12-04; AdsCoin CTest 5/5 passed, full inherited suite 124/185 passed (see build-verification-2026-12-04.md for scope and exact baseline).
+- [ ] Rebuild changes since the recorded verification; migrate incompatible inherited tests and audit remaining X11 call sites, named devnet height-one genesis, activation rules, wallet replay and external mining tools.
+- [x] Define integer-only 250 ADS / 2M-block subsidy schedule, 60/30/10 split and 1B money-range cap; add boundary tests.
+- [x] Replace historical difficulty-dependent issuance with transitional miner-only subsidy; disable new superblock subsidy accounting.
+- [x] Connect deterministic masternode payout construction to mining and validation, enforce distinct output matching, reserve unissued shares and remove legacy coinbase budget exceptions and platform subsidy.
+- [ ] Run integration tests for no eligible payee, eligible payee, duplicate outputs, fees, credit-pool accounting and excess issuance; audit all other minting paths.
+- [x] Reserve exact treasury script and prohibit funding/spending while authorization is incomplete; document target governance and replay rules in treasury.md.
+- [x] Reserve treasury special type 32, canonical authorization payload/digest, input shape checks and separate quorum profile 25; explicitly reject treasury spend type pending activation.
+- [x] Add draft proposal/vote wire structures, exact payout matching, provisional two-thirds approval arithmetic and serialization/digest test source with CTest registration.
+- [x] Reserve proposal/vote types 33/34, explicitly reject all three treasury transaction types, implement offline payload bounds and Basic BLS signature helpers with canonical encoding checks and negative test source.
+- [x] Implement offline treasury state transitions, serialized proposal records, signed unique snapshot votes, approval/execution tracking and reverse-order undo test source.
+- [x] Add candidate-parent deterministic electorate resolver and EvoDB staging adapter with versioned record/undo/tip keys and one prior record per changed proposal per block.
+- [x] Add candidate-parent Treasury mined quorum lookup, deterministic epoch selection, provisional expiry and base-age limits, UTXO value conservation and combined offline spend-check adapter; add negative value test source.
+- [x] Add candidate-local proposal overlay and block-processing adapter, DB parent-tip check, deferred staging and duplicate/failed-execution overlay test source.
+- [x] Enforce the closed treasury gate in ConnectBlock, DisconnectBlock and RollforwardBlock; use common reserved-type recognition, distinguish adapter DB errors via dedicated exceptions, add predicate regression test source.
+- [x] Correct misplaced treasury input rejection in sigop counting, guard input sum before addition, reserve disabled activation height and register dormant treasury profile on main/test; add activation boundary tests and local error guard.
+- [x] Use the existing bounded vector formatter for treasury proposal payouts; add wire-equivalence, count-boundary, truncation and trailing-byte regression test source; include treasury adapter headers in the normal bitcoin_node compilation target.
+- [x] Wire scheduled governance-only proposal/vote admission into contextual and special transaction validation, run TreasuryBlockContext before UpdateCoins, stage after validation, restore block undo and remove activation tip on disconnect; leave spend and funding closed.
+- [ ] Complete governance runtime integration: exercise fJustCheck and VerifyDB rollback, classify local DB errors, mempool, block templates, ReplayBlocks and snapshot/reindex; enable and exercise on regtest, then add spend activation and issuance. Verify quorum index coverage and parser allocation bounds.
+- [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
+- [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
+- [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
+- [x] Set central regular/Evo collateral to 100,000/400,000 ADS; bound shared collateral accumulation; set provisional main/test DIP3 and payout start to height 1, main collateral confirmations to 60.
+- [ ] Audit RPC/wallet/test hard-coded collateral and shared collateral arithmetic; verify DIP3 bootstrap dependencies and special coinbase activation from block 1.
+- [x] Define four AdsCoin LLMQ profiles, register on main/test, select 10-member ChainLocks profile, enforce full initial membership in selection and non-null commitment validation.
+- [x] Reject recovered signatures from unrelated quorum types at ChainLocks and InstantSend callback boundaries.
+- [x] Fix public-network spork policy and reject administrative spork keys/messages/cache; preserve private-network test overrides.
+- [x] Define separate nonrotating InstantSend quorum type 24 and configure main/test; use full-membership rule.
+- [x] Bind nonrotating InstantSend cycle hash to signing quorum; require active-chain ancestry, recent height and active quorum before accepting new locks; avoid legacy retry for AdsCoin profiles; allow private-network startup without a spork key/address.
+- [ ] Test nonrotating InstantSend deterministic signer selection, deployment gates, delayed delivery, replay and reorg behavior; audit fixed spork policy and remaining legacy paths. Historical already accepted locks must retain their existing lifecycle.
+- [ ] Verify DKG null commitment behavior, quorum cache and type dispatch, ChainLocks signing/verification, InstantSend rotation and legacy type assumptions; implement deterministic growth transitions and spork-independent activation. Larger profiles remain inactive; existing Dash quorums remain registered for dependent code. Node startup stays disabled.
+- [x] Remove historical DGW header difficulty tolerance; enforce exact expected nBits on every non-genesis header. Activate BIP34/65/66/147, CSV and DIP1 from height 1 on main/test.
+- [x] Schedule DIP8/DIP20/V19 at height 1 on public networks; leave legacy rotating quorums, V20 credit pool/coinbase balance, BRR/MN_RR and withdrawals unscheduled; disable inherited V24/EVO_SHARES activation dates and EHF signals.
+- [x] Reject legacy asset lock/unlock and MNHF signal transactions and disable legacy public-network quorum creation.
+- [ ] Verify initial special coinbase and basic BLS initialization, public nonrotating InstantSend dependencies on DIP24, legacy quorum consumers, disabled Platform paths and future shared collateral deployment. Retain startup gate until dependencies are tested.
+- [ ] Add isolated data directories, binary names, RPC/P2P defaults, wallet address and network replay protection.
+- [ ] Add CPU/GPU mining integration through pinned RinHash API and getblocktemplate; CPU verify all submitted work.
+- [ ] Implement canonical campaign and escrow state transitions, constrained UTXO spending, refund, settlement and reorg undo.
+- [ ] Add verifier registry, epoch selection, quorum attestations, evidence commitments, disputes and objective slashing.
+- [ ] Add off-chain Go network, OpenRTB/VAST/VMAP/OM SDK, SDKs and dashboards.
+- [ ] Run adversarial consensus, integration, performance and testnet tests; external audit and legal review.
+- [ ] Enable public mainnet only after all launch gates pass.
+
+Core source now uses the independent base genesis and RinHash. Node startup is intentionally disabled until the remaining consensus migration is complete. Offline tools remain available. Recorded full Core build and test results exist (2026-12-04); subsequent commits require incremental verification. Transitional miner/masternode reward is not final tokenomics. Treasury remains unissued.

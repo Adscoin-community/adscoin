@@ -5,6 +5,9 @@
 #include <llmq/signing_shares.h>
 
 #include <active/masternode.h>
+#include <adscoin/treasury_db.h>
+#include <adscoin/treasury_spend.h>
+#include <evo/specialtxman.h>
 #include <chainparams.h>
 #include <evo/deterministicmns.h>
 #include <llmq/commitment.h>
@@ -1577,6 +1580,36 @@ void CSigSharesManager::AsyncSign(CQuorumCPtr quorum, const uint256& id, const u
 {
     LOCK(cs_pendingSigns);
     pendingSigns.emplace_back(std::move(quorum), id, msgHash);
+}
+
+bool CSigSharesManager::SubmitTreasuryCandidate(const CTransaction& tx)
+{
+    const auto auth = adscoin::DecodeTreasuryAuthorization(tx);
+    if (!auth || GetSerializeSize(tx) > 100000 || !IsQuorumSigningAllowed(m_chainman) ||
+        m_chainman.IsInitialBlockDownload()) return false;
+    LOCK(cs_main);
+    auto& chainstate = m_chainman.ActiveChainstate();
+    const auto* tip = chainstate.m_chain.Tip();
+    const auto& params = m_chainman.GetConsensus();
+    if (!tip || !adscoin::TreasurySpendActiveAt(int64_t{tip->nHeight} + 1, params) ||
+        !auth->ValidMetadata(static_cast<uint32_t>(tip->nHeight) + 1)) return false;
+    if (!Params().GetLLMQ(adscoin::TREASURY_QUORUM_TYPE)) return false;
+    const auto quorum = qman.GetQuorum(adscoin::TREASURY_QUORUM_TYPE, auth->quorum_hash);
+    if (!quorum || !quorum->IsValidMember(m_mn_activeman.GetProTxHash())) return false;
+    try {
+        adscoin::TreasuryDb db{chainstate.m_special_tx.TreasuryDatabase()};
+        adscoin::TreasuryProposalState record;
+        if (!db.IsAtTip(tip->GetBlockHash()) || !db.Read(auth->proposal_id, record) ||
+            !adscoin::CheckTreasurySigningCandidate(params.hashGenesisBlock, tx, record,
+                *tip, chainstate.m_special_tx.QuorumBlockProcessor(), chainstate.CoinsTip())) return false;
+        return AsyncSignIfMember(adscoin::TREASURY_QUORUM_TYPE,
+            adscoin::TreasuryRequestId(params.hashGenesisBlock, *auth),
+            adscoin::TreasuryAuthorizationHash(params.hashGenesisBlock, tx, *auth),
+            auth->quorum_hash, false, false);
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::LLMQ, "Treasury candidate unavailable: %s\n", e.what());
+        return false;
+    }
 }
 
 bool CSigSharesManager::IsQuorumSigningAllowed(const ChainstateManager& chainman)

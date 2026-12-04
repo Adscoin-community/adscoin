@@ -9,6 +9,13 @@
 #endif
 
 #include <validation.h>
+#include <adscoin/subsidy.h>
+#include <adscoin/treasury.h>
+#include <adscoin/ad_escrow.h>
+#include <adscoin/ad_node.h>
+#include <adscoin/ad_consensus_policy.h>
+#include <adscoin/ad_pending.h>
+#include <adscoin/treasury_block.h>
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
@@ -154,6 +161,20 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
                        std::vector<CScriptCheck>* pvChecks = nullptr)
                        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+static bool CheckInputScriptsInternal(const CTransaction& tx, TxValidationState& state,
+                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                       std::vector<CScriptCheck>* pvChecks, bool advertising_authorized)
+                       EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+static bool IsAdvertisingSpend(const CTransaction& tx)
+{
+    return tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_REFUND ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+}
 
 bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx)
 {
@@ -303,6 +324,40 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
+    const bool treasury_governance = pindexPrev &&
+        adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, consensusParams);
+    const int64_t treasury_height = pindexPrev ? int64_t{pindexPrev->nHeight} + 1 : 0;
+    const bool advertising = adscoin::IsAdTransaction(tx);
+    const bool advertising_active = pindexPrev &&
+        adscoin::AdvertisingScheduledAt(treasury_height, consensusParams);
+    const bool escrow_output = adscoin::HasAdEscrowOutput(tx);
+    const bool bond_output = adscoin::HasAdNodeBondOutput(tx);
+    if (advertising || escrow_output || bond_output) {
+        if (!advertising_active)
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-advertising-disabled");
+        if (!advertising || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
+            !DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003) ||
+            tx.nType == TRANSACTION_ADSCOIN_AD_ESCROW)
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-advertising-type");
+        if ((escrow_output && tx.nType != TRANSACTION_ADSCOIN_AD_CAMPAIGN &&
+             tx.nType != TRANSACTION_ADSCOIN_AD_SETTLEMENT) ||
+            (bond_output && tx.nType != TRANSACTION_ADSCOIN_AD_NODE_REGISTER))
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-advertising-output");
+    }
+    if (adscoin::IsTreasuryTransaction(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
+    }
+    if (adscoin::HasTreasuryOutput(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-funding-disabled");
+    }
+    // Platform asset transfers are not AdsCoin advertising escrow. Disallow
+    // them on public networks independently of legacy deployment switches.
+    if ((Params().GetChainType() == ChainType::MAIN || Params().GetChainType() == ChainType::TESTNET) &&
+        (tx.nType == TRANSACTION_ASSET_LOCK || tx.nType == TRANSACTION_ASSET_UNLOCK ||
+         tx.nType == TRANSACTION_MNHF_SIGNAL)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-legacy-special-type");
+    }
+
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
 
@@ -321,7 +376,10 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_ASSET_UNLOCK &&
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
-                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                !(advertising_active && advertising) &&
+                !(treasury_governance && adscoin::IsTreasuryGovernance(tx)) &&
+                !(adscoin::TreasurySpendActiveAt(treasury_height, consensusParams) && tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -374,6 +432,50 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
         return false;
     }
     return true;
+}
+
+// Rebuild the same txid-ordered projection used for admission after a tip
+// change. Reject only actions that no longer fit the accepted prefix.
+static void RevalidateAdvertisingPool(CTxMemPool& pool, CEvoDB& db,
+    const Consensus::Params& params, const CBlockIndex& tip, const CCoinsViewCache& coins)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main, pool.cs)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pool.cs);
+    std::map<uint256, CTransactionRef> actions;
+    for (const auto& id : pool.GetAdvertisingTxids()) {
+        const auto entry = pool.GetIter(id);
+        if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx())) {
+            LogError("Advertising mempool index mismatch\n");
+            return;
+        }
+        actions.emplace(id, (*entry)->GetSharedTx());
+    }
+    if (actions.empty()) return;
+    std::vector<CTransactionRef> accepted, rejected;
+    try {
+        auto pending = std::make_unique<adscoin::AdPendingView>(db, params, tip, coins);
+        if (!pending->Ready()) {
+            // A missing local state is not evidence of an invalid peer tx.
+            if (adscoin::AdvertisingScheduledAt(int64_t{tip.nHeight}+1, params)) return;
+            for (const auto& [id, tx] : actions) rejected.push_back(tx);
+        } else {
+            for (const auto& [id, tx] : actions) {
+                if (accepted.size() < 64 && pending->Apply(*tx)) {
+                    accepted.push_back(tx);
+                    continue;
+                }
+                rejected.push_back(tx);
+                // Apply is transactional: the accepted prefix remains intact.
+                // Continue without replaying previously validated signatures.
+            }
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogError("Advertising mempool revalidation unavailable: %s\n", e.what());
+        return;
+    }
+    for (const auto& tx : rejected)
+        pool.removeRecursive(*tx, MemPoolRemovalReason::REORG);
 }
 
 void Chainstate::MaybeUpdateMempoolForReorg(
@@ -438,7 +540,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
 
-        if (IsProviderTx(tx)) {
+        if (IsProviderTx(tx) || adscoin::IsTreasuryTransaction(tx) || adscoin::IsAdTransaction(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
@@ -483,6 +585,8 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
+    if (m_chain.Tip()) RevalidateAdvertisingPool(*m_mempool, m_evoDb,
+        m_chainman.GetConsensus(), *m_chain.Tip(), CoinsTip());
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -827,6 +931,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false;
     }
 
+    const bool advertising = adscoin::IsAdTransaction(tx);
+
     if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         // quorum commitment is not allowed outside of blocks
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "qc-not-allowed");
@@ -973,8 +1079,21 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "non-BIP68-final");
     }
 
+    // Treasury coins may enter the generic value checker only after the
+    // full governance and mined-quorum authorization against confirmed state.
+    const bool treasury_spend = tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+    if (treasury_spend) {
+        const auto* treasury_tip = m_active_chainstate.m_chain.Tip();
+        if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(treasury_tip, m_active_chainstate.m_chainman), state))
+            return false;
+    }
+    if (advertising && !CheckSpecialTxForMempool(tx,
+            GetSpecialTxRules(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman), state))
+        return false;
+    if (advertising && !m_active_chainstate.CheckAdvertisingPending(ptx, m_pool, state))
+        return false;
     // The mempool holds txs for the next block, so pass height+1 to CheckTxInputs
-    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees)) {
+    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend, advertising && IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckTxInputs
     }
 
@@ -1075,7 +1194,21 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // mined
     // NOTE: we use UTXO here and do NOT allow mempool txes as masternode collaterals
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
-    if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+    if (!treasury_spend && !advertising && !CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+
+    if (adscoin::IsTreasuryTransaction(tx)) {
+        const auto& genesis = chainparams.GetConsensus().hashGenesisBlock;
+        const auto key = adscoin::GetTreasuryConflictKey(tx, genesis);
+        if (!key) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
+        // Conservative policy: no replacement of a pending governance action,
+        // even if its funding inputs differ. Both locks are already held.
+        for (const auto& held : m_pool.mapTx) {
+            if (adscoin::IsTreasuryTransaction(held.GetTx()) &&
+                adscoin::GetTreasuryConflictKey(held.GetTx(), genesis) == key) {
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "treasury-governance-conflict");
+            }
+        }
+    }
 
     if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
@@ -1159,7 +1292,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
-    if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata)) {
+    if (!CheckInputScriptsInternal(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata, nullptr, IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckInputScripts
     }
 
@@ -1190,6 +1323,10 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     unsigned int currentBlockScriptVerifyFlags{GetBlockScriptFlags(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    if (IsAdvertisingSpend(tx)) {
+        return CheckInputScriptsInternal(tx, state, m_view, currentBlockScriptVerifyFlags,
+            true, false, ws.m_precomputed_txdata, nullptr, true);
+    }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
         LogPrintf("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s\n", hash.ToString(), state.ToString());
@@ -1435,6 +1572,12 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
     if (!CheckPackage(package, state)) return false;
     std::unordered_set<uint64_t> withdrawal_indexes;
     for (const auto& tx : package) {
+        // Governance actions require single-transaction admission until
+        // package-local conflict accounting and replacement are implemented.
+        if (package.size() > 1 && adscoin::IsAdTransaction(*tx))
+            return state.Invalid(PackageValidationResult::PCKG_POLICY, "advertising-single-admission");
+        if (package.size() > 1 && adscoin::IsTreasuryTransaction(*tx))
+            return state.Invalid(PackageValidationResult::PCKG_POLICY, "treasury-governance-single-admission");
         if (!tx->IsPlatformTransfer()) continue;
         const auto payload = GetTxPayload<CAssetUnlockPayload>(*tx);
         if (payload && !withdrawal_indexes.emplace(payload->getIndex()).second) {
@@ -1811,65 +1954,12 @@ NOTE:   unlike bitcoin we are using PREVIOUS block height here,
 */
 static std::pair<CAmount, CAmount> GetBlockSubsidyHelper(int nPrevBits, int nPrevHeight, const Consensus::Params& consensusParams, bool fV20Active)
 {
-    double dDiff;
-    CAmount nSubsidyBase;
-
-    if (nPrevHeight <= 4500 && Params().GetChainType() == ChainType::MAIN) {
-        /* a bug which caused diff to not be correctly calculated */
-        dDiff = (double)0x0000ffff / (double)(nPrevBits & 0x00ffffff);
-    } else {
-        dDiff = ConvertBitsToDouble(nPrevBits);
-    }
-
-    const bool isDevnet = Params().GetChainType() == ChainType::DEVNET;
-    const bool force_fixed_base_subsidy = fV20Active || (isDevnet && nPrevHeight >= consensusParams.nHighSubsidyBlocks);
-    if (force_fixed_base_subsidy) {
-        // Originally, nSubsidyBase calculations relied on difficulty. Once Platform is live,
-        // it must be able to calculate platformReward. However, we don't want it to constantly
-        // get blocks difficulty from the payment chain, so we set the nSubsidyBase to a fixed
-        // value starting from V20 activation. Note, that it doesn't affect mainnet really
-        // because blocks difficulty there is very high already.
-        // Devnets get fixed nSubsidyBase starting from nHighSubsidyBlocks to better mimic mainnet.
-        nSubsidyBase = 5;
-    } else if (nPrevHeight < 5465) {
-        // Early ages...
-        // 1111/((x+1)^2)
-        nSubsidyBase = (1111.0 / (pow((dDiff+1.0),2.0)));
-        if(nSubsidyBase > 500) nSubsidyBase = 500;
-        else if(nSubsidyBase < 1) nSubsidyBase = 1;
-    } else if (nPrevHeight < 17000 || (dDiff <= 75 && nPrevHeight < 24000)) {
-        // CPU mining era
-        // 11111/(((x+51)/6)^2)
-        nSubsidyBase = (11111.0 / (pow((dDiff+51.0)/6.0,2.0)));
-        if(nSubsidyBase > 500) nSubsidyBase = 500;
-        else if(nSubsidyBase < 25) nSubsidyBase = 25;
-    } else {
-        // GPU/ASIC mining era
-        // 2222222/(((x+2600)/9)^2)
-        nSubsidyBase = (2222222.0 / (pow((dDiff+2600.0)/9.0,2.0)));
-        if(nSubsidyBase > 25) nSubsidyBase = 25;
-        else if(nSubsidyBase < 5) nSubsidyBase = 5;
-    }
-
-    CAmount nSubsidy = nSubsidyBase * COIN;
-
-    // yearly decline of production by ~7.1% per year, projected ~18M coins max by year 2050+.
-    for (int i = consensusParams.nSubsidyHalvingInterval; i <= nPrevHeight; i += consensusParams.nSubsidyHalvingInterval) {
-        nSubsidy -= nSubsidy/14;
-    }
-
-    if (nPrevHeight < consensusParams.nHighSubsidyBlocks) {
-        assert(isDevnet);
-        nSubsidy *= consensusParams.nHighSubsidyFactor;
-    }
-
-    CAmount nSuperblockPart{};
-    // Hard fork to reduce the block reward by 10 extra percent (allowing budget/superblocks)
-    if (nPrevHeight > consensusParams.nBudgetPaymentsStartBlock) {
-        // Once v20 is active, the treasury is 20% instead of 10%
-        nSuperblockPart = nSubsidy / (fV20Active ? 5 : 10);
-    }
-    return {nSubsidy - nSuperblockPart, nSuperblockPart};
+    (void)nPrevBits;
+    (void)consensusParams;
+    (void)fV20Active;
+    // Treasury is not issued until its deterministic spending rules exist.
+    const auto shares = adscoin::SplitSubsidy(static_cast<int64_t>(nPrevHeight) + 1);
+    return {shares.miner + shares.masternode + adscoin::TreasuryIssuance(int64_t{nPrevHeight} + 1, consensusParams), 0};
 }
 
 CAmount GetSuperblockSubsidyInner(int nPrevBits, int nPrevHeight, const Consensus::Params& consensusParams, bool fV20Active)
@@ -1941,6 +2031,73 @@ Chainstate::Chainstate(CTxMemPool* mempool,
 }
 
 Chainstate::~Chainstate() = default;
+
+void Chainstate::ResetCoinsViews()
+{
+    m_ad_pending.reset();
+    m_ad_pending_prefix.clear();
+    m_ad_pending_tip.SetNull();
+    m_coins_views.reset();
+}
+
+bool Chainstate::CheckAdvertisingPending(const CTransactionRef& tx, const CTxMemPool& pool,
+                                         TxValidationState& state)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pool.cs);
+    if (!tx || !adscoin::IsAdTransaction(*tx) || !m_chain.Tip())
+        return state.Error("Invalid advertising admission context");
+    const auto& ids = pool.GetAdvertisingTxids();
+    if (ids.size() >= 64)
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "advertising-pending-limit");
+    const uint256 id{tx->GetHash()};
+    if (ids.count(id))
+        return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-duplicate");
+    const auto& tip = *m_chain.Tip();
+    const auto& params = m_chainman.GetConsensus();
+    const auto middle = ids.lower_bound(id);
+    std::vector<uint256> prefix(ids.begin(), middle);
+    try {
+        // A prefix is reusable only if it still consists of exactly the same
+        // held transactions, in the same order, at the same confirmed tip.
+        if (!m_ad_pending || m_ad_pending_tip != tip.GetBlockHash() ||
+            m_ad_pending_prefix.size() > prefix.size() ||
+            !std::equal(m_ad_pending_prefix.begin(), m_ad_pending_prefix.end(), prefix.begin())) {
+            m_ad_pending.reset();
+            m_ad_pending_prefix.clear();
+            m_ad_pending_tip = tip.GetBlockHash();
+            m_ad_pending = std::make_unique<adscoin::AdPendingView>(m_evoDb, params, tip, CoinsTip());
+        }
+        if (!m_ad_pending->Ready()) {
+            m_ad_pending.reset();
+            return state.Error("Advertising pending state unavailable");
+        }
+        for (size_t i = m_ad_pending_prefix.size(); i < prefix.size(); ++i) {
+            const auto entry = pool.GetIter(prefix[i]);
+            if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx()))
+                return state.Error("Advertising mempool index mismatch");
+            if (!m_ad_pending->Apply((*entry)->GetTx()))
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+            m_ad_pending_prefix.push_back(prefix[i]);
+        }
+        std::vector<CTransactionRef> suffix{tx};
+        for (auto it = middle; it != ids.end(); ++it) {
+            const auto entry = pool.GetIter(*it);
+            if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx()))
+                return state.Error("Advertising mempool index mismatch");
+            suffix.push_back((*entry)->GetSharedTx());
+        }
+        // Never cache an unaccepted candidate, even on successful testaccept.
+        if (!m_ad_pending->ProbePackage(suffix))
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+        return true;
+    } catch (const EvoDbInconsistencyError& e) {
+        m_ad_pending.reset();
+        m_ad_pending_prefix.clear();
+        return state.Error(e.what());
+    }
+}
+
 
 std::string Chainstate::EvoDbInconsistencyMessage()
 {
@@ -2161,10 +2318,10 @@ bool InitScriptExecutionCache(size_t max_size_bytes)
  *
  * Non-static (and re-declared) in src/test/txvalidationcache_tests.cpp
  */
-bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
+static bool CheckInputScriptsInternal(const CTransaction& tx, TxValidationState& state,
                        const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
-                       std::vector<CScriptCheck>* pvChecks)
+                       std::vector<CScriptCheck>* pvChecks, bool advertising_authorized)
 {
     auto start = Now<SteadyMilliseconds>();
     if (tx.IsCoinBase()) return true;
@@ -2182,7 +2339,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     CSHA256 hasher = g_scriptExecutionCacheHasher;
     hasher.Write(UCharCast(tx.GetHash().begin()), 32).Write((unsigned char*)&flags, sizeof(flags)).Finalize(hashCacheEntry.begin());
     AssertLockHeld(cs_main); //TODO: Remove this requirement by making CuckooCache not require external locks
-    if (g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
+    if (!advertising_authorized && g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
         return true;
     }
 
@@ -2194,6 +2351,23 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         const COutPoint &prevout = tx.vin[i].prevout;
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
+
+        // Only the protected input may use the already-validated advertising
+        // state transition. Ordinary fee inputs still execute their scripts.
+        if (advertising_authorized) {
+            const bool escrow = adscoin::AdEscrowCampaign(coin.out.scriptPubKey).has_value();
+            const bool bond = adscoin::AdNodeBondId(coin.out.scriptPubKey).has_value();
+            if (escrow || bond) {
+                const bool escrow_type = tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_REFUND;
+                const bool bond_type = tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+                if (!tx.IsSpecialTxVersion() || !tx.vin[i].scriptSig.empty() ||
+                    (escrow && !escrow_type) || (bond && !bond_type))
+                    return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-script-authorization");
+                continue;
+            }
+        }
 
         // We very carefully only pass in things to CScriptCheck which
         // are clearly committed to by tx' witness hash. This provides
@@ -2235,7 +2409,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         }
     }
 
-    if (cacheFullScriptStore && !pvChecks) {
+    if (!advertising_authorized && cacheFullScriptStore && !pvChecks) {
         // We executed all of the provided scripts, and were told to
         // cache the result. Do so now.
         g_scriptExecutionCache.insert(hashCacheEntry);
@@ -2245,6 +2419,17 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     auto diff = finish - start;
     ::g_stats_client->timing("CheckInputScripts_ms", count_milliseconds(diff), 1.0f);
     return true;
+}
+
+// Preserve the public/test ABI. Only block validation may call the internal
+// variant with an advertising authorization after checking the state.
+bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
+                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                       std::vector<CScriptCheck>* pvChecks)
+{
+    return CheckInputScriptsInternal(tx, state, inputs, flags, cacheSigStore,
+        cacheFullScriptStore, txdata, pvChecks, false);
 }
 
 bool FatalError(Notifications& notifications, BlockValidationState& state, const std::string& strMessage, const bilingual_str& userMessage)
@@ -2367,6 +2552,42 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
                 fClean = fClean && res != DISCONNECT_UNCLEAN;
             }
             // At this point, all of txundo.vprevout should have been moved out.
+        }
+    }
+
+    const auto& treasury_params = m_chainman.GetConsensus();
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, treasury_params);
+    const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, treasury_params);
+    for (const auto& tx : block.vtx) {
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))) {
+            LogError("DisconnectBlock(): unexpected advertising escrow state\n");
+            return DISCONNECT_FAILED;
+        }
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, treasury_params)) {
+            LogError("DisconnectBlock(): unexpected treasury state\n");
+            return DISCONNECT_FAILED;
+        }
+    }
+    if (treasury_governance) {
+        adscoin::TreasuryDb treasury_db{m_evoDb};
+        if (!treasury_db.Disconnect(pindex->GetBlockHash(), pindex->pprev->GetBlockHash(),
+                pindex->nHeight == treasury_params.adscoinTreasuryHeight)) {
+            LogError("DisconnectBlock(): treasury undo unavailable\n");
+            return DISCONNECT_FAILED;
+        }
+    }
+
+    if (advertising_active) {
+        adscoin::AdChainState advertising_db{m_evoDb, treasury_params.hashGenesisBlock};
+        try {
+            if (!advertising_db.Disconnect(*pindex,
+                    pindex->nHeight == treasury_params.adscoinAdvertisingHeight)) {
+                LogError("DisconnectBlock(): advertising undo unavailable\n");
+                return DISCONNECT_FAILED;
+            }
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("DisconnectBlock(): advertising undo failed: %s\n", e.what());
+            return DISCONNECT_FAILED;
         }
     }
 
@@ -2512,125 +2733,40 @@ bool Chainstate::IsSuperblockValidationRequired(const CBlockIndex* const pindex)
 */
 bool Chainstate::IsBlockValueValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CAmount blockReward, std::string& strErrorRet) const
 {
-    const Consensus::Params& consensus_params{m_chainman.GetConsensus()};
-    const int nBlockHeight{pindex->nHeight};
-    bool isBlockRewardValueMet = (block.vtx[0]->GetValueOut() <= blockReward);
-
-    strErrorRet = "";
-
-    if (nBlockHeight < consensus_params.nBudgetPaymentsStartBlock) {
-        // old budget system is not activated yet, just make sure we do not exceed the regular block reward
-        if(!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, old budgets are not activated yet",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    } else if (nBlockHeight < consensus_params.nSuperblockStartBlock) {
-        // superblocks are not enabled yet, check if we can pass old budget rules
-        return IsOldBudgetBlockValueValid(block, nBlockHeight, blockReward, strErrorRet, IsSuperblockValidationRequired(pindex), consensus_params);
-    }
-
-    LogPrint(BCLog::MNPAYMENTS, "block.vtx[0]->GetValueOut() %lld <= blockReward %lld\n", block.vtx[0]->GetValueOut(), blockReward);
-
-    const CAmount nSuperblockPaymentsLimit{GetSuperblockPaymentsLimit(nBlockHeight, consensus_params)};
-    CAmount nSuperblockMaxValue =  blockReward + nSuperblockPaymentsLimit;
-    bool isSuperblockMaxValueMet = (block.vtx[0]->GetValueOut() <= nSuperblockMaxValue);
-
-    LogPrint(BCLog::GOBJECT, "block.vtx[0]->GetValueOut() %lld <= nSuperblockMaxValue %lld\n", block.vtx[0]->GetValueOut(), nSuperblockMaxValue);
-
-    if (!IsSuperblockHeight(nBlockHeight, consensus_params)) {
-        // can't possibly be a superblock, so lets just check for block reward limits
-        if (!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, only regular blocks are allowed at this height",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    }
-
-    // bail out in case superblock limits were exceeded
-    if (!isSuperblockMaxValueMet) {
-        strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded superblock max value",
-                                nBlockHeight, block.vtx[0]->GetValueOut(), nSuperblockMaxValue);
+    (void)mn_list;
+    if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, m_chainman.GetConsensus()))) {
+        strErrorRet = "AdsCoin treasury coinbase amount mismatch";
         return false;
     }
-
-    if (!IsSuperblockValidationRequired(pindex)) return true;
-
-    SuperblockStatus superblock;
-    if (m_chainman.m_options.superblock_status) {
-        superblock = m_chainman.m_options.superblock_status(mn_list, nBlockHeight);
-    }
-    if (superblock.state == SuperblockStatus::State::ValidationDisabled) {
-        LogPrint(BCLog::MNPAYMENTS, "%s -- WARNING! Not enough data, checked superblock max bounds only\n", __func__);
-        // not enough data for full checks but at least we know that the superblock limits were honored.
-        // We rely on the network to have followed the correct chain in this case
-        return true;
-    }
-
-    // we are synced and possibly on a superblock now
-
-    if (superblock.state == SuperblockStatus::State::NotTriggered) {
-        // we are on a valid superblock height but a superblock was not triggered
-        // revert to block reward limits in this case
-        if(!isBlockRewardValueMet) {
-            strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, no triggered superblock detected",
-                                    nBlockHeight, block.vtx[0]->GetValueOut(), blockReward);
-        }
-        return isBlockRewardValueMet;
-    }
-
-    // this actually also checks for correct payees and not only amount
-    const bool is_v24{DeploymentActiveAfter(pindex->pprev, m_chainman, Consensus::DEPLOYMENT_V24)};
-    if (!IsSuperblockValid(superblock, *block.vtx[0], blockReward, is_v24, nSuperblockPaymentsLimit)) {
-        // triggered but invalid? that's weird
-        LogPrintf("%s -- ERROR! Invalid superblock detected at height %d: %s", __func__, nBlockHeight, block.vtx[0]->ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-        // should NOT allow invalid superblocks, when superblocks are enabled
-        strErrorRet = strprintf("invalid superblock detected at height %d", nBlockHeight);
+    const CAmount actual = block.vtx[0]->GetValueOut();
+    if (!MoneyRange(blockReward) || !MoneyRange(actual) || actual > blockReward) {
+        strErrorRet = strprintf("coinbase exceeds AdsCoin reward limit at height %d", pindex->nHeight);
         return false;
     }
-
-    // we got a valid superblock
+    strErrorRet.clear();
     return true;
 }
 
 bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CDeterministicMNCPtr& payee, const CAmount blockSubsidy, const CAmount feeReward) const
 {
-    const Consensus::Params& consensus_params{m_chainman.GetConsensus()};
-    const CTransaction& txNew{*block.vtx[0]};
-    const int nBlockHeight{pindex->nHeight};
-    if (!DeploymentDIP0003Enforced(nBlockHeight, consensus_params)) {
-        // can't verify historical blocks here
-        return true;
+    const auto& consensus_params = m_chainman.GetConsensus();
+    const auto& coinbase = *block.vtx[0];
+    const auto shares = adscoin::SplitSubsidy(pindex->nHeight);
+    std::vector<CTxOut> expected;
+    if (!GetMasternodePayments(mn_list, pindex->pprev, payee, blockSubsidy, feeReward,
+                              MnRewardEra::Classic, consensus_params, expected)) return false;
+    CAmount paid = 0;
+    for (const auto& output : expected) {
+        if (!MoneyRange(output.nValue) || output.nValue > shares.masternode - paid) return false;
+        paid += output.nValue;
     }
-
-    std::vector<CTxOut> voutMasternodePayments;
-    const MnRewardEra era{GetMnRewardEraAfter(pindex->pprev, m_chainman)};
-    if (!GetMasternodePayments(mn_list, pindex->pprev, payee, blockSubsidy, feeReward, era, consensus_params, voutMasternodePayments)) {
-        LogPrintf("%s -- ERROR! Failed to get payees for block at height %s\n", __func__, nBlockHeight);
-        return true;
-    }
-
-    // With strict multiplicity (v24 active) each expected payment must be matched by a
-    // distinct coinbase output: duplicate expected outputs require duplicate coinbase
-    // outputs. Pre-v24 retains the legacy existence-only check to avoid tightening
-    // historical validation.
-    const bool strict_multiplicity{DeploymentActiveAfter(pindex->pprev, m_chainman, Consensus::DEPLOYMENT_V24)};
-    const int unmatched_idx = FindUnmatchedMasternodePayment(voutMasternodePayments, txNew.vout, strict_multiplicity);
-    if (unmatched_idx >= 0) {
-        const auto& txout = voutMasternodePayments[unmatched_idx];
-        std::string str_payout;
-        if (CTxDestination dest; ExtractDestination(txout.scriptPubKey, dest)) {
-            str_payout = "address=" + EncodeDestination(dest);
-        } else {
-            str_payout = "scriptPubKey=" + HexStr(txout.scriptPubKey);
-        }
-        LogPrintf("%s -- ERROR! Failed to find expected payee %s amount=%lld height=%d\n",
-                  __func__, str_payout, txout.nValue, nBlockHeight);
-        LogPrintf("%s -- ERROR! Invalid masternode payment detected at height %d: %s", __func__, nBlockHeight, txNew.ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-        return false;
-    }
-    LogPrint(BCLog::MNPAYMENTS, "%s -- Valid masternode payment at height %d: %s", __func__, nBlockHeight, txNew.ToString()); // NOLINT(bitcoin-unterminated-logprintf)
-    return true;
+    if (paid != (payee ? shares.masternode : 0)) return false;
+    for (const auto& output : expected) if (adscoin::IsTreasuryScript(output.scriptPubKey)) return false;
+    if (FindUnmatchedMasternodePayment(expected, coinbase.vout, true) >= 0) return false;
+    // No eligible payee means the reserved subsidy is not issued.
+    // Fees belong entirely to the miner; neither treasury nor old budgets add issuance.
+    return MoneyRange(feeReward) &&
+           coinbase.GetValueOut() <= shares.miner + paid + feeReward + adscoin::TreasuryIssuance(pindex->nHeight, consensus_params);
 }
 
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
@@ -2689,6 +2825,51 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
     }
     m_chainman.num_blocks_total++;
+
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, params.GetConsensus());
+    const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus());
+    for (const auto& tx : block.vtx) {
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)))
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-advertising-disabled");
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params.GetConsensus())) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
+        }
+    }
+
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    std::optional<adscoin::TreasuryBlockContext> treasury_context;
+    if (treasury_governance) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params.GetConsensus(), Consensus::DEPLOYMENT_DIP0003)) {
+            return state.Error("Treasury governance requires an EvoDB block transaction and DIP3");
+        }
+        if (pindex->nHeight == params.GetConsensus().adscoinTreasuryHeight) {
+            if (!treasury_db.Initialize(hashPrevBlock)) return state.Error("Treasury DB initialization failed");
+        } else if (!treasury_db.IsAtTip(hashPrevBlock)) {
+            return state.Error("Treasury DB parent mismatch");
+        }
+        treasury_context.emplace(treasury_db, *pindex->pprev, params.GetConsensus().hashGenesisBlock,
+            m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
+    }
+
+    adscoin::AdChainState advertising_db{m_evoDb, params.GetConsensus().hashGenesisBlock};
+    std::unique_ptr<adscoin::AdChainState::Candidate> advertising_candidate;
+    std::optional<adscoin::AdDispatchPolicy> advertising_policy;
+    if (advertising_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params.GetConsensus(), Consensus::DEPLOYMENT_DIP0003))
+            return state.Error("Advertising requires an EvoDB block transaction and DIP3");
+        advertising_policy = adscoin::BuildAdConsensusPolicy(params.GetConsensus(), *pindex->pprev);
+        if (!advertising_policy) return state.Error("Invalid advertising consensus configuration");
+        try {
+            if (pindex->nHeight == params.GetConsensus().adscoinAdvertisingHeight &&
+                !advertising_db.Initialize(*pindex->pprev))
+                return state.Error("Advertising DB initialization failed");
+            advertising_candidate = advertising_db.Begin(*pindex->pprev);
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
 
     // Special case for the genesis block, skipping connection of its transactions
     // (its coinbase is unspendable)
@@ -2841,11 +3022,36 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
         nInputs += tx.vin.size();
 
+        bool advertising_authorized = false;
+        if (advertising_candidate) {
+            try {
+                if (!adscoin::ProcessAdTransaction(*advertising_candidate, tx, view,
+                        params.GetConsensus().hashGenesisBlock, *advertising_policy))
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-advertising-state");
+                advertising_authorized = tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_REFUND ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+            } catch (const EvoDbInconsistencyError& e) {
+                return state.Error(e.what());
+            }
+        }
         if (!tx.IsCoinBase())
         {
             CAmount txfee = 0;
             TxValidationState tx_state;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
+            const bool treasury_spend = tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+            if (treasury_spend) {
+                if (!treasury_context || !adscoin::TreasurySpendActiveAt(pindex->nHeight, params.GetConsensus()))
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-spend-disabled");
+                try {
+                    if (!treasury_context->Process(tx, view))
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-spend-authorization");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, treasury_spend, advertising_authorized)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 LogError("%s: Consensus::CheckTxInputs: %s, %s\n", __func__, tx.GetHash().ToString(), tx_state.ToString());
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
@@ -2899,7 +3105,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             std::vector<CScriptCheck> vChecks;
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             TxValidationState tx_state;
-            if (fScriptChecks && !CheckInputScripts(tx, tx_state, view, flags, fCacheResults, fCacheResults, txsdata[i], parallel_script_checks ? &vChecks : nullptr)) {
+            if ((fScriptChecks || advertising_authorized) && !CheckInputScriptsInternal(tx, tx_state, view, flags, fCacheResults, fCacheResults, txsdata[i], parallel_script_checks ? &vChecks : nullptr, advertising_authorized)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                               tx_state.GetRejectReason(), tx_state.GetDebugMessage());
@@ -2908,6 +3114,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 return false;
             }
             control.Add(std::move(vChecks));
+        }
+
+        if (treasury_context && adscoin::IsTreasuryGovernance(tx)) {
+            try {
+                if (!treasury_context->Process(tx, view)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-governance-state");
+                }
+            } catch (const EvoDbInconsistencyError& e) {
+                return state.Error(e.what());
+            }
         }
 
         CTxUndo undoDummy;
@@ -3025,6 +3241,21 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     if (fJustCheck)
         return true;
+
+    if (advertising_candidate) {
+        try {
+            if (!advertising_candidate->Stage(*pindex)) return state.Error("Advertising state staging failed");
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
+    if (treasury_context) {
+        try {
+            if (!treasury_context->Stage(block_hash)) return state.Error("Treasury state staging failed");
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
 
     const auto time_6{SteadyClock::now()};
 
@@ -3600,6 +3831,24 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     }
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
+    if (m_mempool) {
+        LOCK(m_mempool->cs);
+        std::vector<CTransactionRef> stale_treasury;
+        for (const auto& entry : m_mempool->mapTx) {
+            const auto& tx = entry.GetTx();
+            if (!adscoin::IsTreasuryTransaction(tx) && !adscoin::IsAdTransaction(tx)) continue;
+            TxValidationState tx_state;
+            if (!m_special_tx.CheckSpecialTx(tx, pindexNew, GetSpecialTxRules(pindexNew, m_chainman),
+                                             CoinsTip(), /*check_sigs=*/true, tx_state)) {
+                // A local DB error is not evidence that a transaction is invalid.
+                if (!tx_state.IsError()) stale_treasury.push_back(entry.GetSharedTx());
+            }
+        }
+        for (const auto& tx : stale_treasury)
+            m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+        RevalidateAdvertisingPool(*m_mempool, m_evoDb,
+            m_chainman.GetConsensus(), *pindexNew, CoinsTip());
+    }
     UpdateTip(pindexNew);
     if (this == &m_chainman.ActiveChainstate()) {
         m_special_tx.ResetPlatformBans(blockConnecting, *pindexNew);
@@ -4612,21 +4861,11 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     assert(pindexPrev != nullptr);
     const int nHeight = pindexPrev->nHeight + 1;
 
-    // Check proof of work
-    if (chainman.GetParams().GetChainType() == ChainType::MAIN && nHeight <= 68589){
-        // architecture issues with DGW v1 and v2)
-        unsigned int nBitsNext = GetNextWorkRequired(pindexPrev, &block, chainman.GetConsensus());
-        double n1 = ConvertBitsToDouble(block.nBits);
-        double n2 = ConvertBitsToDouble(nBitsNext);
-
-        if (std::abs(n1-n2) > n1*0.5) {
-            LogPrintf("ERROR: %s : incorrect proof of work (DGW pre-fork) - %f %f %f at %d\n", __func__, std::abs(n1-n2), n1, n2, nHeight);
-            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits");
-        }
-    } else {
-        if (block.nBits != GetNextWorkRequired(pindexPrev, &block, chainman.GetConsensus())) {
-            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", strprintf("incorrect proof of work at %d", nHeight));
-        }
+    // AdsCoin has no historical DGW exceptions. Every non-genesis header
+    // must encode exactly the target required by its own parent history.
+    if (block.nBits != GetNextWorkRequired(pindexPrev, &block, chainman.GetConsensus())) {
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits",
+                             strprintf("incorrect proof of work at %d", nHeight));
     }
 
     // Check against checkpoints
@@ -5132,15 +5371,23 @@ bool Chainstate::LoadChainTip()
     assert(!coins_cache.GetBestBlock().IsNull()); // Never called when the coins view is empty
     const CBlockIndex* tip = m_chain.Tip();
 
-    if (tip && tip->GetBlockHash() == coins_cache.GetBestBlock()) {
-        return true;
-    }
-
-    // Load pointer to end of best chain
+    // Load pointer to end of best chain, checking auxiliary state even when
+    // replay has already populated the in-memory chain pointer.
     CBlockIndex* pindex = m_blockman.LookupBlockIndex(coins_cache.GetBestBlock());
     if (!pindex) {
         return false;
     }
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    if (adscoin::TreasuryScheduledAt(pindex->nHeight, m_chainman.GetConsensus())) {
+        if (!treasury_db.IsAtTip(pindex->GetBlockHash())) {
+            LogError("LoadChainTip(): Treasury state mismatch; reindex required\n");
+            return false;
+        }
+    } else if (treasury_db.HasTip()) {
+        LogError("LoadChainTip(): unexpected pre-activation treasury state; reindex required\n");
+        return false;
+    }
+    if (tip && tip->GetBlockHash() == coins_cache.GetBestBlock()) return true;
     m_chain.SetTip(*pindex);
     m_last_flushed_block = pindex;
     PruneBlockIndexCandidates();
@@ -5320,6 +5567,60 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         return false;
     }
 
+    const auto& params = m_chainman.GetConsensus();
+    const bool treasury_active = adscoin::TreasuryScheduledAt(pindex->nHeight, params);
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, params);
+    adscoin::AdChainState advertising_db{m_evoDb, params.hashGenesisBlock};
+    std::unique_ptr<adscoin::AdChainState::Candidate> advertising_candidate;
+    std::optional<adscoin::AdDispatchPolicy> advertising_policy;
+    if (advertising_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params, Consensus::DEPLOYMENT_DIP0003)) return false;
+        advertising_policy = adscoin::BuildAdConsensusPolicy(params, *pindex->pprev);
+        if (!advertising_policy) return false;
+        try {
+            if (pindex->nHeight == params.adscoinAdvertisingHeight &&
+                !advertising_db.Initialize(*pindex->pprev)) return false;
+            advertising_candidate = advertising_db.Begin(*pindex->pprev);
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Advertising replay initialization failed: %s\n", e.what());
+            return false;
+        }
+    }
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    std::optional<adscoin::TreasuryBlockContext> treasury_context;
+    if (treasury_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction()) return false;
+        const auto parent = pindex->pprev->GetBlockHash();
+        if (pindex->nHeight == params.adscoinTreasuryHeight) {
+            if (!treasury_db.Initialize(parent)) return false;
+        } else if (!treasury_db.IsAtTip(parent)) return false;
+        treasury_context.emplace(treasury_db, *pindex->pprev, params.hashGenesisBlock,
+            m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
+    }
+    for (const auto& tx : block.vtx) {
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))) return false;
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params)) return false;
+    }
+    if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, params)))
+        return false;
+
+    // Replay UTXO writes are idempotent, so the current coins view may already
+    // contain later writes. Recover the exact inputs of a previously validated
+    // treasury spend from its block undo, never from that partial view.
+    CBlockUndo treasury_undo;
+    if (treasury_active && std::any_of(block.vtx.begin(), block.vtx.end(), [](const auto& tx) {
+            return tx->nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+        })) {
+        if (!m_blockman.UndoReadFromDisk(treasury_undo, *pindex) ||
+            treasury_undo.vtxundo.size() + 1 != block.vtx.size()) return false;
+    }
+
+    CBlockUndo advertising_undo;
+    if (advertising_active && block.vtx.size() > 1 &&
+        (!m_blockman.UndoReadFromDisk(advertising_undo, *pindex) ||
+         advertising_undo.vtxundo.size() + 1 != block.vtx.size())) return false;
+
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
     BlockValidationState state;
     const CAmount blockSubsidy = GetBlockSubsidy(pindex, m_chainman.GetConsensus());
@@ -5337,6 +5638,50 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
     for (size_t i = 0; i < block.vtx.size(); i++) {
         const CTransactionRef& tx = block.vtx[i];
 
+        if (advertising_candidate) {
+            CCoinsView empty;
+            CCoinsViewCache historical(&empty);
+            if (!tx->IsCoinBase()) {
+                if (i == 0 || advertising_undo.vtxundo[i - 1].vprevout.size() != tx->vin.size())
+                    return false;
+                auto& undo = advertising_undo.vtxundo[i - 1].vprevout;
+                for (size_t j = 0; j < tx->vin.size(); ++j) {
+                    if (undo[j].IsSpent() || tx->vin[j].prevout.IsNull() ||
+                        historical.HaveCoin(tx->vin[j].prevout)) return false;
+                    historical.AddCoin(tx->vin[j].prevout, std::move(undo[j]), false);
+                }
+            }
+            try {
+                if (!adscoin::ProcessAdTransaction(*advertising_candidate, *tx, historical,
+                        params.hashGenesisBlock, *advertising_policy)) return false;
+            } catch (const EvoDbInconsistencyError& e) {
+                LogError("Advertising replay failed: %s\n", e.what());
+                return false;
+            }
+        }
+
+        if (treasury_context && adscoin::IsTreasuryTransaction(*tx)) {
+            // Isolated view: only the recorded pre-spend coins are visible.
+            // Proposal/vote processing does not inspect the UTXO view.
+            CCoinsView empty;
+            CCoinsViewCache historical(&empty);
+            if (tx->nType == TRANSACTION_ADSCOIN_TREASURY_SPEND) {
+                if (i == 0 || treasury_undo.vtxundo[i - 1].vprevout.size() != tx->vin.size())
+                    return false;
+                auto& undo = treasury_undo.vtxundo[i - 1].vprevout;
+                for (size_t j = 0; j < tx->vin.size(); ++j) {
+                    if (undo[j].IsSpent()) return false;
+                    historical.AddCoin(tx->vin[j].prevout, std::move(undo[j]), false);
+                }
+            }
+            try {
+                if (!treasury_context->Process(*tx, historical)) return false;
+            } catch (const EvoDbInconsistencyError& e) {
+                LogError("Treasury replay failed: %s\n", e.what());
+                return false;
+            }
+        }
+
         if (!tx->IsCoinBase()) {
             for (const CTxIn &txin : tx->vin) {
                 inputs.SpendCoin(txin.prevout);
@@ -5346,6 +5691,23 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         AddCoins(inputs, *tx, pindex->nHeight, true);
     }
 
+    if (advertising_candidate) {
+        try {
+            if (!advertising_candidate->Stage(*pindex)) return false;
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Advertising replay staging failed: %s\n", e.what());
+            return false;
+        }
+    }
+    if (treasury_context) {
+        try {
+            if (!treasury_context->Stage(pindex->GetBlockHash())) return false;
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Treasury replay staging failed: %s\n", e.what());
+            return false;
+        }
+    }
+    m_evoDb.WriteBestBlock(pindex->GetBlockHash());
     return true;
 }
 
@@ -6282,6 +6644,14 @@ bool ChainstateManager::ActivateSnapshot(
         const SnapshotMetadata& metadata,
         bool in_memory)
 {
+    // AssumeUTXO metadata does not yet commit to treasury proposal/undo state.
+    // Disable snapshot activation on any chain with a scheduled treasury.
+    const auto& treasury_params = GetConsensus();
+    if (treasury_params.adscoinTreasuryHeight > 0 &&
+        treasury_params.adscoinTreasuryHeight != std::numeric_limits<int>::max()) {
+        LogPrintf("[snapshot] Treasury state is not covered by snapshot metadata\n");
+        return false;
+    }
     uint256 base_blockhash = metadata.m_base_blockhash;
 
     if (this->SnapshotBlockhash()) {
@@ -6902,6 +7272,23 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         return false;
     }
 
+    if (Consensus::IsAdsCoinQuorum(llmqType)) {
+        // Only explicitly configured networks recognize these profiles.
+        // Larger profiles are registered for future activation, not selected yet.
+        return GetParams().GetLLMQ(llmqType).has_value() &&
+               (llmqType == GetConsensus().llmqTypeChainLocks ||
+                llmqType == GetConsensus().llmqTypeDIP0024InstantSend ||
+                (llmqType == Consensus::LLMQType::ADSCOIN_TREASURY_25_76 &&
+                 adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, GetConsensus()))) &&
+               DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
+    }
+
+    // Public AdsCoin uses only its explicitly selected profiles.
+    // Legacy definitions remain registered for compatibility with callers,
+    // but cannot create new public-network quorums.
+    if (GetParams().GetChainType() == ChainType::MAIN ||
+        GetParams().GetChainType() == ChainType::TESTNET) return false;
+
     constexpr int TESTNET_LLMQ_25_67_ACTIVATION_HEIGHT = 847000;
 
     const bool fDIP0024IsActive{optDIP0024IsActive.value_or(
@@ -7117,7 +7504,7 @@ util::Result<void> Chainstate::InvalidateCoinsDBOnDisk()
     const fs::path& snapshot_datadir = *storage_path_maybe;
 
     // Coins views no longer usable.
-    m_coins_views.reset();
+    ResetCoinsViews();
 
     fs::path invalid_path{snapshot_datadir};
     invalid_path += node::SNAPSHOT_INVALID_SUFFIX;

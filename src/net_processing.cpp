@@ -6,6 +6,18 @@
 #include <net_processing.h>
 
 #include <addrman.h>
+#include <adscoin/ad_peer_cache.h>
+#include <adscoin/ad_creative_store.h>
+#include <adscoin/ad_delivery_signer.h>
+#include <adscoin/ad_delivery_heartbeat.h>
+#include <adscoin/ad_exchange_heartbeat.h>
+#include <adscoin/ad_bid_book.h>
+#include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_poad_proposal.h>
+#include <adscoin/ad_peer_store.h>
+#include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delegation_db.h>
+#include <adscoin/ad_peer_validation.h>
 #include <banman.h>
 #include <blockencodings.h>
 #include <blockfilter.h>
@@ -41,6 +53,8 @@
 #include <txrequest.h>
 #include <unordered_lru_cache.h>
 #include <util/check.h>
+#include <util/fs.h>
+#include <util/fs_helpers.h>
 #include <util/std23.h>
 #include <util/strencodings.h>
 #include <util/trace.h>
@@ -406,6 +420,31 @@ struct Peer {
     bool m_getaddr_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     /** Whether this peer has already requested sporks. */
     bool m_getsporks_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
+    bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
+    std::optional<uint256> m_ad_delivery_key_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_delivery_key_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::chrono::steady_clock::time_point m_ad_dispute_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<std::pair<uint256, uint8_t>> m_ad_dispute_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<std::pair<uint256, uint256>> m_ad_dispute_key_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_dispute_key_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::chrono::steady_clock::time_point m_ad_evidence_notice_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<std::pair<uint256, uint256>> m_ad_evidence_notice_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<std::pair<uint256, uint256>> m_ad_delegation_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_delegation_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
+    bool m_ad_chunk_support GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
+    std::optional<adscoin::AdPoADViewPool::RelayCursor> m_ad_view_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_view_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<adscoin::AdPoADPreparePool::RelayCursor> m_ad_prepare_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_prepare_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<adscoin::AdAwardSigningPool::RelayCursor> m_ad_award_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_award_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<std::pair<uint32_t, uint256>> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_evidence_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<uint256> m_ad_poad_vote_commitment GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<uint8_t> m_ad_poad_vote_index GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_poad_relay_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Hashes of active sporks sent in the last getsporks response. */
     std::vector<uint256> m_getsporks_last_response GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Number of addresses that can be processed from this peer. Start at 1 to
@@ -572,6 +611,41 @@ struct CNodeState {
     CNodeState(bool is_inbound) : m_is_inbound(is_inbound) {}
 };
 
+namespace {
+struct PoADSnapshot {
+    adscoin::AdPoADSigningPool::Snapshot signing;
+    std::vector<adscoin::AdPoADProposal> proposals;
+    std::vector<adscoin::AdDeliveryEvent> receipts;
+    std::vector<adscoin::AdEquivocationProof> evidence;
+    std::vector<adscoin::AdPoADPreparePool::SavedEntry> prepares;
+    std::vector<adscoin::AdPoADViewMessage> views;
+    std::vector<adscoin::AdAwardSignatureMessage> award_signatures;
+    std::vector<adscoin::AdDisputeVote> dispute_votes;
+    std::vector<adscoin::AdDisputeEncryptionKey> dispute_keys;
+    std::vector<adscoin::AdPrivateEvidenceNotice> evidence_notices;
+    std::vector<adscoin::AdDeliveryDelegation> delegations;
+
+    // Version 1 is the original signing-only snapshot. Version 2 appends
+    // bounded proposal and receipt vectors after the original wire fields.
+    SERIALIZE_METHODS(PoADSnapshot, obj) {
+        READWRITE(obj.signing);
+        if (obj.signing.version >= 2) {
+            READWRITE(LIMITED_VECTOR(obj.proposals, 256),
+                      LIMITED_VECTOR(obj.receipts, 4096));
+        }
+        if (obj.signing.version >= 3) READWRITE(LIMITED_VECTOR(obj.evidence, 4096));
+        if (obj.signing.version >= 4) READWRITE(LIMITED_VECTOR(obj.prepares, 256));
+        if (obj.signing.version >= 5) READWRITE(LIMITED_VECTOR(obj.views, 256 * adscoin::AD_QUORUM_SIZE));
+        if (obj.signing.version >= 6) READWRITE(LIMITED_VECTOR(obj.award_signatures, 512));
+        if (obj.signing.version >= 7) READWRITE(LIMITED_VECTOR(obj.dispute_votes, 5120));
+        if (obj.signing.version >= 8) READWRITE(LIMITED_VECTOR(obj.dispute_keys, 5120));
+        if (obj.signing.version >= 9) READWRITE(LIMITED_VECTOR(obj.evidence_notices, 5120));
+        if (obj.signing.version >= 10) READWRITE(LIMITED_VECTOR(obj.delegations, 4096));
+    }
+};
+std::optional<PoADSnapshot> ReadPoADSnapshot();
+}
+
 class PeerManagerImpl final : public PeerManager
 {
 public:
@@ -585,10 +659,7 @@ public:
                     llmq::CInstantSendManager& isman,
                     LLMQContext& llmq_ctx, Options opts);
 
-    ~PeerManagerImpl()
-    {
-        RemoveHandlers();
-    }
+    ~PeerManagerImpl();
 
     /** Overridden from CValidationInterface. */
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override
@@ -626,6 +697,42 @@ public:
     void RelayInv(const CInv& inv) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayInv(const CInv& inv, const int minProtoVersion) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    std::optional<std::map<uint256, std::array<uint8_t, 32>>> LiveAdvertisingDeliveryKeys() override;
+    std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
+    void RefreshLocalAdvertisingDeliveryKey() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::set<uint256> ActiveAdvertisingDeliveryNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::set<uint256> ActiveAdvertisingExchangeNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+        AdvertisingAssignmentLoad() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    bool PublishAdvertisingExchangeHeartbeat(DataStream& wire) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    bool HandleExchangeHeartbeat(DataStream& wire, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
+    bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
+    void PrefetchAdvertisingCreatives() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) override;
+    std::vector<std::vector<uint8_t>> ListAdvertisingEvidenceWork(const uint256& recipient, const std::optional<uint256>& after, size_t limit) override;
+    std::vector<std::vector<uint8_t>> GetAdvertisingDelegations(const uint256& award) override;
+    std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> ListAdvertisingDelegationWork(const uint160& key, const std::optional<std::pair<uint256, uint256>>& after, size_t limit) override;
+    std::vector<std::vector<uint8_t>> GetAdvertisingEvidenceNotices(const uint256& award) override;
+    std::vector<std::vector<uint8_t>> GetAdvertisingDisputeKeys(const uint256& award) override;
+    std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) override;
+    std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingBidWork(const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms, int64_t price_cap, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListCompletedAdvertisingAwards(const uint160& key, const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingPrepareCertificate(const std::vector<uint8_t>& proposal_bytes, const uint256& commitment, uint32_t round) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingViewCertificate(const std::vector<uint8_t>& proposal_bytes, uint32_t round) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> NextAdvertisingPrepare(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocationByDeadline(const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingPoADPayloads(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<std::pair<uint64_t, uint256>, std::vector<uint8_t>>>> ListAdvertisingPoADPayloadsByDeadline(const std::optional<std::pair<uint64_t, uint256>>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayDSQ(const CCoinJoinQueue& queue) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SetBestBlock(int height, std::chrono::seconds time) override
@@ -880,6 +987,124 @@ private:
     TimeOffsets m_outbound_time_offsets;
 
     const Options m_opts;
+    adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
+    // At most 16 outstanding content requests globally, each to at most
+    // four eligible peers. Responses are authorized by both hash and peer.
+    static constexpr uint32_t AD_CHUNK_BYTES = 64 * 1024;
+    struct CreativeRequest {
+        std::chrono::steady_clock::time_point deadline;
+        std::set<NodeId> peers;
+        std::map<NodeId, uint32_t> chunk_requests{};
+        std::vector<uint8_t> assembled{};
+        uint32_t received{0};
+        uint32_t total{0};
+        bool verified{false};
+        bool whole_fallback{false};
+        std::set<NodeId> rejected{};
+        std::set<NodeId> tried{};
+        std::chrono::steady_clock::time_point retry{};
+        std::chrono::steady_clock::time_point save_retry{};
+    };
+    void PumpCreativeChunks() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, std::chrono::steady_clock::time_point> m_ad_request_relay_next GUARDED_BY(g_msgproc_mutex);
+    // Separate bulk ingress from auction/control message rate limits.
+    adscoin::AdPeerCache m_ad_creative_ingress GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdDeliveryKey> m_ad_delivery_keys GUARDED_BY(g_msgproc_mutex);
+    uint256 m_ad_delivery_keys_tip GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdDeliveryHeartbeat> m_ad_delivery_beats GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdExchangeHeartbeat> m_ad_exchange_beats GUARDED_BY(g_msgproc_mutex);
+    bool AcceptDeliveryHeartbeat(const adscoin::AdDeliveryHeartbeat& beat, uint64_t now)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool RefreshAdvertisingDeliveryKeys() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AcceptAdvertisingDeliveryKey(const uint256& id, const adscoin::AdDeliveryKey& key)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    // Scheduler-owned discovery and retry state. Rebuilt from confirmed
+    // awards on startup, without a separate persistent queue.
+    std::map<uint256, std::chrono::steady_clock::time_point> m_ad_creative_retry;
+    uint256 m_ad_creative_scan_tip;
+    uint32_t m_ad_creative_scan_height{0};
+    size_t m_ad_creative_scan_offset{0};
+    std::set<uint256> m_ad_creative_scan_protected;
+    bool m_ad_creative_scan_overflow{false};
+    std::chrono::steady_clock::time_point m_ad_creative_reclaim_next{};
+    std::chrono::steady_clock::time_point m_ad_creative_send_next GUARDED_BY(g_msgproc_mutex){};
+    void PruneCreativeRequests(std::chrono::steady_clock::time_point now)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
+    {
+        for (auto it = m_ad_creative_requests.begin(); it != m_ad_creative_requests.end();) {
+            if (it->second.deadline <= now) it = m_ad_creative_requests.erase(it);
+            else ++it;
+        }
+    }
+    adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
+    std::vector<adscoin::AdAwardSignatureMessage> m_ad_award_restore GUARDED_BY(g_msgproc_mutex);
+    void RestoreAdvertisingAwards(const uint256& genesis, const uint256& tip,
+        uint64_t now, uint64_t max_close_age, const adscoin::AdPeerValidation& validator)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
+    {
+        if (!m_ad_award_restore.empty()) {
+            m_ad_award_signing.Restore(genesis, tip, now, max_close_age, validator, m_ad_award_restore);
+            m_ad_award_restore.clear();
+            m_ad_poad_dirty = true;
+        }
+    }
+    struct DisputeVotes {
+        uint256 anchor;
+        uint256 award;
+        uint32_t deadline{0};
+        uint256 findings;
+        uint8_t verdict{0};
+        std::map<uint8_t, adscoin::AdQuorumSignature> votes;
+    };
+    std::map<uint256, DisputeVotes> m_ad_dispute_votes GUARDED_BY(g_msgproc_mutex);
+    std::map<std::pair<uint256, uint256>, adscoin::AdDisputeEncryptionKey> m_ad_dispute_keys GUARDED_BY(g_msgproc_mutex);
+    std::map<std::pair<uint256, uint256>, adscoin::AdPrivateEvidenceNotice> m_ad_evidence_notices GUARDED_BY(g_msgproc_mutex);
+    // All competing certificates are proposals, never settlement authority.
+    std::map<std::pair<uint256, uint256>, adscoin::AdDeliveryDelegation> m_ad_delegations GUARDED_BY(g_msgproc_mutex);
+    bool AdmitDelegation(const adscoin::AdDeliveryDelegation& delegation, const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AdmitEvidenceNotice(const adscoin::AdPrivateEvidenceNotice& notice, const CBlockIndex& tip, CEvoDB& db) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AdmitDisputeKey(const adscoin::AdDisputeEncryptionKey& key, const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AdmitDisputeVote(const adscoin::AdDisputeVote& message, const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy, std::vector<adscoin::AdEquivocationProof>* conflicts = nullptr) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdPoADViewPool m_ad_poad_view GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdPoADPreparePool m_ad_poad_prepare GUARDED_BY(g_msgproc_mutex);
+    bool HasPreparedPoADSequence(const uint256& campaign, uint32_t sequence) const
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
+    {
+        const auto& genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+        for (const auto& id : m_ad_poad_signing.FourVoteCommitments(std::nullopt)) {
+            const auto* batch = m_ad_poad_signing.Batch(id);
+            if (batch && batch->campaign_id == campaign && batch->sequence == sequence &&
+                adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id))
+                return true;
+        }
+        return false;
+    }
+    std::map<uint256, adscoin::AdPoADProposal> m_ad_poad_proposals GUARDED_BY(g_msgproc_mutex);
+    // Local observation deadlines do not change consensus assignments or
+    // permit a verifier to replace a durable decision.
+
+    std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdEquivocationProof> m_ad_equivocation GUARDED_BY(g_msgproc_mutex);
+    // Derived index: anchor order is challenge-deadline order under the chain policy.
+    using AdEvidenceKey = std::pair<uint32_t, uint256>;
+    std::set<AdEvidenceKey> m_ad_evidence_order GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, std::set<AdEvidenceKey>> m_ad_evidence_by_node GUARDED_BY(g_msgproc_mutex);
+    // All but the earliest proof for each node are eligible redundant victims.
+    std::set<AdEvidenceKey> m_ad_evidence_redundant GUARDED_BY(g_msgproc_mutex);
+    void IndexAdEvidence(const uint256& node, const AdEvidenceKey& key) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    void UnindexAdEvidence(const uint256& node, const AdEvidenceKey& key) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
+    bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
+    std::optional<PoADSnapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
+    void FlushAdvertisingPoAD(bool final_save) EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    bool m_ad_poad_dirty GUARDED_BY(g_msgproc_mutex){false};
+    std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
+    void TickAdvertising() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    void RelayAdvertisingPoAD(CNode& node, Peer& peer) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -2203,6 +2428,14 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
       m_clhandler{clhandler},
       m_opts{opts}
 {
+    // Load the untrusted disk snapshot before network workers start.
+    if (!opts.ignore_incoming_txs) {
+        auto saved = ReadPoADSnapshot();
+        LOCK(g_msgproc_mutex);
+        if (saved && saved->signing.genesis == m_chainparams.GetConsensus().hashGenesisBlock)
+            m_ad_award_restore = std::move(saved->award_signatures);
+        m_ad_poad_restore = std::move(saved);
+    }
     // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
     // This argument can go away after Erlay support is complete.
     if (opts.reconcile_txs) {
@@ -2212,6 +2445,10 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
 
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
+    scheduler.scheduleEvery([this] { FlushAdvertisingPoAD(false); }, std::chrono::seconds{30});
+    scheduler.scheduleEvery([this] { PrefetchAdvertisingCreatives(); }, std::chrono::seconds{2});
+    scheduler.scheduleEvery([this] { PumpCreativeChunks(); }, std::chrono::seconds{2});
+    scheduler.scheduleEvery([this] { RefreshLocalAdvertisingDeliveryKey(); }, std::chrono::seconds{10});
     // Stale tip checking and peer eviction are on two different timers, but we
     // don't want them to get out of sync due to drift in the scheduler, so we
     // combine them in one function and schedule at the quicker (peer-eviction)
@@ -4310,6 +4547,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         pfrom.fSuccessfullyConnected = true;
+        if (!RejectIncomingTxs(pfrom) && !pfrom.IsBlockOnlyConn() &&
+            !pfrom.IsFeelerConn() && !pfrom.IsAddrFetchConn() && !m_opts.ignore_incoming_txs) {
+            MakeAndPushMessage(pfrom, NetMsgType::ADHELLO, adscoin::AD_PEER_PROTOCOL_VERSION);
+            peer->m_ad_hello_sent = true;
+        }
         return;
     }
 
@@ -4435,6 +4677,243 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     if (RejectIncomingTxs(pfrom) && NetMessageViolatesBlocksOnly(msg_type)) {
         LogPrint(BCLog::NET, "%s sent in violation of protocol peer=%d\n", msg_type, pfrom.GetId());
         pfrom.fDisconnect = true;
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADHELLO) {
+        if (!peer->m_ad_hello_sent || peer->m_ad_protocol ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            m_opts.ignore_incoming_txs || vRecv.size() != sizeof(uint16_t)) return;
+        uint16_t version{0};
+        vRecv >> version;
+        if (version == adscoin::AD_PEER_PROTOCOL_VERSION) {
+            peer->m_ad_protocol = version;
+            MakeAndPushMessage(pfrom, NetMsgType::ADCHUNKCAP, uint8_t{1});
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADEXCHANGEBEAT) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() ||
+            vRecv.size() != adscoin::AdExchangeHeartbeat::WIRE_SIZE ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        (void)HandleExchangeHeartbeat(vRecv, pfrom.GetId());
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADDELIVERYBEAT) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() ||
+            vRecv.size() != adscoin::AdDeliveryHeartbeat::WIRE_SIZE ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        adscoin::AdDeliveryHeartbeat beat;
+        vRecv >> beat;
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (wall <= 0 || !beat.Fresh(static_cast<uint64_t>(wall))) return;
+        bool accepted{false};
+        {
+            LOCK(cs_main);
+            try { accepted = AcceptDeliveryHeartbeat(beat, static_cast<uint64_t>(wall)); }
+            catch (const std::exception&) {}
+        }
+        if (accepted) {
+            size_t sent{0};
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (sent >= 8 || target->GetId() == pfrom.GetId() || !target->fSuccessfullyConnected ||
+                    target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                    target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(adscoin::AdDeliveryHeartbeat::WIRE_SIZE)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADDELIVERYBEAT, beat);
+                ++sent;
+            });
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADDELIVERYKEY) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() || vRecv.size() != 64 ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        uint256 id;
+        adscoin::AdDeliveryKey key{};
+        vRecv >> id >> key;
+        LOCK(cs_main);
+        try { (void)AcceptAdvertisingDeliveryKey(id, key); }
+        catch (const std::exception&) {}
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADCHUNKCAP) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            vRecv.size() != 1 || peer->m_ad_chunk_support) return;
+        uint8_t version{0};
+        vRecv >> version;
+        peer->m_ad_chunk_support = version == 1;
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADCHUNK) {
+        if (!peer->m_ad_chunk_support ||
+            peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() || vRecv.size() <= 40 ||
+            vRecv.size() > 40 + 5 + AD_CHUNK_BYTES) return;
+        const auto now = std::chrono::steady_clock::now();
+        PruneCreativeRequests(now);
+        uint256 hash;
+        uint32_t total{0}, offset{0};
+        vRecv >> hash >> total >> offset;
+        auto pending = m_ad_creative_requests.find(hash);
+        if (pending == m_ad_creative_requests.end()) return;
+        auto& request = pending->second;
+        const auto asked = request.chunk_requests.find(pfrom.GetId());
+        if (request.whole_fallback || request.verified ||
+            asked == request.chunk_requests.end() || asked->second != offset) return;
+        if (!m_ad_creative_ingress.Admit(pfrom.GetId(), 40 + vRecv.size(), now)) return;
+        if (!total || total > adscoin::AdCreativeStore::MAX_BYTES ||
+            offset >= total || offset % AD_CHUNK_BYTES ||
+            (request.total && request.total != total)) {
+            // Conflicting totals alone do not prove which peer is wrong.
+            request.chunk_requests.erase(asked);
+            request.tried.insert(pfrom.GetId());
+            return;
+        }
+        const auto count = ReadCompactSize(vRecv);
+        if (count != std::min<uint32_t>(AD_CHUNK_BYTES, total - offset) ||
+            count != vRecv.size()) {
+            request.chunk_requests.erase(asked);
+            request.rejected.insert(pfrom.GetId());
+            return;
+        }
+        const uint32_t bit = uint32_t{1} << (offset / AD_CHUNK_BYTES);
+        if (request.received & bit) return;
+        if (!request.total) {
+            request.assembled.resize(total);
+            request.total = total;
+        }
+        vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(request.assembled.data() + offset), static_cast<size_t>(count)});
+        request.received |= bit;
+        request.chunk_requests.erase(asked);
+        adscoin::AdCreativeStore checkpoint(gArgs.GetDataDirNet());
+        checkpoint.SavePartial(hash, request.received, request.assembled);
+        const uint32_t chunks = (total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES;
+        if (request.received == (uint32_t{1} << chunks) - 1) {
+            if (adscoin::AdCreativeStore::Digest(request.assembled) == hash) {
+                request.verified = true;
+                request.chunk_requests.clear();
+                request.save_retry = now + std::chrono::seconds{10};
+                if (checkpoint.Put(hash, request.assembled, /*cache=*/true)) {
+                    checkpoint.DropPartial(hash);
+                    m_ad_creative_requests.erase(pending);
+                }
+            } else {
+                checkpoint.DropPartial(hash);
+                // A mixed hash failure cannot identify a dishonest peer.
+                // Switch to independently verifiable whole-object responses.
+                request.assembled.clear();
+                request.total = request.received = 0;
+                request.chunk_requests.clear();
+                request.peers.clear();
+                request.whole_fallback = true;
+                request.tried.clear();
+                request.retry = now;
+            }
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADGETCHUNK) {
+        if (!peer->m_ad_chunk_support ||
+            peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() || vRecv.size() != 36 ||
+            pfrom.fPauseSend || pfrom.fDisconnect ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < m_ad_creative_send_next) return;
+        uint256 hash;
+        uint32_t offset{0};
+        vRecv >> hash >> offset;
+        constexpr uint32_t CHUNK_BYTES = 64 * 1024;
+        if (hash.IsNull() || offset % CHUNK_BYTES ||
+            offset >= adscoin::AdCreativeStore::MAX_BYTES) return;
+        m_ad_creative_send_next = now + std::chrono::milliseconds{500};
+        const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash);
+        if (!bytes || offset >= bytes->size()) return;
+        const auto count = std::min<size_t>(CHUNK_BYTES, bytes->size() - offset);
+        const std::vector<uint8_t> chunk(bytes->begin() + offset, bytes->begin() + offset + count);
+        if (!m_ad_peer_cache.AdmitOutbound(40 + GetSerializeSize(chunk))) return;
+        MakeAndPushMessage(pfrom, NetMsgType::ADCHUNK, hash, static_cast<uint32_t>(bytes->size()), offset, chunk);
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADGETCREATIVE || msg_type == NetMsgType::ADCREATIVE) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload()) return;
+        const auto now = std::chrono::steady_clock::now();
+        PruneCreativeRequests(now);
+        adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+        if (msg_type == NetMsgType::ADGETCREATIVE) {
+            if (vRecv.size() != 32 || !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size()) ||
+                now < m_ad_creative_send_next || pfrom.fPauseSend || pfrom.fDisconnect) return;
+            uint256 hash;
+            vRecv >> hash;
+            if (hash.IsNull()) return;
+            // Globally pace disk reads even for missing content.
+            m_ad_creative_send_next = now + std::chrono::milliseconds{500};
+            const auto bytes = store.Read(hash);
+            if (!bytes || !m_ad_peer_cache.AdmitOutbound(32 + GetSerializeSize(*bytes))) return;
+            MakeAndPushMessage(pfrom, NetMsgType::ADCREATIVE, hash, *bytes);
+        } else {
+            if (vRecv.size() <= 32 || vRecv.size() > 32 + 5 + adscoin::AdCreativeStore::MAX_BYTES) return;
+            uint256 hash;
+            vRecv >> hash;
+            auto pending = m_ad_creative_requests.find(hash);
+            if (pending == m_ad_creative_requests.end() || pending->second.verified ||
+                pending->second.rejected.count(pfrom.GetId()) ||
+                !pending->second.peers.erase(pfrom.GetId())) return;
+            // Inspect the bounded length before allocating the content buffer.
+            const auto size = ReadCompactSize(vRecv);
+            if (!size || size > adscoin::AdCreativeStore::MAX_BYTES || size != vRecv.size()) return;
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));
+            vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(bytes.data()), bytes.size()});
+            if (adscoin::AdCreativeStore::Digest(bytes) != hash) {
+                pending->second.rejected.insert(pfrom.GetId());
+                return;
+            }
+            if (store.Put(hash, bytes, /*cache=*/true)) {
+                store.DropPartial(hash);
+                m_ad_creative_requests.erase(pending);
+            } else {
+                auto& request = pending->second;
+                request.assembled = std::move(bytes);
+                request.verified = true;
+                request.chunk_requests.clear();
+                request.save_retry = now + std::chrono::seconds{10};
+            }
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADREQUEST || msg_type == NetMsgType::ADBID ||
+        msg_type == NetMsgType::ADAWARD || msg_type == NetMsgType::ADAWARDSIG ||
+        msg_type == NetMsgType::ADEQUIVOCATION || msg_type == NetMsgType::ADPOADVIEW || msg_type == NetMsgType::ADPOADPREP || msg_type == NetMsgType::ADPOADPROP || msg_type == NetMsgType::ADPOADVOTE || msg_type == NetMsgType::ADPOADCERT || (msg_type == NetMsgType::ADDISPVOTE || msg_type == NetMsgType::ADDISPKEY || msg_type == NetMsgType::ADDISPEVID || msg_type == NetMsgType::ADDELEGATE)) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn()) return;
+        AcceptAdvertising(msg_type, vRecv, pfrom.GetId());
         return;
     }
 
@@ -6390,6 +6869,2781 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
     return true;
 }
 
+void PeerManagerImpl::PrefetchAdvertisingCreatives()
+{
+    const auto configured = gArgs.GetArg("-addeliverynode", "");
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    uint256 delivery;
+    if (!configured.empty()) {
+        if (configured.size() != 64 || !IsHex(configured)) return;
+        delivery = uint256S(configured);
+        if (delivery.IsNull()) return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    // Relay-only nodes need reclamation too, but must not initiate delivery
+    // prefetches. Protect live awards across all delivery nodes.
+    if (delivery.IsNull() && now < m_ad_creative_reclaim_next) return;
+    std::map<uint256, uint64_t> active;
+    std::optional<std::set<uint256>> reclaim;
+    uint256 reclaim_tip;
+    try {
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        const auto& params = m_chainparams.GetConsensus();
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (!tip || !evo || !evo->evodb || wall <= 0 ||
+            !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        if (!policy) return;
+        adscoin::AdAwardDb awards(*evo->evodb, params.hashGenesisBlock);
+        adscoin::AdDelegationDb delegations(*evo->evodb, params.hashGenesisBlock);
+        if (!awards.IsAtTip(tip->GetBlockHash()) || !delegations.IsAtTip(tip->GetBlockHash())) return;
+        const auto height = static_cast<uint32_t>(tip->nHeight);
+        const auto floor = std::max(policy->epochs.activation_height,
+            height > policy->epochs.award_lifetime ? height - policy->epochs.award_lifetime : 0U);
+        if (m_ad_creative_scan_tip != tip->GetBlockHash() ||
+            m_ad_creative_scan_height < floor || m_ad_creative_scan_height > height) {
+            m_ad_creative_scan_tip = tip->GetBlockHash();
+            m_ad_creative_scan_height = height;
+            m_ad_creative_scan_offset = 0;
+            m_ad_creative_scan_protected.clear();
+            m_ad_creative_scan_overflow = false;
+        }
+        // Scan a bounded page backwards. Keep the cursor within a block
+        // so large blocks cannot hide awards behind a per-tick limit.
+        size_t visited{0};
+        size_t blocks{0};
+        while (visited < 128 && blocks < 16) {
+            const auto* index = tip->GetAncestor(static_cast<int>(m_ad_creative_scan_height));
+            if (!index) throw std::runtime_error("Missing advertising award ancestor");
+            const auto ids = awards.AwardsInBlock(index->GetBlockHash(), m_ad_creative_scan_height);
+            while (m_ad_creative_scan_offset < ids.size() && visited < 128) {
+                const auto record = awards.Read(ids[m_ad_creative_scan_offset]);
+                if (!record || record->recorded_height != m_ad_creative_scan_height)
+                    throw std::runtime_error("Missing indexed advertising award");
+                ++m_ad_creative_scan_offset;
+                ++visited;
+                if (record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
+                if (!delivery.IsNull()) {
+                    const auto delegation = delegations.Read(record->award.Id(params.hashGenesisBlock));
+                    const bool replaced = delegation && static_cast<uint64_t>(wall) >= delegation->certificate.starts_ms;
+                    // Prefetch for a confirmed future replacement as well, so
+                    // content is ready at cutover. Never route to an old node
+                    // after cutover or extend a delegated delivery window.
+                    uint64_t deadline{0};
+                    if (!replaced && record->award.delivery_id == delivery)
+                        deadline = delegation ? delegation->certificate.starts_ms : record->award.latest_ms;
+                    if (delegation && delegation->certificate.replacement == delivery &&
+                        delegation->certificate.ends_ms > static_cast<uint64_t>(wall))
+                        deadline = delegation->certificate.ends_ms;
+                    if (deadline > static_cast<uint64_t>(wall)) {
+                        auto& expiry = active[record->award.creative_hash];
+                        expiry = std::max(expiry, deadline);
+                    }
+                }
+                // Relay caches may be the only reachable copy for another
+                // delivery node. Protect every live confirmed award.
+                if (m_ad_creative_scan_protected.size() >= 65536 &&
+                    !m_ad_creative_scan_protected.count(record->award.creative_hash)) {
+                    m_ad_creative_scan_overflow = true;
+                } else {
+                    m_ad_creative_scan_protected.insert(record->award.creative_hash);
+                }
+            }
+            if (m_ad_creative_scan_offset < ids.size()) break;
+            m_ad_creative_scan_offset = 0;
+            ++blocks;
+            if (m_ad_creative_scan_height == floor) {
+                m_ad_creative_scan_height = height;
+                if (!m_ad_creative_scan_overflow && now >= m_ad_creative_reclaim_next) {
+                    reclaim = std::move(m_ad_creative_scan_protected);
+                    reclaim_tip = tip->GetBlockHash();
+                    m_ad_creative_reclaim_next = now + std::chrono::minutes{5};
+                }
+                m_ad_creative_scan_protected.clear();
+                m_ad_creative_scan_overflow = false;
+                break;
+            }
+            --m_ad_creative_scan_height;
+        }
+    } catch (const std::exception& e) {
+        m_ad_creative_scan_tip.SetNull();
+        m_ad_creative_scan_offset = 0;
+        m_ad_creative_scan_protected.clear();
+        m_ad_creative_scan_overflow = false;
+        LogPrint(BCLog::NET, "Creative prefetch discovery deferred: %s\n", e.what());
+        return;
+    }
+    // Plan directory traversal outside cs_main. Serialize only the bounded
+    // deletion batch with chain activation so stale snapshots cannot evict.
+    if (reclaim) {
+        adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+        // Snapshot authenticated pending evidence after the award scan.
+        // Lock order is message processing -> chain -> storage.
+        const auto protect_evidence = [&](std::set<uint256>& hashes) {
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (!tip || tip->GetBlockHash() != reclaim_tip || !evo || !evo->evodb) return false;
+            const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+            if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+            for (const auto& [id, notice] : m_ad_evidence_notices) {
+                hashes.insert(notice.content);
+                hashes.insert(notice.evidence);
+            }
+            // Also protect unfinished transfers from concurrent reclamation.
+            for (const auto& [hash, request] : m_ad_creative_requests) hashes.insert(hash);
+            return true;
+        };
+        bool ready{false};
+        {
+            LOCK(g_msgproc_mutex);
+            LOCK(cs_main);
+            ready = protect_evidence(*reclaim);
+        }
+        if (ready) {
+            const auto candidates = store.PlanCacheReclaim(*reclaim);
+            const auto evidence = store.PlanEvidenceReclaim(*reclaim);
+            if (!candidates.empty() || !evidence.empty()) {
+                LOCK(g_msgproc_mutex);
+                LOCK(cs_main);
+                if (protect_evidence(*reclaim)) {
+                    store.ApplyCacheReclaim(candidates, *reclaim);
+                    store.ApplyCacheReclaim(evidence, *reclaim);
+                } else m_ad_creative_reclaim_next = now;
+            }
+        } else m_ad_creative_reclaim_next = now;
+    }
+    if (delivery.IsNull()) return;
+    for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {
+        if (it->second + std::chrono::minutes{5} < now) it = m_ad_creative_retry.erase(it);
+        else ++it;
+    }
+    size_t attempted{0};
+    for (const auto& [hash, deadline] : active) {
+        if (attempted >= 4) break;
+        const auto retry = m_ad_creative_retry.find(hash);
+        if (retry != m_ad_creative_retry.end() && retry->second > now) continue;
+        if (retry == m_ad_creative_retry.end() && m_ad_creative_retry.size() >= 4096) continue;
+        ++attempted;
+        const bool present = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash).has_value();
+        if (!present) (void)RequestAdvertisingCreative(hash);
+        m_ad_creative_retry[hash] = now + (present ? std::chrono::seconds{120} : std::chrono::seconds{25});
+    }
+}
+
+bool PeerManagerImpl::RefreshAdvertisingDeliveryKeys()
+{
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || !evo || !evo->evodb || !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return false;
+    adscoin::AdNodeDb nodes(*evo->evodb, params.hashGenesisBlock);
+    if (!nodes.IsAtTip(tip->GetBlockHash())) return false;
+    const auto wall = GetTime<std::chrono::milliseconds>().count();
+    for (auto it = m_ad_delivery_beats.begin(); it != m_ad_delivery_beats.end();) {
+        if (wall <= 0 || !it->second.Fresh(static_cast<uint64_t>(wall)))
+            it = m_ad_delivery_beats.erase(it);
+        else ++it;
+    }
+    for (auto it = m_ad_exchange_beats.begin(); it != m_ad_exchange_beats.end();) {
+        if (wall <= 0 || !it->second.Fresh(static_cast<uint64_t>(wall)))
+            it = m_ad_exchange_beats.erase(it);
+        else ++it;
+    }
+    if (m_ad_delivery_keys_tip == tip->GetBlockHash()) return true;
+    for (auto it = m_ad_delivery_keys.begin(); it != m_ad_delivery_keys.end();) {
+        const auto state = nodes.Read(it->first);
+        if (!state || !state->IsActive() ||
+            state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+            state->current_service_hash != adscoin::AdDeliveryKeyCommitment(it->second))
+            it = m_ad_delivery_keys.erase(it);
+        else ++it;
+    }
+    for (auto it = m_ad_delivery_beats.begin(); it != m_ad_delivery_beats.end();) {
+        const auto state = nodes.Read(it->first);
+        if (!state || !state->IsActive() ||
+            state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+            state->current_service_hash != adscoin::AdDeliveryKeyCommitment(it->second.key))
+            it = m_ad_delivery_beats.erase(it);
+        else ++it;
+    }
+    for (auto it = m_ad_exchange_beats.begin(); it != m_ad_exchange_beats.end();) {
+        const auto state = nodes.Read(it->first);
+        if (!state || !state->IsActive() ||
+            state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::EXCHANGE) ||
+            state->current_operator_key != it->second.operator_key)
+            it = m_ad_exchange_beats.erase(it);
+        else ++it;
+    }
+    m_ad_delivery_keys_tip = tip->GetBlockHash();
+    return true;
+}
+
+bool PeerManagerImpl::AcceptAdvertisingDeliveryKey(const uint256& id, const adscoin::AdDeliveryKey& key)
+{
+    if (id.IsNull() || std::all_of(key.begin(), key.end(), [](uint8_t b) { return b == 0; }) ||
+        !RefreshAdvertisingDeliveryKeys()) return false;
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    adscoin::AdNodeDb nodes(*evo->evodb, m_chainparams.GetConsensus().hashGenesisBlock);
+    const auto state = nodes.Read(id);
+    if (!state || !state->IsActive() ||
+        state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+        state->current_service_hash != adscoin::AdDeliveryKeyCommitment(key)) return false;
+    if (m_ad_delivery_keys.count(id)) return true;
+    if (m_ad_delivery_keys.size() >= 256) return false;
+    m_ad_delivery_keys.emplace(id, key);
+    return true;
+}
+
+bool PeerManagerImpl::AcceptDeliveryHeartbeat(const adscoin::AdDeliveryHeartbeat& beat, uint64_t now)
+{
+    if (!beat.Fresh(now) || !RefreshAdvertisingDeliveryKeys()) return false;
+    const auto old = m_ad_delivery_beats.find(beat.node);
+    if (old != m_ad_delivery_beats.end() &&
+        (beat.timestamp_ms <= old->second.timestamp_ms ||
+         beat.timestamp_ms - old->second.timestamp_ms < 8000)) return false;
+    if (old == m_ad_delivery_beats.end() && m_ad_delivery_beats.size() >= 256) return false;
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+    const auto state = nodes.Read(beat.node);
+    if (!state || !state->IsActive() ||
+        state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+        state->current_service_hash != adscoin::AdDeliveryKeyCommitment(beat.key) ||
+        !beat.Verify(genesis, now)) return false;
+    m_ad_delivery_beats.insert_or_assign(beat.node, beat);
+    return true;
+}
+
+bool PeerManagerImpl::HandleExchangeHeartbeat(DataStream& wire, NodeId source)
+{
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        wire.size() != adscoin::AdExchangeHeartbeat::WIRE_SIZE) return false;
+    adscoin::AdExchangeHeartbeat beat;
+    wire >> beat;
+    const auto wall = GetTime<std::chrono::milliseconds>().count();
+    if (wall <= 0 || !beat.Fresh(static_cast<uint64_t>(wall))) return false;
+    {
+        LOCK(cs_main);
+        try {
+            if (!RefreshAdvertisingDeliveryKeys()) return false;
+            const auto old = m_ad_exchange_beats.find(beat.node);
+            if (old != m_ad_exchange_beats.end() &&
+                (beat.timestamp_ms <= old->second.timestamp_ms ||
+                 beat.timestamp_ms - old->second.timestamp_ms < 8000)) return false;
+            if (old == m_ad_exchange_beats.end() && m_ad_exchange_beats.size() >= 256) return false;
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (!evo || !evo->evodb) return false;
+            const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            const auto state = nodes.Read(beat.node);
+            if (!state || !state->IsActive() ||
+                state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::EXCHANGE) ||
+                state->current_operator_key != beat.operator_key ||
+                !beat.Verify(genesis, static_cast<uint64_t>(wall))) return false;
+            m_ad_exchange_beats.insert_or_assign(beat.node, beat);
+        } catch (const std::exception&) { return false; }
+    }
+    size_t sent{0};
+    m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+        if (sent >= 8 || target->GetId() == source || !target->fSuccessfullyConnected ||
+            target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+            target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+        const auto remote = GetPeerRef(target->GetId());
+        if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            !m_ad_peer_cache.AdmitOutbound(adscoin::AdExchangeHeartbeat::WIRE_SIZE)) return;
+        MakeAndPushMessage(*target, NetMsgType::ADEXCHANGEBEAT, beat);
+        ++sent;
+    });
+    return true;
+}
+
+bool PeerManagerImpl::PublishAdvertisingExchangeHeartbeat(DataStream& wire)
+{
+    LOCK(g_msgproc_mutex);
+    return HandleExchangeHeartbeat(wire, -1);
+}
+
+std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+PeerManagerImpl::AdvertisingAssignmentLoad()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    const auto wall = GetTime<std::chrono::milliseconds>().count();
+    if (!tip || !evo || !evo->evodb || wall <= 0 ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return {};
+    try {
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        if (!policy) return {};
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+            *tip, *policy, static_cast<uint64_t>(wall));
+        if (!validator.Ready()) return {};
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(wall), policy->max_bids, validator);
+        return m_ad_bid_book.AssignmentLoad(static_cast<uint64_t>(wall), policy->max_clock_skew_ms);
+    } catch (const std::exception&) { return {}; }
+}
+
+std::set<uint256> PeerManagerImpl::ActiveAdvertisingExchangeNodes()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::set<uint256> result;
+    try {
+        if (RefreshAdvertisingDeliveryKeys())
+            for (const auto& [id, beat] : m_ad_exchange_beats) result.insert(id);
+    } catch (const std::exception&) { result.clear(); }
+    return result;
+}
+
+std::set<uint256> PeerManagerImpl::ActiveAdvertisingDeliveryNodes()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::set<uint256> result;
+    try {
+        if (RefreshAdvertisingDeliveryKeys())
+            for (const auto& [id, beat] : m_ad_delivery_beats) result.insert(id);
+    } catch (const std::exception&) { result.clear(); }
+    return result;
+}
+
+std::optional<std::map<uint256, std::array<uint8_t, 32>>> PeerManagerImpl::LiveAdvertisingDeliveryKeys()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    if (m_chainman.IsInitialBlockDownload()) return std::nullopt;
+    try {
+        if (!RefreshAdvertisingDeliveryKeys()) return std::nullopt;
+        std::map<uint256, std::array<uint8_t, 32>> result;
+        for (const auto& [id, beat] : m_ad_delivery_beats) result.emplace(id, beat.key);
+        return result;
+    } catch (const std::exception&) { return std::nullopt; }
+}
+
+std::vector<std::array<uint8_t, 32>> PeerManagerImpl::AdvertisingDeliveryKeys()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::array<uint8_t, 32>> keys;
+    try {
+        if (!RefreshAdvertisingDeliveryKeys()) return keys;
+        for (const auto& [id, beat] : m_ad_delivery_beats) keys.push_back(beat.key);
+        for (const auto& [id, key] : m_ad_delivery_keys) {
+            if (keys.size() >= 256) break;
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+        }
+    } catch (const std::exception&) { keys.clear(); }
+    return keys;
+}
+
+void PeerManagerImpl::RefreshLocalAdvertisingDeliveryKey()
+{
+    const auto id = gArgs.GetArg("-addeliverynode", "");
+    const auto path = gArgs.GetArg("-addeliverykeyfile", "");
+    if (id.size() != 64 || !IsHex(id) || path.empty() ||
+        m_chainman.IsInitialBlockDownload()) return;
+    try {
+        const auto key = adscoin::ReadDeliveryPublicKey(fs::u8path(path));
+        if (!key) return;
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (wall <= 0) return;
+        adscoin::AdDeliveryHeartbeat beat{uint256S(id), *key, static_cast<uint64_t>(wall), {}};
+        const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+        if (!adscoin::SignDeliveryEvent(fs::u8path(path), *key, beat.Digest(genesis), beat.signature)) return;
+        LOCK(g_msgproc_mutex);
+        {
+            LOCK(cs_main);
+            (void)AcceptAdvertisingDeliveryKey(beat.node, beat.key);
+            if (!AcceptDeliveryHeartbeat(beat, static_cast<uint64_t>(wall))) return;
+        }
+        m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (!target->fSuccessfullyConnected || target->fDisconnect || target->fPauseSend ||
+                target->IsBlockOnlyConn() || target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                RejectIncomingTxs(*target)) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !m_ad_peer_cache.AdmitOutbound(adscoin::AdDeliveryHeartbeat::WIRE_SIZE)) return;
+            MakeAndPushMessage(*target, NetMsgType::ADDELIVERYBEAT, beat);
+        });
+    } catch (const std::exception&) {}
+}
+
+bool PeerManagerImpl::RequestAdvertisingCreative(const uint256& hash)
+{
+    if (hash.IsNull() || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return false;
+    LOCK(g_msgproc_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    PruneCreativeRequests(now);
+    if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash)) return true;
+    if (m_ad_creative_requests.count(hash)) return true;
+    if (m_ad_creative_requests.size() >= 16) return false;
+    CreativeRequest request{now + std::chrono::minutes{3}, {}};
+    request.retry = now + std::chrono::seconds{6};
+    adscoin::AdCreativeStore checkpoint(gArgs.GetDataDirNet());
+    if (auto partial = checkpoint.LoadPartial(hash)) {
+        request.received = partial->received;
+        request.total = static_cast<uint32_t>(partial->bytes.size());
+        request.assembled = std::move(partial->bytes);
+        const auto chunks = (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES;
+        if (request.received == (uint32_t{1} << chunks) - 1) {
+            if (adscoin::AdCreativeStore::Digest(request.assembled) == hash) {
+                request.verified = true;
+                request.save_retry = now;
+                m_ad_creative_requests.emplace(hash, std::move(request));
+                return true;
+            }
+            checkpoint.DropPartial(hash);
+            request.assembled.clear();
+            request.total = request.received = 0;
+            request.whole_fallback = true;
+        }
+    }
+    m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+        if (request.peers.size() >= 4 || !target->fSuccessfullyConnected ||
+            target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+            target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+        const auto remote = GetPeerRef(target->GetId());
+        if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION) return;
+        if (remote->m_ad_chunk_support && !request.whole_fallback) {
+            const auto chunks = request.total ? (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES : 1;
+            uint32_t i{0};
+            while (i < chunks && (request.received & (uint32_t{1} << i))) ++i;
+            if (i == chunks || !m_ad_peer_cache.AdmitOutbound(36)) return;
+            const auto offset = i * AD_CHUNK_BYTES;
+            MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, offset);
+            request.chunk_requests.emplace(target->GetId(), offset);
+        } else {
+            if (!m_ad_peer_cache.AdmitOutbound(32)) return;
+            MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
+        }
+        request.peers.insert(target->GetId());
+    });
+    if (request.peers.empty()) return false;
+    m_ad_creative_requests.emplace(hash, std::move(request));
+    return true;
+}
+
+void PeerManagerImpl::PumpCreativeChunks()
+{
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    LOCK(g_msgproc_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    PruneCreativeRequests(now);
+    for (auto it = m_ad_creative_requests.begin(); it != m_ad_creative_requests.end();) {
+        const auto& hash = it->first;
+        auto& request = it->second;
+        if (request.verified) {
+            if (now >= request.save_retry) {
+                request.save_retry = now + std::chrono::seconds{10};
+                if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Put(hash, request.assembled, /*cache=*/true)) {
+                    adscoin::AdCreativeStore(gArgs.GetDataDirNet()).DropPartial(hash);
+                    it = m_ad_creative_requests.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+            continue;
+        }
+        ++it;
+        if (request.whole_fallback) {
+            if (now < request.retry) continue;
+            request.retry = now + std::chrono::seconds{10};
+            request.peers.clear();
+            if (request.tried.size() >= 64) request.tried.clear();
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (request.peers.size() >= 4 || request.rejected.count(target->GetId()) ||
+                    request.tried.count(target->GetId()) || !target->fSuccessfullyConnected ||
+                    target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                    target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(32)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
+                request.peers.insert(target->GetId());
+                request.tried.insert(target->GetId());
+            });
+            if (request.peers.empty()) request.tried.clear();
+            continue;
+        }
+        if (now >= request.retry) {
+            for (const auto& [peer_id, offset] : request.chunk_requests) request.tried.insert(peer_id);
+            request.chunk_requests.clear();
+            if (request.tried.size() >= 64) request.tried.clear();
+            request.retry = now + std::chrono::seconds{6};
+        }
+        const uint32_t chunks = request.total ?
+            (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES : 1;
+        if (request.received == (uint32_t{1} << chunks) - 1) continue;
+        m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (request.chunk_requests.size() >= 4 || !target->fSuccessfullyConnected ||
+                target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target) ||
+                request.chunk_requests.count(target->GetId()) || request.rejected.count(target->GetId()) ||
+                request.tried.count(target->GetId())) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !remote->m_ad_chunk_support) return;
+            for (uint32_t i = 0; i < chunks; ++i) {
+                if (request.received & (uint32_t{1} << i)) continue;
+                const uint32_t offset = i * AD_CHUNK_BYTES;
+                if (std::any_of(request.chunk_requests.begin(), request.chunk_requests.end(),
+                    [&](const auto& entry) { return entry.second == offset; })) continue;
+                if (!m_ad_peer_cache.AdmitOutbound(36)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, offset);
+                request.chunk_requests.emplace(target->GetId(), offset);
+                break;
+            }
+        });
+        if (request.chunk_requests.empty()) request.tried.clear();
+    }
+}
+
+std::vector<std::pair<uint256, std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingResolutions(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    adscoin::AdDisputeDb disputes(*evo->evodb, params.hashGenesisBlock);
+    if (!disputes.IsAtTip(tip->GetBlockHash())) return result;
+    for (auto it = after ? m_ad_dispute_votes.upper_bound(*after) : m_ad_dispute_votes.begin();
+         it != m_ad_dispute_votes.end() && result.size() < std::min<size_t>(limit, 8); ++it) {
+        const auto& [commitment, entry] = *it;
+        if (entry.votes.size() < adscoin::AD_QUORUM_THRESHOLD) continue;
+        const auto state = disputes.ReadRecord(tip->GetBlockHash(), entry.award);
+        if (!state || !state->Pending() || static_cast<uint32_t>(tip->nHeight) >= state->resolve_by) continue;
+        adscoin::AdDisputeResolution resolution;
+        resolution.award_id = entry.award;
+        resolution.dispute_commitment = state->opening.Commitment(params.hashGenesisBlock);
+        resolution.findings = entry.findings;
+        resolution.verdict = entry.verdict;
+        if (!resolution.ValidShape() || resolution.Commitment(params.hashGenesisBlock) != commitment) continue;
+        resolution.certificate.commitment = commitment;
+        size_t count{0};
+        for (const auto& [index, vote] : entry.votes) {
+            resolution.certificate.signatures[count++] = vote;
+            if (count == adscoin::AD_QUORUM_THRESHOLD) break;
+        }
+        DataStream wire{};
+        wire << resolution;
+        result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
+    }
+    return result;
+}
+
+std::vector<std::vector<uint8_t>> PeerManagerImpl::ListAdvertisingEvidenceWork(
+    const uint256& recipient, const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::vector<uint8_t>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (recipient.IsNull() || !tip || !evo || !evo->evodb ||
+        m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    for (const auto& [id, notice] : m_ad_evidence_notices) {
+        if (id.second != recipient || (after && !( *after < id.first))) continue;
+        if (result.size() >= std::min<size_t>(limit, 256)) break;
+        DataStream wire{};
+        wire << notice;
+        result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+    }
+    return result;
+}
+
+std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingDelegationWork(
+    const uint160& key, const std::optional<std::pair<uint256, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || !limit || !tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto& params = m_chainparams.GetConsensus();
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    const auto genesis = params.hashGenesisBlock;
+    adscoin::AdAwardDb awards(*evo->evodb, genesis);
+    adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+    const auto block = tip->GetBlockHash();
+    if (!awards.IsAtTip(block) || !campaigns.IsAtTip(block)) return result;
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    if (now <= 0) return result;
+    const std::array<uint8_t, 65> empty{};
+    auto it = after ? m_ad_delegations.upper_bound(*after) : m_ad_delegations.begin();
+    for (; it != m_ad_delegations.end() && result.size() < std::min<size_t>(limit, 64); ++it) {
+        const auto& certificate = it->second;
+        if (certificate.publisher_signature == empty || certificate.ends_ms <= static_cast<uint64_t>(now)) continue;
+        const auto award = awards.Read(certificate.award);
+        if (!award) continue;
+        const auto campaign = campaigns.Read(award->award.campaign_id);
+        if (!campaign || !campaign->IsOpen() || campaign->campaign.advertiser_key != key) continue;
+        DataStream wire{};
+        wire << certificate;
+        result.emplace_back(it->first, std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
+    }
+    return result;
+}
+
+std::vector<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingDelegations(const uint256& award)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::vector<uint8_t>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    if (now <= 0) return result;
+    for (auto it = m_ad_delegations.lower_bound({award, uint256{}}); it != m_ad_delegations.end() &&
+         it->first.first == award && result.size() < 16; ++it) {
+        if (it->second.ends_ms < static_cast<uint64_t>(now)) continue;
+        DataStream wire{};
+        wire << it->second;
+        result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+    }
+    return result;
+}
+
+std::vector<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingEvidenceNotices(const uint256& award)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::vector<uint8_t>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    for (auto it = m_ad_evidence_notices.lower_bound({award, uint256{}}); it != m_ad_evidence_notices.end() &&
+         it->first.first == award && result.size() < adscoin::AD_QUORUM_SIZE; ++it) {
+        DataStream wire{};
+        wire << it->second;
+        result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+    }
+    return result;
+}
+
+std::vector<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingDisputeKeys(const uint256& award)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::vector<uint8_t>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    for (auto it = m_ad_dispute_keys.lower_bound({award, uint256{}}); it != m_ad_dispute_keys.end() &&
+         it->first.first == award && result.size() < adscoin::AD_QUORUM_SIZE; ++it) {
+        DataStream wire{};
+        wire << it->second;
+        result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+    }
+    return result;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingDisputeCertificate(
+    const uint256& award, const uint256& findings, uint8_t verdict)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    const auto genesis = params.hashGenesisBlock;
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+    adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+    if (!disputes.IsAtTip(tip->GetBlockHash()) || !nodes.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+    const auto state = disputes.ReadRecord(tip->GetBlockHash(), award);
+    if (!state || !state->Pending() || static_cast<uint32_t>(tip->nHeight) >= state->resolve_by) return std::nullopt;
+    const auto* anchor = tip->GetAncestor(static_cast<int>(state->opened_height));
+    if (!anchor) return std::nullopt;
+    const auto quorum = adscoin::ResolveAdQuorum(nodes, genesis, *tip, state->opened_height,
+        anchor->GetBlockHash(), state->Assignment(genesis), policy->min_verifier_age, policy->epochs.max_history_depth);
+    if (!quorum) return std::nullopt;
+    adscoin::AdDisputeResolution resolution;
+    resolution.award_id = award;
+    resolution.dispute_commitment = state->opening.Commitment(genesis);
+    resolution.findings = findings;
+    resolution.verdict = verdict;
+    if (!resolution.ValidShape()) return std::nullopt;
+    const auto commitment = resolution.Commitment(genesis);
+    const auto found = m_ad_dispute_votes.find(commitment);
+    if (found == m_ad_dispute_votes.end() || found->second.anchor != quorum->anchor ||
+        found->second.votes.size() < adscoin::AD_QUORUM_THRESHOLD) return std::nullopt;
+    adscoin::AdQuorumCertificate cert;
+    cert.commitment = commitment;
+    size_t count{0};
+    for (const auto& [index, vote] : found->second.votes) {
+        cert.signatures[count++] = vote;
+        if (count == adscoin::AD_QUORUM_THRESHOLD) break;
+    }
+    if (!adscoin::VerifyAdQuorumCertificate(genesis, *quorum, cert)) return std::nullopt;
+    DataStream wire{};
+    wire << cert;
+    return std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+}
+
+std::optional<std::string> PeerManagerImpl::SubmitAdvertising(const std::string& command, DataStream& payload)
+{
+    LOCK(g_msgproc_mutex);
+    if (!AcceptAdvertising(command, payload, -1))
+        return std::string{"Advertising message rejected: invalid, duplicate, rate limited or chain unavailable"};
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(const uint256& opportunity)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (now <= 0 || !tip || opportunity.IsNull() || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            wall, policy->max_bids, validator);
+        // Querying a specific auction must not depend on the periodic tick or
+        // on having an already connected remote peer.
+        const auto proposal = m_ad_bid_book.Propose(opportunity, wall);
+        if (!proposal || !validator.ResolveAwardSigners(*proposal)) return std::nullopt;
+        DataStream stream{};
+        stream << *proposal;
+        return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising proposal unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManagerImpl::ListAdvertisingAwardWork(
+    const uint160& key, uint8_t role, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || (role != 1 && role != 2) || now <= 0 || !tip ||
+        !evo || !evo->evodb || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const uint64_t wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_bids, validator);
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        auto proposals = m_ad_award_signing.UnsignedForRole(role);
+        // Only the exchange initiates signing from its observed bid book.
+        // The advertiser responds to an authenticated exchange proposal.
+        if (role == 2) {
+            for (const auto& id : m_ad_bid_book.ClosedOpportunities(wall, policy->max_clock_skew_ms)) {
+                auto proposal = m_ad_bid_book.Propose(id, wall);
+                if (proposal) proposals.push_back(std::move(*proposal));
+            }
+        }
+        std::sort(proposals.begin(), proposals.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.request.closes_ms, a.award.opportunity) <
+                std::tie(b.request.closes_ms, b.award.opportunity);
+        });
+        std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+        std::set<uint256> seen;
+        for (const auto& proposal : proposals) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            const auto id = proposal.award.Commitment(params.hashGenesisBlock);
+            if (m_ad_award_signing.HasRole(id, role) || !seen.insert(id).second) continue;
+            const auto signers = validator.ResolveAwardSigners(proposal);
+            if (!signers || (role == 1 ? signers->advertiser : signers->exchange) != key) continue;
+            DataStream stream{};
+            stream << proposal;
+            result.emplace_back(id, std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()));
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising award work unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManagerImpl::ListCompletedAdvertisingAwards(
+    const uint160& key, const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || now <= 0 || !tip || !evo || !evo->evodb ||
+        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        adscoin::AdChainState chain(*evo->evodb, params.hashGenesisBlock);
+        if (!chain.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = chain.Begin(*tip);
+        std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+        for (const auto& award : m_ad_award_signing.Completed()) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            const auto commitment = award.award.Commitment(params.hashGenesisBlock);
+            if (after && !( *after < commitment)) continue;
+            const auto signers = validator.ResolveAwardSigners(award);
+            if (!signers || signers->advertiser != key || !validator.Verify(award) ||
+                candidate->Market().ReadAward(award.award.Id(params.hashGenesisBlock))) continue;
+            DataStream stream{};
+            stream << award;
+            result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()));
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError&) { return std::nullopt; }
+}
+
+std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingBidWork(
+    const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms_bytes,
+    int64_t price_cap, size_t limit)
+{
+    if (campaign.IsNull() || key.IsNull() || price_cap <= 0 || !MoneyRange(price_cap)) return std::nullopt;
+    DataStream input{Span<const uint8_t>{terms_bytes}};
+    const auto terms = adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256);
+    if (!terms) return std::nullopt;
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (now <= 0 || !tip || !evo || !evo->evodb || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() || !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_bids, validator);
+        std::vector<std::vector<uint8_t>> result;
+        for (const auto& request : m_ad_bid_book.OpenRequests(campaign, *terms, wall)) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            if (request.opportunity.reserve > price_cap) continue;
+            adscoin::AdPeerBid message;
+            message.request = request;
+            message.terms = *terms;
+            message.bid.request = request.opportunity.Commitment(params.hashGenesisBlock);
+            message.bid.campaign_id = campaign;
+            message.bid.creative_hash = terms->creative_hash;
+            const auto event = request.opportunity.event_type;
+            const CAmount terms_cap = event == 1 ? terms->max_impression :
+                event == 2 ? terms->max_click : terms->max_conversion;
+            const auto price = m_ad_bid_book.CompetitivePrice(params.hashGenesisBlock,
+                request, campaign, std::min<CAmount>(price_cap, terms_cap), validator);
+            if (!price) continue;
+            message.bid.price = *price;
+            if (!validator.CanSign(message, key)) continue;
+            DataStream output{};
+            output << message;
+            result.emplace_back(UCharCast(output.data()), UCharCast(output.data()) + output.size());
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError&) { return std::nullopt; }
+}
+
+namespace {
+
+std::optional<PoADSnapshot> ReadPoADSnapshot()
+{
+    const auto path = gArgs.GetDataDirNet() / "adpoad.dat";
+    AutoFile file{fsbridge::fopen(path, "rb")};
+    if (file.IsNull()) return std::nullopt;
+    try {
+        HashVerifier verifier{file};
+        PoADSnapshot saved;
+        verifier >> saved;
+        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3 && saved.signing.version != 4 && saved.signing.version != 5 && saved.signing.version != 6 && saved.signing.version != 7 && saved.signing.version != 8 && saved.signing.version != 9 && saved.signing.version != 10)
+            throw std::runtime_error{"Unsupported PoAD snapshot version"};
+        uint256 checksum;
+        file >> checksum;
+        if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
+            std::ferror(file.Get())) throw std::runtime_error{"Invalid PoAD snapshot checksum or length"};
+        return saved;
+    } catch (const std::exception& e) {
+        LogPrintf("Ignoring unreadable PoAD signing snapshot: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+bool WritePoADSnapshot(const PoADSnapshot& saved)
+{
+    const auto dir = gArgs.GetDataDirNet();
+    const auto path = dir / "adpoad.dat";
+    const auto tmp = dir / fs::u8path(strprintf("adpoad.%016x.tmp", GetRand<uint64_t>()));
+    AutoFile file{fsbridge::fopen(tmp, "wb")};
+    if (file.IsNull()) return false;
+    bool written{false};
+    try {
+        HashedSourceWriter writer{file};
+        writer << saved;
+        file << writer.GetHash();
+        written = FileCommit(file.Get());
+    } catch (const std::exception& e) {
+        LogPrintf("PoAD snapshot write failed: %s\n", e.what());
+    }
+    const bool closed = file.fclose() == 0;
+    if (written && closed && RenameOver(tmp, path)) return true;
+    remove(tmp);
+    return false;
+}
+} // namespace
+
+PeerManagerImpl::~PeerManagerImpl()
+{
+    RemoveHandlers();
+    // Init stops network workers and the scheduler before destroying us.
+    FlushAdvertisingPoAD(true);
+}
+
+void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
+{
+    std::optional<PoADSnapshot> saved;
+    {
+        LOCK(g_msgproc_mutex);
+        // Do not replace a persisted snapshot before successful chain validation.
+        if (!m_ad_poad_loaded || !m_ad_poad_dirty ||
+            m_ad_poad_signing.IsAtTip(uint256{})) return;
+        saved.emplace();
+        saved->signing = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
+        saved->signing.version = 10;
+        for (const auto& [id, delegation] : m_ad_delegations) saved->delegations.push_back(delegation);
+        for (const auto& [id, notice] : m_ad_evidence_notices) saved->evidence_notices.push_back(notice);
+        for (const auto& [id, key] : m_ad_dispute_keys) saved->dispute_keys.push_back(key);
+        for (const auto& [id, entry] : m_ad_dispute_votes)
+            for (const auto& [index, vote] : entry.votes)
+                saved->dispute_votes.push_back({entry.award, entry.findings, entry.verdict, vote});
+        saved->award_signatures = m_ad_award_restore.empty() ? m_ad_award_signing.Save() : m_ad_award_restore;
+        saved->views = m_ad_poad_view.Save();
+        saved->prepares = m_ad_poad_prepare.Save();
+        for (const auto& [id, proof] : m_ad_equivocation) saved->evidence.push_back(proof);
+        for (const auto& [id, proposal] : m_ad_poad_proposals)
+            saved->proposals.push_back(proposal);
+        for (const auto& [id, receipt] : m_ad_receipts)
+            saved->receipts.push_back(receipt);
+        m_ad_poad_dirty = false;
+    }
+    // Disk I/O must not hold either the message-processing or chain lock.
+    if (!WritePoADSnapshot(*saved)) {
+        LOCK(g_msgproc_mutex);
+        m_ad_poad_dirty = true;
+        LogPrintf("Unable to persist PoAD signing pool%s\n",
+                  final_save ? " during shutdown" : "; will retry");
+    }
+}
+
+void PeerManagerImpl::IndexAdEvidence(const uint256& node, const AdEvidenceKey& key)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    auto& keys = m_ad_evidence_by_node[node];
+    if (!keys.empty()) m_ad_evidence_redundant.insert(*keys.begin());
+    keys.insert(key);
+    m_ad_evidence_redundant.insert(key);
+    m_ad_evidence_redundant.erase(*keys.begin());
+    m_ad_evidence_order.insert(key);
+}
+
+void PeerManagerImpl::UnindexAdEvidence(const uint256& node, const AdEvidenceKey& key)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    auto it = m_ad_evidence_by_node.find(node);
+    if (it != m_ad_evidence_by_node.end()) {
+        it->second.erase(key);
+        if (it->second.empty()) m_ad_evidence_by_node.erase(it);
+        else m_ad_evidence_redundant.erase(*it->second.begin());
+    }
+    m_ad_evidence_redundant.erase(key);
+    m_ad_evidence_order.erase(key);
+}
+
+bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db,
+    const adscoin::AdDispatchPolicy& policy)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    AssertLockHeld(cs_main);
+    if (m_ad_poad_signing.IsAtTip(tip.GetBlockHash())) return true;
+    const auto& genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    adscoin::AdChainState state(db, genesis);
+    if (!state.IsAtTip(tip.GetBlockHash())) return false;
+    auto candidate = state.Begin(tip);
+    const auto valid_evidence = [&](const adscoin::AdEquivocationProof& proof) {
+        const auto end = adscoin::AdChallengeEnd(policy.epochs, policy.liability, proof.slot.anchor_height);
+        return adscoin::VerifyAdEquivocation(genesis, proof, candidate->Height(), end,
+            [&](const adscoin::AdVerifierSlot& slot) {
+                return adscoin::ResolveAdSlashAssignment(*candidate, genesis, policy.epochs,
+                    policy.min_verifier_age, slot, proof.context);
+            });
+    };
+    const auto validate =
+        [&](const adscoin::AdPoADBatch& batch, const std::vector<adscoin::AdDeliveryEvent>& events)
+            -> std::optional<adscoin::AdQuorum> {
+            adscoin::AdPoADProposal proposal;
+            proposal.batch = batch;
+            proposal.events = events;
+            const auto validated = adscoin::ValidateAdPoADProposal(genesis, *candidate, policy, proposal);
+            if (!validated) return std::nullopt;
+            return validated->quorum;
+        };
+    if (!m_ad_poad_loaded) {
+        if (m_ad_poad_restore && m_ad_poad_restore->signing.genesis == genesis) {
+            auto& saved = *m_ad_poad_restore;
+            saved.signing.version = 1;
+            if (m_ad_poad_signing.Restore(genesis, tip.GetBlockHash(), saved.signing, validate)) {
+                m_ad_poad_prepare.Restore(genesis, saved.prepares, validate);
+                m_ad_poad_view.Restore(genesis, saved.views, validate);
+                for (const auto& proposal : saved.proposals) {
+                    const auto id = proposal.batch.Commitment(genesis);
+                    if (proposal.ValidShape() && !adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id) &&
+                        validate(proposal.batch, proposal.events))
+                        m_ad_poad_proposals.try_emplace(id, proposal);
+                }
+                for (const auto& batch : saved.signing.batches) {
+                    if (m_ad_poad_proposals.size() >= 256) break;
+                    const auto id = batch.batch.Commitment(genesis);
+                    if (!m_ad_poad_signing.Batch(id) || adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id)) continue;
+                    adscoin::AdPoADProposal proposal;
+                    proposal.batch = batch.batch;
+                    proposal.events = batch.events;
+                    m_ad_poad_proposals.try_emplace(id, std::move(proposal));
+                }
+                for (const auto& receipt : saved.receipts) {
+                    if (BuildValidatedAdPoADProposal(genesis, *candidate, policy, {receipt}))
+                        m_ad_receipts.try_emplace(receipt.ClaimKey(genesis), receipt);
+                }
+                m_ad_poad_dirty = true;
+            }
+            for (const auto& delegation : saved.delegations) (void)AdmitDelegation(delegation, tip, db, policy);
+            for (const auto& key : saved.dispute_keys)
+                (void)AdmitDisputeKey(key, tip, db, policy);
+            for (const auto& notice : saved.evidence_notices) (void)AdmitEvidenceNotice(notice, tip, db);
+            for (const auto& vote : saved.dispute_votes)
+                (void)AdmitDisputeVote(vote, tip, db, policy);
+            // Evidence is independently authenticated against the active chain.
+            // A stale or unusable signing snapshot must not discard valid proofs.
+            for (const auto& proof : saved.evidence) {
+                if (m_ad_equivocation.size() >= 4096) break;
+                if (valid_evidence(proof)) {
+                    const auto id = proof.Id(genesis);
+                    m_ad_equivocation.try_emplace(id, proof);
+                }
+            }
+        }
+        m_ad_poad_restore.reset();
+        m_ad_poad_loaded = true;
+    }
+    // Revalidate all cached votes against the new active opening block.
+    auto old_delegations = std::move(m_ad_delegations);
+    m_ad_delegations.clear();
+    for (const auto& [id, delegation] : old_delegations) (void)AdmitDelegation(delegation, tip, db, policy);
+    auto old_keys = std::move(m_ad_dispute_keys);
+    m_ad_dispute_keys.clear();
+    for (const auto& [id, key] : old_keys) (void)AdmitDisputeKey(key, tip, db, policy);
+    auto old_notices = std::move(m_ad_evidence_notices);
+    m_ad_evidence_notices.clear();
+    for (const auto& [id, notice] : old_notices) (void)AdmitEvidenceNotice(notice, tip, db);
+    auto old_disputes = std::move(m_ad_dispute_votes);
+    m_ad_dispute_votes.clear();
+    for (const auto& [id, entry] : old_disputes)
+        for (const auto& [index, vote] : entry.votes)
+            (void)AdmitDisputeVote({entry.award, entry.findings, entry.verdict, vote}, tip, db, policy);
+    m_ad_poad_signing.RevalidateTip(tip.GetBlockHash(), validate);
+    m_ad_poad_prepare.Revalidate(genesis, validate);
+    m_ad_poad_view.Revalidate(genesis, validate);
+    m_ad_evidence_order.clear();
+    m_ad_evidence_by_node.clear();
+    m_ad_evidence_redundant.clear();
+    for (auto it = m_ad_equivocation.begin(); it != m_ad_equivocation.end();) {
+        if (!valid_evidence(it->second)) it = m_ad_equivocation.erase(it);
+        else {
+            IndexAdEvidence(it->second.slot.node_id, {it->second.slot.anchor_height, it->first});
+            ++it;
+        }
+    }
+    for (auto it = m_ad_poad_proposals.begin(); it != m_ad_poad_proposals.end();) {
+        if (!validate(it->second.batch, it->second.events)) it = m_ad_poad_proposals.erase(it);
+        else ++it;
+    }
+    m_ad_poad_dirty = true;
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingPoAD(const uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || commitment.IsNull() || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
+        if (!cert) return std::nullopt;
+        DataStream stream{};
+        stream << *cert;
+        return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD certificate unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        std::vector<uint256> result;
+        for (const auto& id : m_ad_poad_signing.FourVoteCommitments(after)) {
+            if (result.size() >= std::min<size_t>(limit, 256)) break;
+            if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id))
+                result.push_back(id);
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManagerImpl::ListAdvertisingPoADPayloads(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+        // Limit both count and serialized bytes per snapshot. A first item
+        // is always allowed so the exclusive cursor can make progress.
+        static constexpr size_t MAX_PAGE_BYTES{4 * 1024 * 1024};
+        size_t bytes{0};
+        for (const auto& id : m_ad_poad_signing.FourVoteCommitments(after)) {
+            if (result.size() >= std::min<size_t>(limit, 256)) break;
+            const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id);
+            if (!cert) continue;
+            DataStream stream{};
+            stream << *cert;
+            if (!result.empty() && stream.size() > MAX_PAGE_BYTES - bytes) break;
+            bytes += stream.size();
+            result.emplace_back(id, std::vector<uint8_t>(UCharCast(stream.data()),
+                UCharCast(stream.data()) + stream.size()));
+            if (bytes >= MAX_PAGE_BYTES) break;
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<std::pair<uint64_t, uint256>, std::vector<uint8_t>>>> PeerManagerImpl::ListAdvertisingPoADPayloadsByDeadline(
+    const std::optional<std::pair<uint64_t, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        using Key = std::pair<uint64_t, uint256>;
+        std::vector<std::pair<Key, std::vector<uint8_t>>> result;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::vector<Key> order;
+        for (const auto& id : m_ad_poad_signing.FourVoteCommitments(std::nullopt)) {
+            const auto* batch = m_ad_poad_signing.Batch(id);
+            const auto* events = m_ad_poad_signing.Events(id);
+            if (!batch || !events || events->empty()) continue;
+            const auto campaign = candidate->Market().ReadCampaign(batch->campaign_id);
+            if (!campaign || !campaign->IsOpen() || !campaign->campaign.expiry_height) continue;
+            uint64_t deadline = std::min<uint64_t>(campaign->campaign.expiry_height - 1,
+                uint64_t{batch->anchor_height} + policy->epochs.max_history_depth + 1);
+            bool available{true};
+            for (const auto& event : *events) {
+                const auto reservation = candidate->Market().ReadReservation(event.auction_id);
+                if (!reservation) { available = false; break; }
+                deadline = std::min<uint64_t>(deadline, reservation->expires_height);
+            }
+            const Key key{deadline, id};
+            if (available && deadline >= candidate->Height() && (!after || key > *after))
+                order.push_back(key);
+        }
+        std::sort(order.begin(), order.end());
+        // Limit both count and serialized bytes per snapshot. A first item
+        // is always allowed so the exclusive cursor can make progress.
+        static constexpr size_t MAX_PAGE_BYTES{4 * 1024 * 1024};
+        size_t bytes{0};
+        for (const auto& key : order) {
+            const auto& id = key.second;
+            if (result.size() >= std::min<size_t>(limit, 256)) break;
+            const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id);
+            if (!cert) continue;
+            DataStream stream{};
+            stream << *cert;
+            if (!result.empty() && stream.size() > MAX_PAGE_BYTES - bytes) break;
+            bytes += stream.size();
+            result.emplace_back(key, std::vector<uint8_t>(UCharCast(stream.data()),
+                UCharCast(stream.data()) + stream.size()));
+            if (bytes >= MAX_PAGE_BYTES) break;
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingViewCertificate(
+    const std::vector<uint8_t>& proposal_bytes, uint32_t round)
+{
+    if (!round || proposal_bytes.size() > adscoin::AdPoADProposal::MAX_WIRE_BYTES) return std::nullopt;
+    DataStream input{Span<const uint8_t>{proposal_bytes}};
+    const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+        input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+    if (!proposal || !proposal->ValidShape()) return std::nullopt;
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+            *candidate, *policy, *proposal);
+        if (!checked) return std::nullopt;
+        const auto cert = m_ad_poad_view.Complete(params.hashGenesisBlock, checked->quorum, round);
+        if (!cert) return std::nullopt;
+        DataStream output{};
+        output << *cert;
+        return std::vector<uint8_t>(UCharCast(output.data()), UCharCast(output.data()) + output.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD view certificate unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingPrepareCertificate(
+    const std::vector<uint8_t>& proposal_bytes, const uint256& commitment, uint32_t round)
+{
+    if (commitment.IsNull() || proposal_bytes.size() > adscoin::AdPoADProposal::MAX_WIRE_BYTES) return std::nullopt;
+    DataStream input{Span<const uint8_t>{proposal_bytes}};
+    const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+        input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+    if (!proposal || !proposal->ValidShape()) return std::nullopt;
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+            *candidate, *policy, *proposal);
+        if (!checked) return std::nullopt;
+        const auto cert = m_ad_poad_prepare.Complete(params.hashGenesisBlock, checked->quorum, commitment, round);
+        if (!cert) return std::nullopt;
+        DataStream output{};
+        output << *cert;
+        return std::vector<uint8_t>(UCharCast(output.data()), UCharCast(output.data()) + output.size());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD prepare certificate unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingRecovery(
+    const uint256& verifier, const std::optional<uint256>& after, uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() || !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        using AssignmentKey = std::pair<uint256, uint256>;
+        using Rank = std::tuple<size_t, size_t, uint256>;
+        std::map<AssignmentKey, Rank> preferred;
+        for (const auto& [id, proposal] : m_ad_poad_proposals) {
+            const auto& batch = proposal.batch;
+            if (HasPreparedPoADSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, proposal);
+            if (!checked) continue;
+            const auto& quorum = checked->quorum;
+            if (std::none_of(quorum.members.begin(), quorum.members.end(),
+                    [&](const auto& m) { return m.id == verifier; })) continue;
+            uint32_t round{0};
+            size_t lock_rank{1};
+            if (const auto view = m_ad_poad_view.Latest(params.hashGenesisBlock, quorum)) {
+                const auto choice = adscoin::VerifyAdPoADViewCertificate(params.hashGenesisBlock, quorum, *view);
+                if (!choice) continue;
+                round = view->next_round;
+                if (!choice->commitment.IsNull()) {
+                    if (choice->commitment != id) continue;
+                    lock_rank = 0;
+                }
+            }
+            const Rank rank{lock_rank, adscoin::AD_QUORUM_SIZE - m_ad_poad_prepare.VoteCount(id, round), id};
+            const AssignmentKey assignment{quorum.anchor, quorum.assignment};
+            auto [entry, inserted] = preferred.try_emplace(assignment, rank);
+            if (!inserted && rank < entry->second) entry->second = rank;
+        }
+        for (auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
+             it != m_ad_poad_proposals.end(); ++it) {
+            const auto& batch = it->second.batch;
+            if (HasPreparedPoADSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto quorum = candidate->Quorum(batch.anchor_height, batch.anchor,
+                batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) continue;
+            const auto selected = preferred.find({quorum->anchor, quorum->assignment});
+            if (selected == preferred.end() || std::get<2>(selected->second) != it->first) continue;
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == verifier; });
+            if (member == quorum->members.end()) continue;
+            DataStream stream{};
+            stream << it->second;
+            commitment = it->first;
+            return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD recovery selection unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPrepare(
+    const uint256& verifier, const std::optional<uint256>& after, uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() || !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::map<std::pair<uint256, uint32_t>, uint256> preferred;
+        for (const auto& [id, proposal] : m_ad_poad_proposals) {
+            const auto& batch = proposal.batch;
+            if (HasPreparedPoADSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto quorum = candidate->Quorum(batch.anchor_height, batch.anchor,
+                batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) continue;
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == verifier; });
+            if (member == quorum->members.end()) continue;
+            const auto key = std::make_pair(batch.campaign_id, batch.sequence);
+            auto [it, inserted] = preferred.try_emplace(key, id);
+            if (!inserted) {
+                const auto rank = [&](const uint256& value) {
+                    return std::make_pair(adscoin::AD_QUORUM_SIZE - m_ad_poad_prepare.VoteCount(value, 0), value);
+                };
+                if (rank(id) < rank(it->second)) it->second = id;
+            }
+        }
+        for (auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
+             it != m_ad_poad_proposals.end(); ++it) {
+            const auto& batch = it->second.batch;
+            const auto selected = preferred.find({batch.campaign_id, batch.sequence});
+            if (selected == preferred.end() || selected->second != it->first) continue;
+            const auto quorum = candidate->Quorum(batch.anchor_height, batch.anchor,
+                batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) continue;
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == verifier; });
+            if (member == quorum->members.end() || m_ad_poad_prepare.HasVote(it->first, 0,
+                    static_cast<uint8_t>(member - quorum->members.begin()))) continue;
+            DataStream stream{};
+            stream << it->second;
+            commitment = it->first;
+            return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD prepare selection unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal(
+    const uint256& verifier, const std::optional<uint256>& after, uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        for (auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
+             it != m_ad_poad_proposals.end(); ++it) {
+            const auto& batch = it->second.batch;
+            if (HasPreparedPoADSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, it->second);
+            if (!checked) continue;
+            const auto& quorum = checked->quorum;
+            const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+                [&](const auto& m) { return m.id == verifier; });
+            if (member == quorum.members.end() ||
+                m_ad_poad_signing.HasVote(it->first, static_cast<uint8_t>(member - quorum.members.begin())))
+                continue;
+            std::optional<adscoin::AdPoADPrepareCertificate> cert;
+            for (const auto round : m_ad_poad_prepare.CertifiedRounds(it->first)) {
+                if (round) {
+                    const auto view = m_ad_poad_view.Complete(params.hashGenesisBlock, quorum, round);
+                    if (!view) continue;
+                    const auto choice = adscoin::VerifyAdPoADViewCertificate(params.hashGenesisBlock, quorum, *view);
+                    if (!choice || (!choice->commitment.IsNull() && choice->commitment != it->first)) continue;
+                }
+                cert = m_ad_poad_prepare.Complete(params.hashGenesisBlock, quorum, it->first, round);
+                if (cert) break;
+            }
+            if (!cert) continue;
+            adscoin::AdPoADPreparedProposal prepared{it->second, *cert};
+            DataStream stream{};
+            stream << prepared;
+            commitment = it->first;
+            return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD proposal queue unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingEquivocation(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::vector<std::vector<uint8_t>> result;
+        auto it = after ? m_ad_equivocation.upper_bound(*after) : m_ad_equivocation.begin();
+        for (; it != m_ad_equivocation.end() && result.size() < std::min<size_t>(limit, 256); ++it) {
+            const auto& proof = it->second;
+            const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
+            if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate->Height(), end,
+                [&](const adscoin::AdVerifierSlot& slot) {
+                    return adscoin::ResolveAdSlashAssignment(*candidate, params.hashGenesisBlock,
+                        policy->epochs, policy->min_verifier_age, slot, proof.context);
+                })) continue;
+            const auto current = candidate->Nodes().Read(proof.slot.node_id);
+            if (!current || !current->HasLockedBond()) continue;
+            DataStream stream{};
+            stream << proof;
+            result.emplace_back(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising equivocation evidence unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingEquivocationByDeadline(
+    const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::vector<std::vector<uint8_t>> result;
+        auto it = after ? m_ad_evidence_order.upper_bound(*after) : m_ad_evidence_order.begin();
+        for (; it != m_ad_evidence_order.end() && result.size() < std::min<size_t>(limit, 256); ++it) {
+            const auto found = m_ad_equivocation.find(it->second);
+            if (found == m_ad_equivocation.end()) continue;
+            const auto& proof = found->second;
+            const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
+            if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate->Height(), end,
+                [&](const adscoin::AdVerifierSlot& slot) {
+                    return adscoin::ResolveAdSlashAssignment(*candidate, params.hashGenesisBlock,
+                        policy->epochs, policy->min_verifier_age, slot, proof.context);
+                })) continue;
+            const auto current = candidate->Nodes().Read(proof.slot.node_id);
+            if (!current || !current->HasLockedBond()) continue;
+            DataStream stream{};
+            stream << proof;
+            result.emplace_back(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising equivocation evidence unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+bool PeerManagerImpl::AdmitDelegation(const adscoin::AdDeliveryDelegation& delegation,
+    const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy)
+{
+    const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    if (!delegation.ValidShape() || tip.nHeight < 0 ||
+        delegation.anchor_height > static_cast<uint32_t>(tip.nHeight) ||
+        static_cast<uint32_t>(tip.nHeight) - delegation.anchor_height > policy.epochs.max_history_depth) return false;
+    const auto* anchor = tip.GetAncestor(static_cast<int>(delegation.anchor_height));
+    if (!anchor || anchor->GetBlockHash() != delegation.anchor) return false;
+    const auto block = tip.GetBlockHash();
+    adscoin::AdAwardDb awards(db, genesis);
+    adscoin::AdCampaignDb campaigns(db, genesis);
+    adscoin::AdReservationDb reservations(db, genesis);
+    adscoin::AdDisputeDb disputes(db, genesis);
+    adscoin::AdNodeDb nodes(db, genesis);
+    if (!awards.IsAtTip(block) || !campaigns.IsAtTip(block) || !reservations.IsAtTip(block) ||
+        !disputes.IsAtTip(block) || !nodes.IsAtTip(block)) return false;
+    const auto award = awards.Read(delegation.award);
+    if (!award) return false;
+    const auto campaign = campaigns.Read(award->award.campaign_id);
+    const auto reservation = reservations.ReadRecord(block, delegation.award);
+    const auto dispute = disputes.ReadRecord(block, delegation.award);
+    const auto current = nodes.Read(delegation.replacement);
+    if (!campaign || !reservation || reservation->released || reservation->Outstanding() <= 0 ||
+        reservation->campaign != award->award.campaign_id ||
+        reservation->award_commitment != delegation.award_commitment ||
+        static_cast<uint64_t>(tip.nHeight) + 1 > reservation->expires_height ||
+        static_cast<uint64_t>(tip.nHeight) + 1 >= campaign->campaign.expiry_height ||
+        (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
+        !current || !campaign->ValidShape() || !campaign->IsOpen() ||
+        campaign->campaign.Id(genesis) != award->award.campaign_id ||
+        !delegation.Matches(genesis, award->award, *current, award->recorded_height)) return false;
+    const auto history = nodes.ReadAt(tip, delegation.anchor_height, policy.epochs.max_history_depth);
+    if (!history) return false;
+    const auto historical = history->find(delegation.replacement);
+    if (historical == history->end() ||
+        !delegation.Matches(genesis, award->award, historical->second, award->recorded_height)) return false;
+    const auto digest = delegation.Commitment(genesis);
+    const bool advertiser = VerifyAdAwardSignature(digest, campaign->campaign.advertiser_key, delegation.advertiser_signature);
+    const bool publisher = VerifyAdAwardSignature(digest, award->award.publisher_key, delegation.publisher_signature);
+    const std::array<uint8_t, 65> empty{};
+    if ((!advertiser && !publisher) ||
+        (!advertiser && delegation.advertiser_signature != empty) ||
+        (!publisher && delegation.publisher_signature != empty)) return false;
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    if (now <= 0 || delegation.ends_ms < static_cast<uint64_t>(now)) return false;
+    const auto id = std::make_pair(delegation.award, delegation.Commitment(genesis));
+    if (auto it = m_ad_delegations.find(id); it != m_ad_delegations.end()) {
+        auto& stored = it->second;
+        bool changed{false};
+        if (advertiser && stored.advertiser_signature == empty) {
+            stored.advertiser_signature = delegation.advertiser_signature;
+            changed = true;
+        }
+        if (publisher && stored.publisher_signature == empty) {
+            stored.publisher_signature = delegation.publisher_signature;
+            changed = true;
+        }
+        if (changed) m_ad_poad_dirty = true;
+        return changed;
+    }
+    if (m_ad_delegations.size() >= 4096) return false;
+    // Bound per-award memory; never silently pick the first valid certificate
+    // as authoritative. The list is explicitly advisory until on-chain admission.
+    size_t count{0};
+    for (auto it = m_ad_delegations.lower_bound({delegation.award, uint256{}});
+        it != m_ad_delegations.end() && it->first.first == delegation.award; ++it)
+        if (++count >= 16) return false;
+    m_ad_delegations.emplace(id, delegation);
+    m_ad_poad_dirty = true;
+    return true;
+}
+
+bool PeerManagerImpl::AdmitEvidenceNotice(const adscoin::AdPrivateEvidenceNotice& notice,
+    const CBlockIndex& tip, CEvoDB& db)
+{
+    const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    if (!notice.ValidShape()) return false;
+    adscoin::AdDisputeDb disputes(db, genesis);
+    adscoin::AdAwardDb awards(db, genesis);
+    adscoin::AdCampaignDb campaigns(db, genesis);
+    const auto block = tip.GetBlockHash();
+    if (!disputes.IsAtTip(block) || !awards.IsAtTip(block) || !campaigns.IsAtTip(block)) return false;
+    const auto state = disputes.ReadRecord(block, notice.award);
+    const auto award = awards.Read(notice.award);
+    if (!state || !award || !state->Pending() || static_cast<uint32_t>(tip.nHeight) >= state->resolve_by ||
+        state->opening.evidence != notice.evidence || state->Assignment(genesis) != notice.assignment ||
+        state->opening.award_commitment != award->award.Commitment(genesis)) return false;
+    const auto* anchor = tip.GetAncestor(static_cast<int>(state->opened_height));
+    if (!anchor || anchor->GetBlockHash() != notice.anchor) return false;
+    const auto id = std::make_pair(notice.award, notice.recipient);
+    const auto key = m_ad_dispute_keys.find(id);
+    if (key == m_ad_dispute_keys.end() || key->second.Commitment(genesis) != notice.key_commitment) return false;
+    const auto campaign = campaigns.Read(award->award.campaign_id);
+    if (!campaign) return false;
+    const auto& signer = state->opening.party == 1 ? campaign->campaign.advertiser_key : award->award.publisher_key;
+    if (!adscoin::VerifyAdAwardSignature(notice.Commitment(genesis), signer, notice.signature)) return false;
+    if (m_ad_evidence_notices.count(id) || m_ad_evidence_notices.size() >= 5120) return false;
+    m_ad_evidence_notices.emplace(id, notice);
+    m_ad_poad_dirty = true;
+    return true;
+}
+
+bool PeerManagerImpl::AdmitDisputeKey(const adscoin::AdDisputeEncryptionKey& key,
+    const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy)
+{
+    const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    if (!key.ValidShape()) return false;
+    adscoin::AdDisputeDb disputes(db, genesis);
+    adscoin::AdNodeDb nodes(db, genesis);
+    if (!disputes.IsAtTip(tip.GetBlockHash()) || !nodes.IsAtTip(tip.GetBlockHash())) return false;
+    const auto state = disputes.ReadRecord(tip.GetBlockHash(), key.award);
+    if (!state || !state->Pending() || static_cast<uint32_t>(tip.nHeight) >= state->resolve_by) return false;
+    const auto* anchor = tip.GetAncestor(static_cast<int>(state->opened_height));
+    if (!anchor) return false;
+    const auto quorum = adscoin::ResolveAdQuorum(nodes, genesis, tip, state->opened_height,
+        anchor->GetBlockHash(), state->Assignment(genesis), policy.min_verifier_age, policy.epochs.max_history_depth);
+    if (!quorum || !key.Verify(genesis, *quorum)) return false;
+    const auto id = std::make_pair(key.award, key.slot.node_id);
+    // Do not silently replace a previously authenticated recipient key.
+    if (m_ad_dispute_keys.count(id) || m_ad_dispute_keys.size() >= 5120) return false;
+    m_ad_dispute_keys.emplace(id, key);
+    m_ad_poad_dirty = true;
+    return true;
+}
+
+bool PeerManagerImpl::AdmitDisputeVote(const adscoin::AdDisputeVote& message,
+    const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy,
+    std::vector<adscoin::AdEquivocationProof>* conflicts)
+{
+    const auto& params = m_chainparams.GetConsensus();
+    if (!message.ValidShape()) return false;
+    adscoin::AdDisputeDb disputes(db, params.hashGenesisBlock);
+    adscoin::AdNodeDb nodes(db, params.hashGenesisBlock);
+    if (!disputes.IsAtTip(tip.GetBlockHash()) || !nodes.IsAtTip(tip.GetBlockHash())) return false;
+    const auto height = static_cast<uint32_t>(tip.nHeight) + 1;
+    const auto state = disputes.ReadRecord(tip.GetBlockHash(), message.award);
+    if (!state || !state->Pending() || height <= state->opened_height || height > state->resolve_by) return false;
+    const auto* anchor = tip.GetAncestor(static_cast<int>(state->opened_height));
+    if (!anchor) return false;
+    const auto quorum = adscoin::ResolveAdQuorum(nodes, params.hashGenesisBlock, tip,
+        state->opened_height, anchor->GetBlockHash(), state->Assignment(params.hashGenesisBlock),
+        policy.min_verifier_age, policy.epochs.max_history_depth);
+    if (!quorum) return false;
+    adscoin::AdDisputeResolution resolution;
+    resolution.award_id = message.award;
+    resolution.dispute_commitment = state->opening.Commitment(params.hashGenesisBlock);
+    resolution.findings = message.findings;
+    resolution.verdict = message.verdict;
+    const auto commitment = resolution.Commitment(params.hashGenesisBlock);
+    const auto& member = quorum->members[message.vote.member_index];
+    const adscoin::AdVerifierSlot slot{quorum->anchor, quorum->assignment, member.id,
+        quorum->anchor_height, member.sequence};
+    if (!adscoin::VerifyAdVerifierDecision(params.hashGenesisBlock, slot,
+            {commitment, message.vote.signature}, member.operator_key)) return false;
+    for (auto it = m_ad_dispute_votes.begin(); it != m_ad_dispute_votes.end();) {
+        if (it->second.deadline < height) it = m_ad_dispute_votes.erase(it);
+        else ++it;
+    }
+    // Only compare authenticated signatures for the same dispute and opening
+    // block. Reconstructed membership makes the index identify the same slot.
+    if (conflicts) {
+        for (const auto& [other, entry] : m_ad_dispute_votes) {
+            if (other == commitment || entry.award != message.award ||
+                entry.anchor != quorum->anchor) continue;
+            const auto previous = entry.votes.find(message.vote.member_index);
+            if (previous == entry.votes.end()) continue;
+            adscoin::AdEquivocationProof proof;
+            proof.slot = slot;
+            proof.context = {2, message.award, 0, 0};
+            proof.first = {other, previous->second.signature};
+            proof.second = {commitment, message.vote.signature};
+            if (proof.second.commitment < proof.first.commitment)
+                std::swap(proof.first, proof.second);
+            if (proof.ValidShape()) conflicts->push_back(proof);
+            // One authenticated pair suffices for this verifier slot.
+            break;
+        }
+    }
+    auto it = m_ad_dispute_votes.find(commitment);
+    if (it != m_ad_dispute_votes.end() && it->second.anchor != quorum->anchor) {
+        m_ad_dispute_votes.erase(it);
+        it = m_ad_dispute_votes.end();
+    }
+    if (it == m_ad_dispute_votes.end()) {
+        if (m_ad_dispute_votes.size() >= 1024) return false;
+        it = m_ad_dispute_votes.emplace(commitment, DisputeVotes{quorum->anchor, message.award, state->resolve_by, message.findings, message.verdict, {}}).first;
+    }
+    if (!it->second.votes.emplace(message.vote.member_index, message.vote).second) return false;
+    m_ad_poad_dirty = true;
+    return true;
+}
+
+bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    if (msg_type != NetMsgType::ADREQUEST && msg_type != NetMsgType::ADBID &&
+        msg_type != NetMsgType::ADAWARD && msg_type != NetMsgType::ADAWARDSIG &&
+        msg_type != "adreceipt" && msg_type != NetMsgType::ADPOADVIEW && msg_type != NetMsgType::ADPOADPREP && msg_type != NetMsgType::ADEQUIVOCATION && msg_type != NetMsgType::ADPOADPROP && msg_type != NetMsgType::ADPOADVOTE && msg_type != NetMsgType::ADPOADCERT && msg_type != NetMsgType::ADDISPVOTE && msg_type != NetMsgType::ADDISPKEY && msg_type != NetMsgType::ADDISPEVID && msg_type != NetMsgType::ADDELEGATE) return false;
+    // Receipt ingestion is local to the delivery service RPC, not a new
+    // unauthenticated public P2P message type.
+    if (msg_type == "adreceipt" && source != -1) return false;
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !m_ad_peer_cache.Admit(source, vRecv.size())) return false;
+        const size_t wire_bytes = vRecv.size();
+        const auto now = GetTime<std::chrono::milliseconds>().count();
+        if (now <= 0) return false;
+        const auto& params = m_chainparams.GetConsensus();
+        std::optional<adscoin::AdDisputeVote> accepted_dispute;
+        std::optional<adscoin::AdDisputeEncryptionKey> accepted_key;
+        std::optional<adscoin::AdPrivateEvidenceNotice> accepted_notice;
+        std::optional<adscoin::AdDeliveryDelegation> accepted_delegation;
+        std::optional<adscoin::AdPeerMessage> accepted;
+        std::optional<adscoin::AdAwardSignatureMessage> accepted_signature;
+        std::optional<adscoin::AdAwardPayload> completed_award;
+        std::optional<adscoin::AdPoADProposal> accepted_proposal;
+        std::optional<adscoin::AdPoADPrepareMessage> accepted_prepare;
+        std::optional<adscoin::AdPoADViewMessage> accepted_view;
+        std::optional<adscoin::AdPoADVoteMessage> accepted_vote;
+        std::optional<adscoin::AdSettlement> completed_poad;
+        std::vector<adscoin::AdEquivocationProof> accepted_evidence;
+        {
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        if (!tip) m_ad_award_signing.ResetTip(uint256{});
+        if (!tip) m_ad_poad_signing.ResetTip(uint256{});
+        if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return false;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        if (!policy || !evo || !evo->evodb) return false;
+        try {
+            // Locally discovered and remotely submitted proofs share the same
+            // chain-aware admission rules, including the challenge window.
+            const auto admit_evidence = [&](auto& candidate, const adscoin::AdEquivocationProof& proof) {
+                if (!proof.ValidShape()) return false;
+                const auto id = proof.Id(params.hashGenesisBlock);
+                if (m_ad_equivocation.count(id)) return false;
+                const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
+                if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate.Height(), end,
+                    [&](const adscoin::AdVerifierSlot& slot) {
+                        return adscoin::ResolveAdSlashAssignment(candidate, params.hashGenesisBlock,
+                            policy->epochs, policy->min_verifier_age, slot, proof.context);
+                    })) return false;
+                const auto key = std::make_pair(proof.slot.anchor_height, id);
+                std::optional<AdEvidenceKey> victim;
+                if (m_ad_equivocation.size() >= 4096) {
+                    const auto known = m_ad_evidence_by_node.find(proof.slot.node_id);
+                    if (known != m_ad_evidence_by_node.end()) {
+                        const auto& last = *known->second.rbegin();
+                        if (key < last) victim = last;
+                    } else if (!m_ad_evidence_redundant.empty()) {
+                        victim = *m_ad_evidence_redundant.rbegin();
+                    } else if (!m_ad_evidence_order.empty() && key < *m_ad_evidence_order.rbegin()) {
+                        victim = *m_ad_evidence_order.rbegin();
+                    }
+                    if (!victim) return false;
+                }
+                m_ad_equivocation.emplace(id, proof);
+                IndexAdEvidence(proof.slot.node_id, key);
+                if (victim) {
+                    const auto old = m_ad_equivocation.find(victim->second);
+                    if (old != m_ad_equivocation.end()) {
+                        UnindexAdEvidence(old->second.slot.node_id, *victim);
+                        m_ad_equivocation.erase(old);
+                    }
+                }
+                m_ad_poad_dirty = true;
+                accepted_evidence.push_back(proof);
+                LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
+                return true;
+            };
+            const auto capture_conflicts = [&](auto& candidate, const adscoin::AdPoADBatch& batch,
+                    const adscoin::AdQuorum& quorum, const adscoin::AdQuorumSignature& vote) {
+                for (const auto& proof : m_ad_poad_signing.Conflicts(params.hashGenesisBlock, batch, quorum, vote)) {
+                    (void)admit_evidence(candidate, proof);
+                }
+            };
+            const auto capture_prepare_conflicts = [&](auto& candidate, const adscoin::AdQuorum& quorum,
+                    const adscoin::AdPoADPrepareMessage& message) {
+                const auto proof = m_ad_poad_prepare.Conflicts(params.hashGenesisBlock, quorum, message);
+                if (proof) (void)admit_evidence(candidate, *proof);
+            };
+            if (msg_type == NetMsgType::ADDELEGATE) {
+                if (vRecv.size() != adscoin::AdDeliveryDelegation::WIRE_SIZE) return false;
+                adscoin::AdDeliveryDelegation delegation;
+                vRecv >> delegation;
+                if (!vRecv.empty() || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy) ||
+                    !AdmitDelegation(delegation, *tip, *evo->evodb, *policy)) return false;
+                accepted_delegation = m_ad_delegations.at({delegation.award, delegation.Commitment(params.hashGenesisBlock)});
+            } else if (msg_type == NetMsgType::ADDISPEVID) {
+                if (vRecv.size() != adscoin::AdPrivateEvidenceNotice::WIRE_SIZE) return false;
+                adscoin::AdPrivateEvidenceNotice notice;
+                vRecv >> notice;
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy) ||
+                    !AdmitEvidenceNotice(notice, *tip, *evo->evodb)) return false;
+                accepted_notice = notice;
+            } else if (msg_type == NetMsgType::ADDISPKEY) {
+                if (vRecv.size() != adscoin::AdDisputeEncryptionKey::WIRE_SIZE) return false;
+                adscoin::AdDisputeEncryptionKey key;
+                vRecv >> key;
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy) ||
+                    !AdmitDisputeKey(key, *tip, *evo->evodb, *policy)) return false;
+                accepted_key = key;
+            } else if (msg_type == NetMsgType::ADDISPVOTE) {
+                if (vRecv.size() != adscoin::AdDisputeVote::WIRE_SIZE) return false;
+                adscoin::AdDisputeVote message;
+                vRecv >> message;
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                std::vector<adscoin::AdEquivocationProof> conflicts;
+                const bool admitted = AdmitDisputeVote(message, *tip, *evo->evodb, *policy, &conflicts);
+                if (!conflicts.empty()) {
+                    adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                    if (state.IsAtTip(tip->GetBlockHash())) {
+                        auto candidate = state.Begin(*tip);
+                        for (const auto& proof : conflicts) (void)admit_evidence(*candidate, proof);
+                    }
+                }
+                if (admitted) accepted_dispute = message;
+                else if (accepted_evidence.empty()) return false;
+            } else if (msg_type == NetMsgType::ADEQUIVOCATION) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto proof = adscoin::DecodeAdPeerPayload<adscoin::AdEquivocationProof>(
+                    vRecv, adscoin::AdEquivocationProof::WIRE_SIZE);
+                if (!proof) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                if (!admit_evidence(*candidate, *proof)) return false;
+            } else if (msg_type == "adreceipt") {
+                const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(vRecv, 330);
+                if (!event || !event->ValidShape() || m_ad_receipts.size() >= 4096) return false;
+                const auto claim = event->ClaimKey(params.hashGenesisBlock);
+                const auto existing = m_ad_receipts.find(claim);
+                if (existing != m_ad_receipts.end())
+                    return existing->second.Id(params.hashGenesisBlock) == event->Id(params.hashGenesisBlock) &&
+                        existing->second.delivery_signature == event->delivery_signature;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                if (!adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, {*event})) return false;
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                if (!m_ad_receipts.emplace(claim, *event).second) return false;
+                m_ad_poad_dirty = true;
+                return true;
+            } else if (msg_type == NetMsgType::ADPOADVIEW) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADViewMessage>(
+                    vRecv, adscoin::AdPoADViewMessage::MAX_WIRE_BYTES);
+                if (!message || !message->ValidShape()) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                    *candidate, *policy, message->proposal);
+                if (!validated || !m_ad_poad_view.Accept(params.hashGenesisBlock, validated->quorum, *message))
+                    return false;
+                m_ad_poad_dirty = true;
+                const auto id = message->proposal.batch.Commitment(params.hashGenesisBlock);
+                if (m_ad_poad_proposals.size() < 256 && !HasPreparedPoADSequence(message->proposal.batch.campaign_id, message->proposal.batch.sequence))
+                    m_ad_poad_proposals.try_emplace(id, message->proposal);
+                accepted_view = *message;
+                completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id);
+                if (m_ad_poad_view.Complete(params.hashGenesisBlock, validated->quorum, message->change.next_round))
+                    LogPrint(BCLog::NET, "PoAD view certificate available: %s round %u\n",
+                        validated->quorum.assignment.GetHex(), message->change.next_round);
+            } else if (msg_type == NetMsgType::ADPOADPREP) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADPrepareMessage>(
+                    vRecv, adscoin::AdPoADPrepareMessage::MAX_WIRE_BYTES);
+                if (!message || !message->ValidShape()) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                    *candidate, *policy, message->proposal);
+                if (!validated) return false;
+                capture_prepare_conflicts(*candidate, validated->quorum, *message);
+                if (!m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message)) {
+                    if (accepted_evidence.empty()) return false;
+                } else {
+                m_ad_poad_dirty = true;
+                if (m_ad_poad_proposals.size() < 256 && !adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, message->prepare.commitment))
+                    m_ad_poad_proposals.try_emplace(message->prepare.commitment, message->proposal);
+                accepted_prepare = *message;
+                completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, message->prepare.commitment);
+                if (m_ad_poad_prepare.Complete(params.hashGenesisBlock, validated->quorum,
+                        message->prepare.commitment, message->prepare.round))
+                    LogPrint(BCLog::NET, "PoAD prepare certificate available: %s round %u\n",
+                        message->prepare.commitment.GetHex(), message->prepare.round);
+                }
+            } else if (msg_type == NetMsgType::ADPOADPROP) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+                    vRecv, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+                if (!proposal || !proposal->ValidShape()) return false;
+                const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
+                if (m_ad_poad_proposals.count(id) || adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id) ||
+                    m_ad_poad_proposals.size() >= 256) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                if (!adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, *proposal))
+                    return false;
+                m_ad_poad_proposals.emplace(id, *proposal);
+                m_ad_poad_dirty = true;
+                accepted_proposal = *proposal;
+            } else if (msg_type == NetMsgType::ADPOADCERT) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdSettlement>(
+                    vRecv, adscoin::AdSettlement::MAX_WIRE_BYTES);
+                if (!message) return false;
+                const auto commitment = message->batch.Commitment(params.hashGenesisBlock);
+                if (message->certificate.commitment != commitment ||
+                    adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment)) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                adscoin::AdPoADProposal proposal;
+                proposal.batch = message->batch;
+                proposal.events = message->events;
+                const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                    *candidate, *policy, proposal);
+                if (!validated || message->version != 4 ||
+                    !adscoin::VerifyAdSettlementCertificate(params.hashGenesisBlock, validated->quorum, *message))
+                    return false;
+                for (const auto& vote : message->certificate.signatures)
+                    capture_conflicts(*candidate, message->batch, validated->quorum, vote);
+                capture_conflicts(*candidate, message->batch, validated->quorum, message->fourth);
+                for (const auto& vote : message->prepare.signatures)
+                    capture_prepare_conflicts(*candidate, validated->quorum, adscoin::AdPoADPrepareMessage{
+                        proposal, adscoin::AdPoADPrepare{1, message->prepare.round,
+                            message->prepare.commitment, vote}});
+                // Stage both bounded pools before publishing either change.
+                auto prepares = m_ad_poad_prepare;
+                auto signing = m_ad_poad_signing;
+                auto views = m_ad_poad_view;
+                if ((message->prepare.round && !views.AcceptCertificate(params.hashGenesisBlock,
+                        validated->quorum, proposal, message->view)) ||
+                    !prepares.AcceptCertificate(params.hashGenesisBlock, validated->quorum,
+                        proposal, message->prepare) ||
+                    !signing.AcceptFour(params.hashGenesisBlock, message->batch, validated->quorum,
+                        message->certificate, message->fourth, message->events)) {
+                    if (accepted_evidence.empty()) return false;
+                } else {
+                    completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                        signing, prepares, views, commitment);
+                    if (!completed_poad) {
+                        if (accepted_evidence.empty()) return false;
+                    } else {
+                        m_ad_poad_prepare = std::move(prepares);
+                        m_ad_poad_signing = std::move(signing);
+                        m_ad_poad_view = std::move(views);
+                        m_ad_poad_dirty = true;
+                    }
+                }
+            } else if (msg_type == NetMsgType::ADPOADVOTE) {
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADVoteMessage>(
+                    vRecv, adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES);
+                if (!message) return false;
+                const auto commitment = message->proposal.batch.Commitment(params.hashGenesisBlock);
+                HashWriter replay;
+                replay << std::string_view{"AdsCoin/Peer/PoADVote/v1"} << params.hashGenesisBlock
+                    << commitment << message->vote.member_index;
+                const auto key = replay.GetHash();
+                if (m_ad_peer_cache.Seen(key)) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                    *candidate, *policy, message->proposal);
+                const bool was_complete = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment).has_value();
+                if (validated) capture_conflicts(*candidate, message->proposal.batch, validated->quorum, message->vote);
+                if (!validated) return false;
+                if (!m_ad_poad_signing.Accept(params.hashGenesisBlock,
+                        message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) {
+                    // A rejected conflicting vote can still prove equivocation.
+                    // Relay the authenticated proof, never the rejected vote.
+                    if (accepted_evidence.empty()) return false;
+                } else {
+                    // The pool also deduplicates votes; cache saturation does not
+                    // invalidate a vote already admitted by the bounded pool.
+                    (void)m_ad_peer_cache.Remember(key);
+                    m_ad_poad_dirty = true;
+                    if (m_ad_poad_proposals.size() < 256)
+                        m_ad_poad_proposals.try_emplace(commitment, message->proposal);
+                    accepted_vote = *message;
+                    if (!was_complete) {
+                        const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
+                        if (cert) completed_poad = *cert;
+                    }
+                }
+            } else {
+            const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+                *tip, *policy, static_cast<uint64_t>(now));
+            if (!validator.Ready()) return false;
+            m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_bids, validator);
+            RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
+            m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
+            const auto accept = [&](const auto& message) {
+                if (!message) return;
+                const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
+                if (!validator.Verify(*message)) return;
+                if (m_ad_peer_cache.Seen(key)) {
+                    // Only local wallet/RPC replay may refresh dissemination.
+                    // Never permit remote duplicates to cause relay amplification.
+                    using Payload = std::decay_t<decltype(*message)>;
+                    if constexpr (std::is_same_v<Payload, adscoin::AdPeerRequest>) {
+                        if (source != -1) return;
+                        const auto* stored = m_ad_peer_store.Find(key);
+                        if (!stored) return;
+                        const auto* original = std::get_if<adscoin::AdPeerRequest>(stored);
+                        if (!original || original->opportunity.Commitment(params.hashGenesisBlock) !=
+                            message->opportunity.Commitment(params.hashGenesisBlock) ||
+                            original->opportunity.signature != message->opportunity.signature ||
+                            original->placement_nonce != message->placement_nonce) return;
+                        const auto clock = std::chrono::steady_clock::now();
+                        for (auto it = m_ad_request_relay_next.begin(); it != m_ad_request_relay_next.end();) {
+                            if (it->second <= clock) it = m_ad_request_relay_next.erase(it);
+                            else ++it;
+                        }
+                        if (m_ad_request_relay_next.count(key) || m_ad_request_relay_next.size() >= 2048) return;
+                        if (!m_ad_bid_book.Accept(params.hashGenesisBlock, *message,
+                                static_cast<uint64_t>(now), policy->max_bids)) return;
+                        m_ad_request_relay_next.emplace(key, clock + std::chrono::seconds{30});
+                        accepted.emplace(*message);
+                    }
+                    return;
+                }
+                if (!m_ad_peer_cache.Remember(key)) return;
+                if (!m_ad_peer_store.Insert(key, *message, wire_bytes, static_cast<uint64_t>(now))) return;
+                if (!m_ad_bid_book.Accept(params.hashGenesisBlock, *message,
+                                          static_cast<uint64_t>(now), policy->max_bids)) return;
+                accepted.emplace(*message);
+                LogPrint(BCLog::NET, "authenticated advertising message %s peer=%d\n",
+                         msg_type, source);
+            };
+            if (msg_type == NetMsgType::ADREQUEST) accept(adscoin::DecodeAdPeerRequest(vRecv));
+            else if (msg_type == NetMsgType::ADBID) accept(adscoin::DecodeAdPeerBid(vRecv));
+            else if (msg_type == NetMsgType::ADAWARD) accept(adscoin::DecodeAdPeerAward(vRecv));
+            else {
+                auto message = adscoin::DecodeAdAwardSignature(vRecv);
+                if (!message) return false;
+                const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
+                if (m_ad_peer_cache.Seen(key) ||
+                    !message->Verify(params.hashGenesisBlock, validator)) return false;
+                if (!m_ad_award_signing.Accept(params.hashGenesisBlock, *message,
+                        static_cast<uint64_t>(now), policy->max_clock_skew_ms)) return false;
+                m_ad_poad_dirty = true;
+                if (!m_ad_peer_cache.Remember(key)) return false;
+                accepted_signature = *message;
+                auto award = m_ad_award_signing.Complete(
+                    message->proposal.award.Commitment(params.hashGenesisBlock), validator);
+                if (award) {
+                    const auto award_key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *award);
+                    const auto award_bytes = GetSerializeSize(*award);
+                    if (!m_ad_peer_cache.Seen(award_key) &&
+                        m_ad_peer_store.Insert(award_key, *award, award_bytes, static_cast<uint64_t>(now)) &&
+                        m_ad_bid_book.Accept(params.hashGenesisBlock, *award,
+                            static_cast<uint64_t>(now), policy->max_bids) &&
+                        m_ad_peer_cache.Remember(award_key)) {
+                        completed_award = std::move(award);
+                    }
+                }
+            }
+            } // RTB messages
+        } catch (const EvoDbInconsistencyError& e) {
+            // Local database failures must not count against the remote peer.
+            LogPrintf("Advertising peer validation unavailable: %s\n", e.what());
+            return false;
+        }
+        } // Release cs_main before acquiring the connection-manager lock.
+        if (!accepted_delegation && !accepted_notice && !accepted_key && !accepted_dispute && !accepted && !accepted_signature && !accepted_proposal && !accepted_vote && !completed_poad && !accepted_prepare && !accepted_view && accepted_evidence.empty()) return false;
+        for (const auto& proof : accepted_evidence) {
+            size_t sent{0};
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (sent >= 8 || target->GetId() == source || !target->fSuccessfullyConnected ||
+                    target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                    target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(GetSerializeSize(proof))) return;
+                MakeAndPushMessage(*target, NetMsgType::ADEQUIVOCATION, proof);
+                ++sent;
+            });
+        }
+        size_t forwarded{0};
+        if (accepted_delegation || accepted_notice || accepted_key || accepted_dispute || accepted || accepted_signature || accepted_proposal || accepted_vote || accepted_prepare || accepted_view) m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (forwarded >= 8 || target->GetId() == source ||
+                !target->fSuccessfullyConnected || target->fDisconnect || target->fPauseSend ||
+                target->IsBlockOnlyConn() || target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                RejectIncomingTxs(*target)) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !m_ad_peer_cache.AdmitOutbound(wire_bytes)) return;
+            if (accepted_delegation) {
+                MakeAndPushMessage(*target, NetMsgType::ADDELEGATE, *accepted_delegation);
+            } else if (accepted_notice) {
+                MakeAndPushMessage(*target, NetMsgType::ADDISPEVID, *accepted_notice);
+            } else if (accepted_key) {
+                MakeAndPushMessage(*target, NetMsgType::ADDISPKEY, *accepted_key);
+            } else if (accepted_dispute) {
+                MakeAndPushMessage(*target, NetMsgType::ADDISPVOTE, *accepted_dispute);
+            } else if (accepted_view) {
+                MakeAndPushMessage(*target, NetMsgType::ADPOADVIEW, *accepted_view);
+            } else if (accepted_prepare) {
+                MakeAndPushMessage(*target, NetMsgType::ADPOADPREP, *accepted_prepare);
+            } else if (accepted_proposal) {
+                MakeAndPushMessage(*target, NetMsgType::ADPOADPROP, *accepted_proposal);
+            } else if (accepted_vote) {
+                MakeAndPushMessage(*target, NetMsgType::ADPOADVOTE, *accepted_vote);
+            } else if (accepted_signature) {
+                MakeAndPushMessage(*target, NetMsgType::ADAWARDSIG, *accepted_signature);
+            } else if (accepted) {
+                std::visit([&](const auto& payload) {
+                    MakeAndPushMessage(*target, msg_type, payload);
+                }, *accepted);
+            }
+            ++forwarded;
+        });
+        if (completed_poad) {
+            m_ad_poad_proposals.erase(completed_poad->certificate.commitment);
+            size_t cert_forwarded{0};
+            const auto cert_bytes = GetSerializeSize(*completed_poad);
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (cert_forwarded >= 8 || (msg_type == NetMsgType::ADPOADCERT && target->GetId() == source) ||
+                    !target->fSuccessfullyConnected || target->fDisconnect || target->fPauseSend ||
+                    target->IsBlockOnlyConn() || target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                    RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(cert_bytes)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADPOADCERT, *completed_poad);
+                ++cert_forwarded;
+            });
+        }
+        if (completed_award) {
+            size_t award_forwarded{0};
+            const auto award_bytes = GetSerializeSize(*completed_award);
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (award_forwarded >= 8 || !target->fSuccessfullyConnected ||
+                    target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                    target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                    RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(award_bytes)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADAWARD, *completed_award);
+                ++award_forwarded;
+            });
+        }
+    return true;
+}
+
+void PeerManagerImpl::TickAdvertising()
+{
+    AssertLockHeld(g_msgproc_mutex);
+    AssertLockHeld(cs_main);
+    const auto steady_now = std::chrono::steady_clock::now();
+    if (steady_now < m_ad_next_tick) return;
+    m_ad_next_tick = steady_now + std::chrono::milliseconds{100};
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (now <= 0 || !tip || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) {
+        m_ad_bid_book.ResetTip(uint256{});
+        m_ad_award_signing.ResetTip(uint256{});
+        m_ad_poad_signing.ResetTip(uint256{});
+        m_ad_poad_proposals.clear();
+        m_ad_poad_prepare.Clear();
+        m_ad_poad_view.Clear();
+        m_ad_receipts.clear();
+        m_ad_peer_store.ResetTip(uint256{});
+        m_ad_peer_cache.ResetTip(uint256{});
+        return;
+    }
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return;
+    try {
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+            *tip, *policy, static_cast<uint64_t>(now));
+        if (!validator.Ready()) return;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_bids, validator);
+        m_ad_peer_cache.ResetTip(tip->GetBlockHash());
+        m_ad_peer_store.ResetTip(tip->GetBlockHash());
+        m_ad_peer_store.Prune(static_cast<uint64_t>(now));
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
+        // Freeze one canonical proposal per campaign and confirmed sequence.
+        // Subsequent receipts wait for the next settlement rather than
+        // inducing competing signatures for an already proposed sequence.
+        if (steady_now >= m_ad_receipt_next && !m_ad_receipts.empty()) {
+            m_ad_receipt_next = steady_now + std::chrono::seconds{10};
+            adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+            if (state.IsAtTip(tip->GetBlockHash())) {
+                auto candidate = state.Begin(*tip);
+                std::map<uint256, std::vector<adscoin::AdDeliveryEvent>> groups;
+                std::map<uint256, uint256> anchors;
+                for (auto it = m_ad_receipts.begin(); it != m_ad_receipts.end();) {
+                    const auto single = adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, {it->second});
+                    if (!single) { it = m_ad_receipts.erase(it); m_ad_poad_dirty = true; continue; }
+                    const auto& batch = single->batch;
+                    auto& events = groups[batch.campaign_id];
+                    auto anchor = anchors.try_emplace(batch.campaign_id, batch.anchor).first;
+                    if (anchor->second == batch.anchor && events.size() < policy->max_events)
+                        events.push_back(it->second);
+                    ++it;
+                }
+                for (auto& [campaign, events] : groups) {
+                    if (m_ad_poad_proposals.size() >= 256) break;
+                    if (std::any_of(m_ad_poad_proposals.begin(), m_ad_poad_proposals.end(),
+                            [&](const auto& item) { return item.second.batch.campaign_id == campaign; })) continue;
+                    auto proposal = adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, std::move(events));
+                    if (!proposal) continue;
+                    const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
+                    if (HasPreparedPoADSequence(proposal->batch.campaign_id, proposal->batch.sequence)) continue;
+                    m_ad_poad_proposals.emplace(id, std::move(*proposal));
+                    m_ad_poad_dirty = true;
+                }
+            }
+        }
+        m_ad_award_signing.Prune(static_cast<uint64_t>(now), policy->max_clock_skew_ms);
+        const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
+            policy->max_clock_skew_ms, 32);
+        if (closed) LogPrint(BCLog::NET, "Generated %u unsigned advertising award proposals\n", closed);
+    } catch (const EvoDbInconsistencyError& e) {
+        m_ad_bid_book.ResetTip(uint256{});
+        LogPrint(BCLog::NET, "Advertising auction tick unavailable: %s\n", e.what());
+    }
+}
+
+void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    if (peer.m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+        node.fPauseSend || node.fDisconnect || node.IsBlockOnlyConn() ||
+        node.IsFeelerConn() || node.IsAddrFetchConn() || RejectIncomingTxs(node) ||
+        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= peer.m_ad_delivery_key_next) {
+        peer.m_ad_delivery_key_next = now + std::chrono::seconds{2};
+        std::optional<std::pair<uint256, adscoin::AdDeliveryKey>> announcement;
+        {
+            LOCK(cs_main);
+            try {
+                if (RefreshAdvertisingDeliveryKeys()) {
+                    const auto it = peer.m_ad_delivery_key_cursor
+                        ? m_ad_delivery_keys.upper_bound(*peer.m_ad_delivery_key_cursor)
+                        : m_ad_delivery_keys.begin();
+                    if (it != m_ad_delivery_keys.end()) announcement = *it;
+                    else {
+                        peer.m_ad_delivery_key_cursor.reset();
+                        peer.m_ad_delivery_key_next = now + std::chrono::seconds{30};
+                    }
+                }
+            } catch (const std::exception&) {}
+        }
+        if (announcement && m_ad_peer_cache.AdmitOutbound(64)) {
+            MakeAndPushMessage(node, NetMsgType::ADDELIVERYKEY, announcement->first, announcement->second);
+            peer.m_ad_delivery_key_cursor = announcement->first;
+        }
+    }
+
+    if (now >= peer.m_ad_delegation_next) {
+        peer.m_ad_delegation_next = now + std::chrono::seconds{2};
+        std::optional<adscoin::AdDeliveryDelegation> delegation;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb) {
+                try {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        auto it = peer.m_ad_delegation_cursor
+                            ? m_ad_delegations.upper_bound(*peer.m_ad_delegation_cursor) : m_ad_delegations.begin();
+                        const auto wall = GetTime<std::chrono::milliseconds>().count();
+                        if (wall > 0) {
+                            for (; it != m_ad_delegations.end(); ++it) {
+                                if (it->second.ends_ms >= static_cast<uint64_t>(wall)) { delegation = it->second; break; }
+                            }
+                        }
+                    }
+                } catch (const std::exception&) {}
+            }
+        }
+        if (!delegation) {
+            peer.m_ad_delegation_cursor.reset();
+            peer.m_ad_delegation_next = now + std::chrono::seconds{30};
+        } else if (m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*delegation))) {
+            MakeAndPushMessage(node, NetMsgType::ADDELEGATE, *delegation);
+            peer.m_ad_delegation_cursor = std::make_pair(delegation->award, delegation->Commitment(m_chainparams.GetConsensus().hashGenesisBlock));
+        }
+    }
+    if (now >= peer.m_ad_evidence_notice_next) {
+        peer.m_ad_evidence_notice_next = now + std::chrono::seconds{2};
+        std::optional<adscoin::AdPrivateEvidenceNotice> notice;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb) {
+                try {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        const auto it = peer.m_ad_evidence_notice_cursor
+                            ? m_ad_evidence_notices.upper_bound(*peer.m_ad_evidence_notice_cursor) : m_ad_evidence_notices.begin();
+                        if (it != m_ad_evidence_notices.end()) notice = it->second;
+                    }
+                } catch (const std::exception&) {}
+            }
+        }
+        if (!notice) {
+            peer.m_ad_evidence_notice_cursor.reset();
+            peer.m_ad_evidence_notice_next = now + std::chrono::seconds{30};
+        } else if (m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*notice))) {
+            MakeAndPushMessage(node, NetMsgType::ADDISPEVID, *notice);
+            peer.m_ad_evidence_notice_cursor = std::make_pair(notice->award, notice->recipient);
+        }
+    }
+    if (now >= peer.m_ad_dispute_key_next) {
+        peer.m_ad_dispute_key_next = now + std::chrono::seconds{2};
+        std::optional<adscoin::AdDisputeEncryptionKey> key;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb) {
+                try {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        const auto it = peer.m_ad_dispute_key_cursor
+                            ? m_ad_dispute_keys.upper_bound(*peer.m_ad_dispute_key_cursor) : m_ad_dispute_keys.begin();
+                        if (it != m_ad_dispute_keys.end()) key = it->second;
+                    }
+                } catch (const std::exception&) {}
+            }
+        }
+        if (!key) {
+            peer.m_ad_dispute_key_cursor.reset();
+            peer.m_ad_dispute_key_next = now + std::chrono::seconds{30};
+        } else if (m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*key))) {
+            MakeAndPushMessage(node, NetMsgType::ADDISPKEY, *key);
+            peer.m_ad_dispute_key_cursor = std::make_pair(key->award, key->slot.node_id);
+        }
+    }
+    if (now >= peer.m_ad_dispute_next) {
+        peer.m_ad_dispute_next = now + std::chrono::seconds{2};
+        std::optional<adscoin::AdDisputeVote> message;
+        std::optional<std::pair<uint256, uint8_t>> cursor;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        auto it = peer.m_ad_dispute_cursor
+                            ? m_ad_dispute_votes.lower_bound(peer.m_ad_dispute_cursor->first)
+                            : m_ad_dispute_votes.begin();
+                        for (; it != m_ad_dispute_votes.end(); ++it) {
+                            const auto& entry = it->second;
+                            auto vote = peer.m_ad_dispute_cursor && it->first == peer.m_ad_dispute_cursor->first
+                                ? entry.votes.upper_bound(peer.m_ad_dispute_cursor->second) : entry.votes.begin();
+                            if (vote == entry.votes.end()) continue;
+                            message = adscoin::AdDisputeVote{entry.award, entry.findings, entry.verdict, vote->second};
+                            cursor = std::make_pair(it->first, vote->first);
+                            break;
+                        }
+                    }
+                } catch (const std::exception&) {}
+            }
+        }
+        if (!message) {
+            peer.m_ad_dispute_cursor.reset();
+            peer.m_ad_dispute_next = now + std::chrono::seconds{30};
+        } else if (m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*message))) {
+            MakeAndPushMessage(node, NetMsgType::ADDISPVOTE, *message);
+            peer.m_ad_dispute_cursor = cursor;
+        }
+    }
+
+    // Replay authenticated awards independently of PoAD and evidence.
+    // Complete awards also recover peers that missed either partial signature.
+    if (now >= peer.m_ad_award_next) {
+        peer.m_ad_award_next = now + std::chrono::seconds{2};
+        std::optional<std::pair<adscoin::AdAwardSigningPool::RelayCursor,
+            adscoin::AdAwardSigningPool::RelayPayload>> item;
+        {
+            LOCK(cs_main);
+            const auto wall = GetTime<std::chrono::milliseconds>().count();
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (wall > 0 && tip && evo && evo->evodb &&
+                adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy) {
+                        const adscoin::AdPeerValidation validator(*evo->evodb,
+                            params.hashGenesisBlock, *tip, *policy, static_cast<uint64_t>(wall));
+                        if (validator.Ready()) {
+                            RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+                                static_cast<uint64_t>(wall), policy->max_clock_skew_ms, validator);
+                            m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                                static_cast<uint64_t>(wall), policy->max_clock_skew_ms, validator);
+                            item = m_ad_award_signing.Next(params.hashGenesisBlock,
+                                peer.m_ad_award_cursor, validator);
+                            if (!item) {
+                                peer.m_ad_award_cursor.reset();
+                                peer.m_ad_award_next = now + std::chrono::seconds{10};
+                            }
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "Advertising award replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (item && !node.fPauseSend && !node.fDisconnect) {
+            std::visit([&](const auto& payload) {
+                if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(payload))) return;
+                if (item->first.second == 3)
+                    MakeAndPushMessage(node, NetMsgType::ADAWARD, payload);
+                else
+                    MakeAndPushMessage(node, NetMsgType::ADAWARDSIG, payload);
+                peer.m_ad_award_cursor = item->first;
+            }, item->second);
+        }
+    }
+    // Small evidence messages have an independent paced cursor. Replay a
+    // bounded batch below the receiver's per-peer message limit, leaving
+    // room for live evidence and the other advertising message classes.
+    if (now >= peer.m_ad_evidence_next) {
+        peer.m_ad_evidence_next = now + std::chrono::seconds{5};
+        static constexpr size_t MAX_EVIDENCE_REPLAY_BATCH{8};
+        std::vector<std::pair<std::pair<uint32_t, uint256>, adscoin::AdEquivocationProof>> evidence;
+        bool exhausted{false};
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb && adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        auto it = peer.m_ad_evidence_cursor
+                            ? m_ad_evidence_order.upper_bound(*peer.m_ad_evidence_cursor)
+                            : m_ad_evidence_order.begin();
+                        for (; it != m_ad_evidence_order.end() &&
+                            evidence.size() < MAX_EVIDENCE_REPLAY_BATCH; ++it) {
+                            const auto proof = m_ad_equivocation.find(it->second);
+                            if (proof != m_ad_equivocation.end())
+                                evidence.emplace_back(*it, proof->second);
+                        }
+                        exhausted = it == m_ad_evidence_order.end();
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "Advertising evidence replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        // Advance only after enqueueing each proof. A paused connection or
+        // exhausted global outbound budget must not skip unsent evidence.
+        size_t sent{0};
+        for (const auto& [id, proof] : evidence) {
+            if (node.fPauseSend || node.fDisconnect ||
+                !m_ad_peer_cache.AdmitOutbound(GetSerializeSize(proof))) break;
+            MakeAndPushMessage(node, NetMsgType::ADEQUIVOCATION, proof);
+            peer.m_ad_evidence_cursor = id;
+            ++sent;
+        }
+        if (exhausted && sent == evidence.size()) {
+            peer.m_ad_evidence_cursor.reset();
+            peer.m_ad_evidence_next = now + std::chrono::seconds{30};
+        }
+    }
+    if (now >= peer.m_ad_view_next) {
+        peer.m_ad_view_next = now + std::chrono::seconds{10};
+        std::optional<std::pair<adscoin::AdPoADViewPool::RelayCursor, adscoin::AdPoADViewMessage>> view;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb && adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        view = m_ad_poad_view.Next(peer.m_ad_view_cursor);
+                        if (!view) {
+                            peer.m_ad_view_cursor.reset();
+                            peer.m_ad_view_next = now + std::chrono::seconds{30};
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "PoAD view replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (view && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(view->second))) {
+            MakeAndPushMessage(node, NetMsgType::ADPOADVIEW, view->second);
+            peer.m_ad_view_cursor = view->first;
+        }
+    }
+    if (now >= peer.m_ad_prepare_next) {
+        peer.m_ad_prepare_next = now + std::chrono::seconds{10};
+        std::optional<adscoin::AdPoADPrepareMessage> prepare;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb && adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        prepare = m_ad_poad_prepare.Next(peer.m_ad_prepare_cursor);
+                        if (!prepare) {
+                            peer.m_ad_prepare_cursor.reset();
+                            peer.m_ad_prepare_next = now + std::chrono::seconds{30};
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "PoAD prepare replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (prepare && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*prepare))) {
+            MakeAndPushMessage(node, NetMsgType::ADPOADPREP, *prepare);
+            peer.m_ad_prepare_cursor = std::make_tuple(prepare->prepare.commitment,
+                prepare->prepare.round, prepare->prepare.vote.member_index);
+        }
+    }
+    if (now < peer.m_ad_poad_relay_next) return;
+    peer.m_ad_poad_relay_next = now + std::chrono::seconds{10};
+    std::optional<adscoin::AdSettlement> settlement;
+    std::optional<adscoin::AdPoADProposal> proposal;
+    std::optional<adscoin::AdPoADVoteMessage> vote;
+    {
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        const auto& params = m_chainparams.GetConsensus();
+        if (!tip || !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        if (!policy || !evo || !evo->evodb) return;
+        try {
+            if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
+            // Finish sending votes for the previously relayed proposal before
+            // advancing the commitment cursor. Bound work to one wire message.
+            if (peer.m_ad_poad_vote_commitment) {
+                const auto& id = *peer.m_ad_poad_vote_commitment;
+                const auto next = m_ad_poad_signing.NextVote(id, peer.m_ad_poad_vote_index);
+                const auto* batch = m_ad_poad_signing.Batch(id);
+                const auto* events = m_ad_poad_signing.Events(id);
+                if (next && batch && events) {
+                    vote.emplace();
+                    vote->proposal.batch = *batch;
+                    vote->proposal.events = *events;
+                    vote->vote = *next;
+                } else {
+                    peer.m_ad_poad_vote_commitment.reset();
+                    peer.m_ad_poad_vote_index.reset();
+                }
+            }
+            if (!vote) {
+            std::vector<uint256> ids;
+            for (const auto& id : m_ad_poad_signing.FourVoteCommitments(peer.m_ad_poad_relay_cursor)) {
+                if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id)) {
+                    ids.push_back(id);
+                    break;
+                }
+            }
+            auto pending = peer.m_ad_poad_relay_cursor
+                ? m_ad_poad_proposals.upper_bound(*peer.m_ad_poad_relay_cursor)
+                : m_ad_poad_proposals.begin();
+            // Share the existing paced cursor across unsigned and certified
+            // messages so neither class starves the other.
+            if (pending != m_ad_poad_proposals.end() &&
+                (ids.empty() || pending->first < ids.front())) {
+                proposal = pending->second;
+            } else if (!ids.empty()) {
+                const auto& commitment = ids.front();
+                const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
+                if (cert) settlement = *cert;
+            }
+            } // no pending vote
+        } catch (const EvoDbInconsistencyError& e) {
+            LogPrint(BCLog::NET, "PoAD replay unavailable: %s\n", e.what());
+            return;
+        }
+    }
+    if (vote) {
+        if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*vote))) return;
+        MakeAndPushMessage(node, NetMsgType::ADPOADVOTE, *vote);
+        peer.m_ad_poad_vote_index = vote->vote.member_index;
+        return;
+    }
+    if (proposal) {
+        if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*proposal))) return;
+        MakeAndPushMessage(node, NetMsgType::ADPOADPROP, *proposal);
+        peer.m_ad_poad_relay_cursor = proposal->batch.Commitment(m_chainparams.GetConsensus().hashGenesisBlock);
+        peer.m_ad_poad_vote_commitment = peer.m_ad_poad_relay_cursor;
+        peer.m_ad_poad_vote_index.reset();
+        return;
+    }
+    if (!settlement) {
+        // Periodically rescan so newly certified lower commitments are not missed.
+        peer.m_ad_poad_relay_cursor.reset();
+        peer.m_ad_poad_relay_next = now + std::chrono::minutes{5};
+        return;
+    }
+    if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*settlement))) return;
+    MakeAndPushMessage(node, NetMsgType::ADPOADCERT, *settlement);
+    peer.m_ad_poad_relay_cursor = settlement->certificate.commitment;
+}
+
 bool PeerManagerImpl::SendMessages(CNode* pto)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6424,11 +9678,13 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (pto->fDisconnect) return true;
 
     MaybeSendAddr(*pto, *peer, current_time);
+    RelayAdvertisingPoAD(*pto, *peer);
 
     std::vector<CInv> vGetData;
     {
         LOCK(cs_main);
 
+        TickAdvertising();
         CNodeState &state = *State(pto->GetId());
 
         // Start block sync

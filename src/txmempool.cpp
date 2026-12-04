@@ -3,6 +3,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <adscoin/ad_escrow.h>
 #include <txmempool.h>
 
 #include <chain.h>
@@ -492,6 +493,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     // fully checked by AcceptToMemoryPool() at this point, so we just assume that
     // everything is fine here.
     addUncheckedProTx(newit, tx);
+    if (adscoin::IsAdTransaction(tx)) m_advertising_txids.emplace(tx.GetHash());
 
     TRACE3(mempool, added,
         entry.GetTx().GetHash().data(),
@@ -762,6 +764,7 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
     }
 
     removeUncheckedProTx(it->GetTx());
+    if (adscoin::IsAdTransaction(it->GetTx())) m_advertising_txids.erase(it->GetTx().GetHash());
 
     totalTxSize -= it->GetTxSize();
     m_total_fee -= it->GetFee();

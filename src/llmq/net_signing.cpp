@@ -5,6 +5,7 @@
 #include <llmq/net_signing.h>
 
 #include <bls/bls_batchverifier.h>
+#include <chrono>
 #include <llmq/quorums.h>
 #include <llmq/signhash.h>
 #include <llmq/signing.h>
@@ -63,6 +64,20 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
     }
 
     if (m_shares_manager == nullptr) return;
+
+    if (msg_type == NetMsgType::TREASURYREQ) {
+        // Accept only authenticated masternode connections. Global pacing also
+        // limits work across reconnects and multiple authenticated peers.
+        if (pfrom.GetVerifiedProRegTxHash().IsNull() || vRecv.size() > 100000 || vRecv.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < m_next_treasury_request) return;
+        m_next_treasury_request = now + std::chrono::milliseconds(250);
+        CTransactionRef tx;
+        vRecv >> tx;
+        if (!tx || !vRecv.empty()) return;
+        (void)m_shares_manager->SubmitTreasuryCandidate(*tx);
+        return;
+    }
 
     if (m_sporkman.IsSporkActive(SPORK_21_QUORUM_ALL_CONNECTED) && msg_type == NetMsgType::QSIGSHARE) {
         std::vector<CSigShare> receivedSigShares;

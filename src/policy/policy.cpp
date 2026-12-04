@@ -6,6 +6,9 @@
 // NOTE: This file is intended to be customised by the end user, and includes only local node policy logic
 
 #include <policy/policy.h>
+#include <adscoin/treasury.h>
+#include <adscoin/ad_escrow.h>
+#include <adscoin/ad_node.h>
 
 #include <coins.h>
 #include <consensus/amount.h>
@@ -114,7 +117,24 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     TxoutType whichType;
     for (uint32_t i = 0; i < tx.vout.size(); i++) {
         const CTxOut& txout = tx.vout[i];
+        const bool escrow = adscoin::AdEscrowCampaign(txout.scriptPubKey).has_value();
+        const bool bond = adscoin::AdNodeBondId(txout.scriptPubKey).has_value();
+        if (escrow || bond) {
+            const bool allowed = tx.IsSpecialTxVersion() && txout.nValue > 0 &&
+                ((escrow && !bond && (tx.nType == TRANSACTION_ADSCOIN_AD_CAMPAIGN ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT)) ||
+                 (bond && !escrow && tx.nType == TRANSACTION_ADSCOIN_AD_NODE_REGISTER));
+            if (!allowed) {
+                reason = "advertising-protected-output";
+                return false;
+            }
+            // Exact identity and amount are checked by the advertising state transition.
+            continue;
+        }
         if (!::IsStandard(txout.scriptPubKey, max_datacarrier_bytes, whichType)) {
+            if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND &&
+                i + 1 == tx.vout.size() && adscoin::IsTreasuryScript(txout.scriptPubKey) && txout.nValue > 0)
+                continue;
             // The shared-collateral template is intentionally nonstandard everywhere except in the
             // one shape the consensus creation rule can accept: the declared collateral output of a
             // shared registration. A template output in any other shape can never be spent, so
@@ -175,10 +195,23 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
     for (unsigned int i = 0; i < tx.vin.size(); i++)
     {
         const CTxOut& prev = mapInputs.AccessCoin(tx.vin[i].prevout).out;
+        const bool escrow = adscoin::AdEscrowCampaign(prev.scriptPubKey).has_value();
+        const bool bond = adscoin::AdNodeBondId(prev.scriptPubKey).has_value();
+        if (escrow || bond) {
+            if (!tx.IsSpecialTxVersion() || !tx.vin[i].scriptSig.empty() ||
+                !((escrow && !bond && (tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_REFUND)) ||
+                  (bond && !escrow && (tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH)))) return false;
+            continue;
+        }
 
         std::vector<std::vector<unsigned char> > vSolutions;
         TxoutType whichType = Solver(prev.scriptPubKey, vSolutions);
         if (whichType == TxoutType::NONSTANDARD) {
+            if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND &&
+                tx.vin[i].scriptSig.empty() && adscoin::IsTreasuryScript(prev.scriptPubKey))
+                continue;
             // A ProDisTx spends the (nonstandard) shared-collateral template with an empty
             // scriptSig; consensus pins everything else about the spend, and 7 bytes of
             // OP_DROP/OP_TRUE carry no script-evaluation DoS surface

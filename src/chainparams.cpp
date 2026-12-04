@@ -208,6 +208,17 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
 {
     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
 
+    if (args.IsArgSet("-treasuryactivation")) {
+        const auto value = args.GetArg("-treasuryactivation", "");
+        const auto fields = SplitString(value, ':');
+        int32_t governance, spending;
+        if (fields.size() != 2 || !ParseInt32(fields[0], &governance) ||
+            !ParseInt32(fields[1], &spending) || governance <= 0 ||
+            spending <= governance || spending == std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Invalid -treasuryactivation: expected positive governance:spending heights in ascending order");
+        }
+        options.treasury_activation = std::make_pair(governance, spending);
+    }
     ReadRegTestActivationArgs(args, options);
     ReadRegTestDIP3Args(args, options);
     ReadRegTestBudgetArgs(args, options);
@@ -335,6 +346,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
 {
     SetupChainParamsBaseOptions(argsman);
 
+    argsman.AddArg("-treasuryactivation=<governance>:<spending>", "Enable experimental treasury governance and spending at specified heights (regtest-only; use a fresh datadir and identical settings on every node)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-budgetparams=<masternode>:<budget>:<superblock>", "Override masternode, budget and superblock start heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-dip3params=<activation>:<enforcement>", "Override DIP3 activation and enforcement heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-highsubsidyblocks=<n>", "The number of blocks with a higher than normal subsidy to mine at the start of a chain. Block after that height will have fixed subsidy base. (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

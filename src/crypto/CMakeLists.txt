@@ -22,6 +22,7 @@ set(crypto_base_sources
   ../support/cleanse.cpp
 )
 add_library(bitcoin_crypto STATIC EXCLUDE_FROM_ALL ${crypto_base_sources})
+target_sources(bitcoin_crypto PRIVATE ed25519_verify.cpp)
 
 target_link_libraries(bitcoin_crypto
   PRIVATE

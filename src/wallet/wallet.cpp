@@ -6,6 +6,10 @@
 
 #include <common/args.h>
 #include <wallet/wallet.h>
+#ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+#include <openssl/evp.h>
+#endif
+#include <hash.h>
 
 #if defined(HAVE_CONFIG_H)
 #include <config/bitcoin-config.h>
@@ -2595,6 +2599,54 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
         }
     }
     return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
+}
+
+bool CWallet::GetAdDisputeEncryptionKey(const uint256& slot, std::array<uint8_t, 32>& pub,
+    CKeyingMaterial& secret, bool create)
+{
+    AssertLockHeld(cs_wallet);
+    secret.clear();
+#ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+    if (slot.IsNull() || !IsCrypted() || IsLocked() || vMasterKey.empty() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+    WalletBatch batch(GetDatabase());
+    std::pair<std::array<uint8_t, 32>, std::vector<unsigned char>> record;
+    bool exists{false};
+    if (!batch.ReadAdDisputeEncryptionKey(slot, record, exists)) return false;
+    CKeyingMaterial candidate;
+    if (exists) {
+        HashWriter iv;
+        iv << std::string_view{"AdsCoin/Dispute/WalletKey/v1"} << slot << record.first;
+        if (!DecryptSecret(vMasterKey, record.second, iv.GetHash(), candidate) ||
+            candidate.size() != 32) return false;
+    } else {
+        if (!create) return false;
+        candidate.resize(32);
+        GetStrongRandBytes(candidate);
+    }
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{
+        EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, candidate.data(), candidate.size()),
+        EVP_PKEY_free};
+    std::array<uint8_t, 32> actual{};
+    size_t length = actual.size();
+    if (!key || EVP_PKEY_get_raw_public_key(key.get(), actual.data(), &length) != 1 ||
+        length != actual.size()) return false;
+    if (exists) {
+        if (record.first != actual) return false;
+    } else {
+        record.first = actual;
+        HashWriter iv;
+        iv << std::string_view{"AdsCoin/Dispute/WalletKey/v1"} << slot << record.first;
+        if (!EncryptSecret(vMasterKey, candidate, iv.GetHash(), record.second) ||
+            !batch.WriteAdDisputeEncryptionKey(slot, record)) return false;
+    }
+    pub = actual;
+    secret = std::move(candidate);
+    return true;
+#else
+    (void)slot; (void)pub; (void)create;
+    return false;
+#endif
 }
 
 bool CWallet::SignSpecialTxPayload(const uint256& hash, const CKeyID& keyid, std::vector<unsigned char>& vchSig) const

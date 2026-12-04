@@ -2,7 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <adscoin/ad_consensus_policy.h>
 #include <evo/specialtxman.h>
+#include <adscoin/treasury_payload.h>
+#include <adscoin/treasury_block.h>
 
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
@@ -304,6 +307,93 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
 
     try {
         switch (tx.nType) {
+        case TRANSACTION_ADSCOIN_AD_CAMPAIGN:
+        case TRANSACTION_ADSCOIN_AD_SETTLEMENT:
+        case TRANSACTION_ADSCOIN_AD_REFUND:
+        case TRANSACTION_ADSCOIN_AD_DISPUTE:
+        case TRANSACTION_ADSCOIN_AD_RESOLUTION:
+        case TRANSACTION_ADSCOIN_AD_NODE_REGISTER:
+        case TRANSACTION_ADSCOIN_AD_NODE_UPDATE:
+        case TRANSACTION_ADSCOIN_AD_NODE_EXIT:
+        case TRANSACTION_ADSCOIN_AD_NODE_SLASH:
+        case TRANSACTION_ADSCOIN_AD_AWARD:
+        case TRANSACTION_ADSCOIN_AD_NODE_RETIRE: {
+            // Block prepass checks shape; standalone admission and mining
+            // validate against confirmed advertising state without DB writes.
+            if (!pindexPrev || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{pindexPrev->nHeight}+1, m_consensus_params))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-context");
+            bool valid = false;
+            switch (tx.nType) {
+            case TRANSACTION_ADSCOIN_AD_CAMPAIGN: valid = bool(adscoin::DecodeAdCampaignRegistration(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_SETTLEMENT: valid = bool(adscoin::DecodeAdSettlement(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_REFUND: valid = bool(adscoin::DecodeAdRefund(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_DISPUTE: valid = bool(adscoin::DecodeAdDisputePayload<adscoin::AdDispute>(tx, tx.nType)); break;
+            case TRANSACTION_ADSCOIN_AD_RESOLUTION: valid = bool(adscoin::DecodeAdDisputePayload<adscoin::AdDisputeResolution>(tx, tx.nType)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_REGISTER: valid = bool(adscoin::DecodeAdNodeRegistration(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_UPDATE: valid = bool(adscoin::DecodeAdNodeUpdate(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_EXIT: valid = bool(adscoin::DecodeAdNodeExit(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_SLASH: valid = bool(adscoin::DecodeAdNodeSlash(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_AWARD: valid = bool(adscoin::DecodeAdAward(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_RETIRE: valid = bool(adscoin::DecodeAdNodeRetire(tx)); break;
+            default: break;
+            }
+            if (!valid) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-payload");
+            if (!chain) {
+                try {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(m_consensus_params, *pindexPrev);
+                    adscoin::AdChainState db{m_evodb, m_consensus_params.hashGenesisBlock};
+                    if (!policy || !db.IsAtTip(pindexPrev->GetBlockHash()))
+                        return state.Error("Advertising confirmed state unavailable");
+                    for (const auto& in : tx.vin)
+                        if (view.AccessCoin(in.prevout).IsSpent())
+                            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-unconfirmed-input");
+                    auto candidate = db.Begin(*pindexPrev);
+                    if (!adscoin::ProcessAdTransaction(*candidate, tx, view,
+                            m_consensus_params.hashGenesisBlock, *policy))
+                        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-state");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
+            return true;
+        }
+        case TRANSACTION_ADSCOIN_TREASURY_SPEND:
+            // Block prepass validates shape; the ordered UTXO path validates authorization.
+            if (!pindexPrev ||
+                !adscoin::TreasurySpendActiveAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
+                tx.IsCoinBase() || !adscoin::DecodeTreasuryAuthorization(tx))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-spend-payload-or-height");
+            if (chain) return true;
+            [[fallthrough]];
+        case TRANSACTION_ADSCOIN_TREASURY_PROPOSAL:
+        case TRANSACTION_ADSCOIN_TREASURY_VOTE:
+            // Block-ordered state validation is performed by Chainstate.
+            // Mempool/template policy requires a confirmed proposal for votes.
+            if (tx.nType != TRANSACTION_ADSCOIN_TREASURY_SPEND && (!pindexPrev ||
+                !adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
+                tx.IsCoinBase() || adscoin::HasTreasuryOutput(tx)))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-disabled");
+            if (adscoin::IsTreasuryGovernance(tx) && (tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL
+                    ? !adscoin::DecodeTreasuryProposal(tx)
+                    : !adscoin::DecodeTreasuryVote(tx)))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
+            if (!chain) {
+                // No DB initialization or writes during admission. Governance
+                // relay starts only after the activation block has connected.
+                try {
+                    adscoin::TreasuryDb db{m_evodb};
+                    if (!db.IsAtTip(pindexPrev->GetBlockHash()))
+                        return state.Error("Treasury parent state unavailable");
+                    adscoin::TreasuryBlockContext context{db, *pindexPrev,
+                        m_consensus_params.hashGenesisBlock, m_dmnman, m_qblockman};
+                    if (!context.Process(tx, view))
+                        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-state");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
+            return true;
         case TRANSACTION_PROVIDER_REGISTER:
             return CheckProRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SERVICE:

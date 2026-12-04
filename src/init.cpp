@@ -140,6 +140,7 @@
 #include <netfulfilledman.h>
 #include <spork.h>
 #include <stats/client.h>
+#include <adscoin/ad_delivery_service.h>
 
 #ifdef ENABLE_WALLET
 #include <coinjoin/client.h>
@@ -676,6 +677,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-asmap=<file>", strprintf("Specify asn mapping used for bucketing of the peers (default: %s). Relative paths will be prefixed by the net-specific datadir location.", DEFAULT_ASMAP_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addnode=<ip>", strprintf("Add a node to connect to and attempt to keep the connection open (see the addnode RPC help for more info). This option can be specified multiple times to add multiple nodes; connections are limited to %u at a time and are counted separately from the -maxconnections limit.", MAX_ADDNODE_CONNECTIONS), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only raw 32-byte Ed25519 seed file for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverypublickey=<hex>", "Known Ed25519 delivery public key for automatic assignment; repeatable, authenticated against registered service commitments", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverynode=<hex>", "Registered advertising delivery node ID for automatic confirmed-award creative prefetch", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-allowprivatenet", strprintf("Allow RFC1918 addresses to be relayed and connected to (default: %u)", DEFAULT_ALLOWPRIVATENET), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-bantime=<n>", strprintf("Default duration (in seconds) of manually configured bans (default: %u)", DEFAULT_MISBEHAVING_BANTIME), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-bind=<addr>[:<port>][=onion]", strprintf("Bind to given address and always listen on it (default: 0.0.0.0). Use [host]:port notation for IPv6. Append =onion to tag any incoming connections to that address and port as incoming Tor connections (default: 127.0.0.1:%u=onion, testnet: 127.0.0.1:%u=onion, devnet: 127.0.0.1:%u=onion, regtest: 127.0.0.1:%u=onion). "
@@ -1224,6 +1228,11 @@ bool AppInitBasicSetup(const ArgsManager& args, std::atomic<int>& exit_status)
 bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
+    // Allow isolated regression testing of the native consensus implementation.
+    // Public and named development networks remain unavailable until their
+    // activation, interoperability and release verification is complete.
+    if (chainparams.GetChainType() != ChainType::REGTEST)
+        return InitError(Untranslated("AdsCoin development build: only regtest startup is enabled"));
     // ********************************************************* Step 2: parameter interactions
 
     // also see: InitParameterInteraction()
@@ -1386,6 +1395,16 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     nBytesPerSigOp = args.GetIntArg("-bytespersigop", nBytesPerSigOp);
 
+    if (args.IsArgSet("-addeliverykeyfile")) {
+#ifndef ADSCOIN_NATIVE_DELIVERY_SIGNER
+        return InitError(Untranslated("Automatic advertising delivery signing requires a build with OpenSSL Ed25519 support."));
+#else
+        const auto delivery = args.GetArg("-addeliverynode", "");
+        if (delivery.size() != 64 || !IsHex(delivery) || uint256S(delivery).IsNull() ||
+            args.GetArg("-addeliverykeyfile", "").empty())
+            return InitError(Untranslated("Automatic delivery signing requires a valid delivery node ID and key file."));
+#endif
+    }
     if (!g_wallet_init_interface.ParameterInteraction()) return false;
 
     // Option to startup with mocktime set (used for regression testing):
@@ -1764,17 +1783,24 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     assert(!node.mn_sync);
     node.mn_sync = std::make_unique<CMasternodeSync>(std::make_unique<NodeSyncNotifierImpl>(*node.connman, *node.netfulfilledman));
 
-    const std::string spork_address{args.GetArg("-sporkaddr", chainparams.SporkAddress())};
-    if (args.GetArgs("-sporkaddr").size() > 1) {
-        InitWarning(strprintf(_("More than one spork address is provided. Using %s."), spork_address));
-    }
-    if (!node.sporkman->SetSporkAddress(spork_address)) {
-        return InitError(_("Invalid spork address specified with -sporkaddr"));
-    }
-
-    if (args.IsArgSet("-sporkkey")) { // spork priv key
-        if (!node.sporkman->SetPrivKey(args.GetArg("-sporkkey", ""))) {
-            return InitError(_("Unable to sign spork message, wrong key?"));
+    if (chainparams.GetChainType() == ChainType::MAIN || chainparams.GetChainType() == ChainType::TESTNET) {
+        if (args.IsArgSet("-sporkaddr") || args.IsArgSet("-sporkkey")) {
+            return InitError(Untranslated("AdsCoin public networks do not accept spork authorities"));
+        }
+    } else {
+        const std::string spork_address{args.GetArg("-sporkaddr", chainparams.SporkAddress())};
+        if (args.GetArgs("-sporkaddr").size() > 1) {
+            InitWarning(strprintf(_("More than one spork address is provided. Using %s."), spork_address));
+        }
+        if (!spork_address.empty() && !node.sporkman->SetSporkAddress(spork_address)) {
+            return InitError(_("Invalid spork address specified with -sporkaddr"));
+        }
+    
+        if (args.IsArgSet("-sporkkey")) { // spork priv key
+            if (spork_address.empty()) return InitError(Untranslated("A private-network spork key requires an explicit spork address"));
+            if (!node.sporkman->SetPrivKey(args.GetArg("-sporkkey", ""))) {
+                return InitError(_("Unable to sign spork message, wrong key?"));
+            }
         }
     }
 
@@ -2893,6 +2919,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }, DUMP_BANS_INTERVAL);
 
     if (node.peerman) node.peerman->StartScheduledTasks(*node.scheduler);
+    if (args.IsArgSet("-addeliverynode")) {
+        node.scheduler->scheduleEvery([&node] {
+            adscoin::ReplayAdvertisingDeliverySessions(node);
+        }, std::chrono::seconds{10});
+    }
 
 #if HAVE_SYSTEM
     StartupNotify(args);

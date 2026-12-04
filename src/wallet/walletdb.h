@@ -13,6 +13,8 @@
 
 #include <stdint.h>
 #include <map>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -240,6 +242,586 @@ public:
 
     //! Generic per-wallet key/value records used by Dash Platform
     //! integration (flow state, identity metadata). Opaque to the wallet.
+    // Durable write-once authorization journal. Never overwrite or prune
+    // an assignment merely because the active chain tip changed.
+    bool ReserveAdVerifierDecision(const uint256& slot, const uint256& commitment)
+    {
+        if (slot.IsNull() || commitment.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        uint256 previous;
+        if (m_batch->Read(key, previous)) return previous == commitment;
+        if (m_batch->Exists(key)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, commitment, false)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    bool ReadAdDisputeEncryptionKey(const uint256& slot,
+        std::pair<std::array<uint8_t, 32>, std::vector<unsigned char>>& record, bool& exists)
+    {
+        const auto key = std::make_pair(std::string{"addisputekeyv1"}, slot);
+        exists = m_batch->Exists(key);
+        return !exists || (m_batch->Read(key, record) && record.second.size() == 48);
+    }
+
+    bool WriteAdDisputeEncryptionKey(const uint256& slot,
+        const std::pair<std::array<uint8_t, 32>, std::vector<unsigned char>>& record)
+    {
+        if (slot.IsNull() || record.second.size() != 48 || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"addisputekeyv1"}, slot);
+        if (m_batch->Exists(key) || !TxnBegin()) return false;
+        if (!WriteIC(key, record, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
+    bool ReadAdVerifierDecision(const uint256& slot, uint256& decision)
+    {
+        const auto key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        decision.SetNull();
+        if (!m_batch->Exists(key)) return true;
+        return m_batch->Read(key, decision) && !decision.IsNull();
+    }
+
+    // Commit the round transition and irreversible final decision together.
+    template <typename State, typename Transition>
+    bool FinalizeAdPoADRound(const uint256& slot, const uint256& commitment, Transition&& transition)
+    {
+        if (slot.IsNull() || commitment.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        const auto decision_key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        State state;
+        const bool exists = m_batch->Exists(key);
+        if (exists && (!m_batch->Read(key, state) || !state.ValidShape())) return false;
+        uint256 previous;
+        if (!ReadAdVerifierDecision(slot, previous) ||
+            (!previous.IsNull() && previous != commitment)) return false;
+        if (!transition(state) || !state.ValidShape() || !TxnBegin()) return false;
+        if (!WriteIC(key, state, exists) ||
+            (previous.IsNull() && !WriteIC(decision_key, commitment, false))) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    template <typename State>
+    bool ReadAdPoADRound(const uint256& slot, State& state)
+    {
+        if (slot.IsNull()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        state = State{};
+        return !m_batch->Exists(key) || (m_batch->Read(key, state) && state.ValidShape());
+    }
+
+    // Round state is updated atomically under cs_wallet. A missing record
+    // is distinguishable from an unreadable existing record.
+    template <typename State, typename Transition>
+    bool UpdateAdPoADRound(const uint256& slot, Transition&& transition)
+    {
+        if (slot.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        State state;
+        const bool exists = m_batch->Exists(key);
+        if (exists && (!m_batch->Read(key, state) || !state.ValidShape())) return false;
+        if (!transition(state) || !state.ValidShape()) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, state, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    // Call under cs_wallet. The lifetime reservation is keyed by genesis,
+    // not the wallet filename, and moves with the wallet database.
+    bool HasAdSettlementBudget(const uint256& genesis)
+    {
+        return m_batch->Exists(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis));
+    }
+
+    bool ReadAdSettlementBudget(const uint256& genesis, int64_t& total)
+    {
+        return m_batch->Read(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis), total);
+    }
+
+    bool WriteAdSettlementBudget(const uint256& genesis, int64_t total)
+    {
+        if (genesis.IsNull() || total < 0 || HasActiveTxn()) return false;
+        int64_t previous{0};
+        const bool exists = HasAdSettlementBudget(genesis);
+        if (exists && (!ReadAdSettlementBudget(genesis, previous) || previous < 0 ||
+            total < previous)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis), total, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    // Independent lifetime budget for third-party verifier penalties.
+    // Call under cs_wallet; never decrease the durable reservation total.
+    bool HasAdPenaltyBudget(const uint256& genesis)
+    {
+        return m_batch->Exists(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis));
+    }
+
+    bool ReadAdPenaltyBudget(const uint256& genesis, int64_t& total)
+    {
+        return m_batch->Read(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis), total);
+    }
+
+    bool WriteAdPenaltyBudget(const uint256& genesis, int64_t total)
+    {
+        if (genesis.IsNull() || total < 0 || HasActiveTxn()) return false;
+        int64_t previous{0};
+        const bool exists = HasAdPenaltyBudget(genesis);
+        if (exists && (!ReadAdPenaltyBudget(genesis, previous) || previous < 0 ||
+            total < previous)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis), total, exists)) {
+            TxnAbort();
+            return false;
+        }
+        if (!TxnCommit()) return false;
+        return true;
+    }
+
+    // Atomically record a reservation by exact signed transaction ID and
+    // advance the independent lifetime budget. Replays of the same signed
+    // transaction do not consume a second allowance. Call under cs_wallet.
+    bool HasAdTransactionFeeReceipt(const uint256& genesis, const uint256& txid,
+        bool penalty, int64_t fee)
+    {
+        int64_t saved{0};
+        return fee > 0 && m_batch->Read(std::make_pair(std::string{penalty ?
+            "adpenaltyfeev1" : "adsettlementfeev1"}, std::make_pair(genesis, txid)), saved) &&
+            saved == fee;
+    }
+
+    struct AdBidExposureEntry {
+        uint256 opportunity;
+        uint256 award;
+        int64_t price{0};
+        uint32_t release_height{0};
+        SERIALIZE_METHODS(AdBidExposureEntry, obj) {
+            READWRITE(obj.opportunity, obj.award, obj.price, obj.release_height);
+        }
+    };
+    // The original cumulative budget remains the default. Recycling is an
+    // explicit, durable mode: legacy charges without a journal stay charged.
+    bool ReconcileAdBidExposure(const uint256& genesis, const uint256& campaign,
+        uint32_t height, const std::function<bool(const uint256&)>& awarded)
+    {
+        const auto scope = std::make_pair(genesis, campaign);
+        const auto journal = std::make_pair(std::string{"adbidpendingv2"}, scope);
+        const auto budget = std::make_pair(std::string{"adbidexposurev1"}, scope);
+        if (!m_batch->Exists(journal)) return true;
+        std::vector<AdBidExposureEntry> entries;
+        int64_t total{0};
+        if (HasActiveTxn() || !m_batch->Read(journal, entries) || entries.size() > 4096 ||
+            !m_batch->Read(budget, total) || total < 0) return false;
+        int64_t remaining = total;
+        std::vector<AdBidExposureEntry> keep;
+        std::set<uint256> seen;
+        for (const auto& entry : entries) {
+            if (entry.opportunity.IsNull() || entry.award.IsNull() ||
+                !entry.release_height || entry.price <= 0 || entry.price > remaining ||
+                !seen.insert(entry.opportunity).second) return false;
+            remaining -= entry.price;
+            if (height < entry.release_height) keep.push_back(entry);
+            else if (!awarded(entry.award)) total -= entry.price;
+        }
+        if (keep.size() == entries.size()) return true;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(journal, keep, true) || !WriteIC(budget, total, true)) {
+            TxnAbort(); return false;
+        }
+        return TxnCommit();
+    }
+
+    // Persist the publisher's latest signed request before releasing it.
+    // Caller holds cs_wallet and validates consensus expiry before replacing.
+    bool ReadAdRequestJournal(const uint256& genesis, const uint256& opportunity,
+        std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        if (genesis.IsNull() || opportunity.IsNull()) return false;
+        const auto key = std::make_pair(std::string{"adrequestjournalv1"},
+            std::make_pair(genesis, opportunity));
+        if (!m_batch->Exists(key)) return true;
+        return m_batch->Read(key, payload) && !payload.empty() && payload.size() <= 2048;
+    }
+    // Enumerate only the selected chain's journal prefix. The cursor token
+    // is the last raw serialized opportunity key, not a numeric offset.
+    bool ListAdRequestJournal(const uint256& genesis, const uint256& after,
+        size_t limit, std::vector<std::pair<uint256, std::vector<uint8_t>>>& records,
+        bool& more)
+    {
+        records.clear();
+        more = false;
+        if (genesis.IsNull() || !limit || limit > 256) return false;
+        DataStream prefix{};
+        prefix << std::string{"adrequestjournalv1"} << genesis;
+        auto cursor = m_batch->GetNewPrefixCursor(prefix);
+        if (!cursor) return false;
+        try {
+            while (true) {
+                DataStream key{}, value{};
+                const auto status = cursor->Next(key, value);
+                if (status == DatabaseCursor::Status::DONE) return true;
+                if (status != DatabaseCursor::Status::MORE) return false;
+                std::string type;
+                uint256 chain, id;
+                key >> type >> chain >> id;
+                if (!key.empty() || type != "adrequestjournalv1" || chain != genesis || id.IsNull())
+                    return false;
+                if (!after.IsNull() && !std::lexicographical_compare(after.begin(), after.end(), id.begin(), id.end()))
+                    continue;
+                if (records.size() == limit) { more = true; return true; }
+                const auto size = ReadCompactSize(value);
+                if (!size || size > 2048 || size != value.size()) return false;
+                std::vector<uint8_t> payload(static_cast<size_t>(size));
+                value.read(Span<std::byte>{reinterpret_cast<std::byte*>(payload.data()), payload.size()});
+                records.emplace_back(id, std::move(payload));
+            }
+        } catch (const std::exception&) { return false; }
+    }
+    // Durable, unsigned failover suggestions. These are not authorizations.
+    bool ReadAdFailoverSuggestion(const uint256& genesis, const uint256& award,
+        std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        const auto key = std::make_pair(std::string{"adfailoversuggestionv1"}, std::make_pair(genesis, award));
+        return !m_batch->Exists(key) || (m_batch->Read(key, payload) && payload.size() == 64);
+    }
+    bool WriteAdFailoverSuggestion(const uint256& genesis, const uint256& award,
+        const std::vector<uint8_t>& payload)
+    {
+        if (genesis.IsNull() || award.IsNull() || payload.size() != 64 || HasActiveTxn()) return false;
+        std::vector<uint8_t> previous;
+        if (!ReadAdFailoverSuggestion(genesis, award, previous)) return false;
+        if (previous == payload) return true;
+        return WriteIC(std::make_pair(std::string{"adfailoversuggestionv1"}, std::make_pair(genesis, award)),
+            payload, !previous.empty());
+    }
+    bool WriteAdRequestJournal(const uint256& genesis, const uint256& opportunity,
+        const std::vector<uint8_t>& expected, const std::vector<uint8_t>& payload)
+    {
+        if (payload.empty() || payload.size() > 2048 || HasActiveTxn()) return false;
+        std::vector<uint8_t> current;
+        if (!ReadAdRequestJournal(genesis, opportunity, current) || current != expected) return false;
+        if (current == payload) return true;
+        const auto key = std::make_pair(std::string{"adrequestjournalv1"},
+            std::make_pair(genesis, opportunity));
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, payload, !current.empty())) {
+            TxnAbort(); return false;
+        }
+        return TxnCommit();
+    }
+
+    // Read the exact previous decision before recomputing a competitive
+    // bid on retry. Corrupt records must not be interpreted as missing.
+    bool ReadAdBidDecision(const uint256& genesis, const uint256& campaign,
+        const uint256& opportunity, std::optional<std::pair<uint256, int64_t>>& decision)
+    {
+        decision.reset();
+        const auto key = std::make_pair(std::string{"adbiddecisionv1"},
+            std::make_pair(genesis, std::make_pair(campaign, opportunity)));
+        if (!m_batch->Exists(key)) return true;
+        std::pair<uint256, int64_t> saved;
+        if (!m_batch->Read(key, saved) || saved.first.IsNull() || saved.second <= 0) return false;
+        decision = saved;
+        return true;
+    }
+
+    // Bid authorization remains immutable even after its exposure is released.
+    bool ReserveAdBidExposure(const uint256& genesis, const uint256& campaign,
+        const uint256& opportunity, const uint256& digest, int64_t price, int64_t limit,
+        bool recycle = false, const uint256& award = uint256{}, uint32_t release_height = 0)
+    {
+        if (genesis.IsNull() || campaign.IsNull() || opportunity.IsNull() ||
+            digest.IsNull() || price <= 0 || limit <= 0 || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adbiddecisionv1"},
+            std::make_pair(genesis, std::make_pair(campaign, opportunity)));
+        const auto budget = std::make_pair(std::string{"adbidexposurev1"}, std::make_pair(genesis, campaign));
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit) return false;
+        const auto journal = std::make_pair(std::string{"adbidpendingv2"}, std::make_pair(genesis, campaign));
+        const bool tracked = m_batch->Exists(journal);
+        if (tracked && !recycle) return false; // never reinterpret a recycled ledger as lifetime
+        std::vector<AdBidExposureEntry> entries;
+        if (tracked && (!m_batch->Read(journal, entries) || entries.size() > 4096)) return false;
+        if (recycle && (award.IsNull() || !release_height)) return false;
+        if (m_batch->Exists(key)) {
+            std::pair<uint256, int64_t> saved;
+            if (!exists || !m_batch->Read(key, saved) || saved.first != digest ||
+                saved.second != price || price > total) return false;
+            if (!recycle) return true;
+            // A released or legacy decision must not be silently reactivated.
+            for (const auto& entry : entries)
+                if (entry.opportunity == opportunity)
+                    return entry.price == price && entry.award == award;
+            return false;
+        }
+        if (recycle) {
+            if (entries.size() >= 4096) return false;
+            entries.push_back({opportunity, award, price, release_height});
+        }
+        if (price > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(digest, price), false) ||
+            !WriteIC(budget, total + price, exists) ||
+            (recycle && !WriteIC(journal, entries, tracked))) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    // One local authorization per opportunity, role and signer. Persist
+    // before releasing any signature, including across wallet restarts.
+    bool RecordAdAwardDecision(const uint256& genesis, const uint256& opportunity,
+        const uint160& signer, uint8_t role, const uint256& commitment)
+    {
+        if (genesis.IsNull() || opportunity.IsNull() || signer.IsNull() ||
+            commitment.IsNull() || (role != 1 && role != 2) || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adawarddecisionv1"},
+            std::make_pair(genesis, std::make_pair(opportunity, std::make_pair(signer, role))));
+        if (m_batch->Exists(key)) {
+            uint256 saved;
+            return m_batch->Read(key, saved) && saved == commitment;
+        }
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, commitment, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
+    // Persist the exact signed delegation before relay; retries must reuse
+    // the same anchor and time window rather than sign competing replacements.
+    bool ReadAdDelegationDecision(const uint256& genesis, const uint256& award,
+        const uint160& signer, uint8_t role, std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        const auto key = std::make_pair(std::string{"addelegationdecisionv1"},
+            std::make_pair(genesis, std::make_pair(award, std::make_pair(signer, role))));
+        return !m_batch->Exists(key) || (m_batch->Read(key, payload) && !payload.empty() && payload.size() <= 512);
+    }
+    bool RecordAdDelegationDecision(const uint256& genesis, const uint256& award,
+        const uint160& signer, uint8_t role, const std::vector<uint8_t>& payload)
+    {
+        if (genesis.IsNull() || award.IsNull() || signer.IsNull() ||
+            (role != 1 && role != 2) || payload.empty() || payload.size() > 512 || HasActiveTxn()) return false;
+        std::vector<uint8_t> saved;
+        if (!ReadAdDelegationDecision(genesis, award, signer, role, saved)) return false;
+        if (!saved.empty()) return saved == payload;
+        const auto key = std::make_pair(std::string{"addelegationdecisionv1"},
+            std::make_pair(genesis, std::make_pair(award, std::make_pair(signer, role))));
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, payload, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
+    // Award funding is independent of settlement and penalty budgets.
+    // A saved transaction is immutable for the opportunity; no replacement
+    // can silently reserve additional fees after a crash.
+    bool HasFundedAdAward(const uint256& genesis, const uint256& opportunity) {
+        return m_batch->Exists(std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity)));
+    }
+    bool ReadFundedAdAward(const uint256& genesis, const uint256& opportunity,
+        std::pair<int64_t, CMutableTransaction>& saved) {
+        return m_batch->Read(std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity)), saved);
+    }
+    bool ReserveAdAwardFee(const uint256& genesis, const uint256& opportunity,
+        const CTransaction& tx, int64_t fee, int64_t limit) {
+        if (genesis.IsNull() || opportunity.IsNull() || fee <= 0 || limit <= 0 ||
+            HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity));
+        const auto budget = std::make_pair(std::string{"adawardbudgetv1"}, genesis);
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit || fee > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    bool HasFundedAdResolution(const uint256& genesis, const uint256& opportunity) {
+        return m_batch->Exists(std::make_pair(std::string{"adresolutionsignedv1"}, std::make_pair(genesis, opportunity)));
+    }
+    bool ReadFundedAdResolution(const uint256& genesis, const uint256& opportunity,
+        std::pair<int64_t, CMutableTransaction>& saved) {
+        return m_batch->Read(std::make_pair(std::string{"adresolutionsignedv1"}, std::make_pair(genesis, opportunity)), saved);
+    }
+    bool ReserveAdResolutionFee(const uint256& genesis, const uint256& opportunity,
+        const CTransaction& tx, int64_t fee, int64_t limit) {
+        if (genesis.IsNull() || opportunity.IsNull() || fee <= 0 || limit <= 0 ||
+            HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adresolutionsignedv1"}, std::make_pair(genesis, opportunity));
+        const auto budget = std::make_pair(std::string{"adresolutionbudgetv1"}, genesis);
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit || fee > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    // Delegations share the existing advertiser award fee budget.
+    bool HasFundedAdDelegation(const uint256& genesis, const uint256& opportunity) {
+        return m_batch->Exists(std::make_pair(std::string{"addelegationfundedv1"}, std::make_pair(genesis, opportunity)));
+    }
+    bool ReadFundedAdDelegation(const uint256& genesis, const uint256& opportunity,
+        std::pair<int64_t, CMutableTransaction>& saved) {
+        return m_batch->Read(std::make_pair(std::string{"addelegationfundedv1"}, std::make_pair(genesis, opportunity)), saved);
+    }
+    bool ReserveAdDelegationFee(const uint256& genesis, const uint256& opportunity,
+        const CTransaction& tx, int64_t fee, int64_t limit) {
+        if (genesis.IsNull() || opportunity.IsNull() || fee <= 0 || limit <= 0 || fee > limit ||
+            tx.nType != TRANSACTION_ADSCOIN_AD_DELEGATION ||
+            HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"addelegationfundedv1"}, std::make_pair(genesis, opportunity));
+        const auto budget = std::make_pair(std::string{"adawardbudgetv1"}, genesis);
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit || fee > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    bool HasAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
+    {
+        return m_batch->Exists(std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work)));
+    }
+
+    // Remove only replay bytes. The lifetime budget and fee receipt must
+    // survive compaction, including subsequent retries of the same txid.
+    bool EraseAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
+    {
+        if (genesis.IsNull() || work.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work));
+        if (!m_batch->Exists(key)) return true;
+        if (!TxnBegin()) return false;
+        if (!EraseIC(key)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
+    bool ReadAdReservedTransaction(const uint256& genesis, const uint256& work,
+        bool penalty, std::pair<int64_t, CMutableTransaction>& saved)
+    {
+        return m_batch->Read(std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work)), saved);
+    }
+
+    bool ReserveAdTransactionFee(const uint256& genesis, const uint256& work,
+        const CTransaction& tx, bool penalty, int64_t fee, int64_t limit, int64_t& total)
+    {
+        const auto txid = tx.GetHash();
+        if (genesis.IsNull() || work.IsNull() || txid.IsNull() || fee <= 0 || limit <= 0 ||
+            total < 0 || HasActiveTxn()) return false;
+        const auto budget_key = std::make_pair(std::string{penalty ?
+            "adpenaltybudgetv1" : "adsettlementbudgetv1"}, genesis);
+        const auto receipt_key = std::make_pair(std::string{penalty ?
+            "adpenaltyfeev1" : "adsettlementfeev1"}, std::make_pair(genesis, txid));
+        int64_t stored{0};
+        if (!m_batch->Read(budget_key, stored) || stored < total || stored > limit)
+            return false;
+        const bool reserved = m_batch->Exists(receipt_key);
+        if (reserved) {
+            int64_t previous{0};
+            if (!m_batch->Read(receipt_key, previous) || previous != fee ||
+                previous > stored) return false;
+        } else if (fee > limit - stored) return false;
+        const auto signed_key = std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work));
+        if (!TxnBegin()) return false;
+        if ((!reserved && (!WriteIC(receipt_key, fee, false) ||
+                !WriteIC(budget_key, stored + fee, true))) ||
+            !WriteIC(signed_key, std::make_pair(fee, CMutableTransaction{tx}), true)) {
+            TxnAbort();
+            return false;
+        }
+        if (!TxnCommit()) return false;
+        total = reserved ? stored : stored + fee;
+        return true;
+    }
+
+    struct AdPenaltyHistoryRecord {
+        uint256 node;
+        uint256 evidence;
+        uint256 txid;
+        uint32_t confirmed_height{0};
+        uint32_t failures{0};
+        uint32_t delay{0};
+        uint32_t last_height{0};
+        SERIALIZE_METHODS(AdPenaltyHistoryRecord, obj) {
+            READWRITE(obj.node, obj.evidence, obj.txid, obj.confirmed_height,
+                obj.failures, obj.delay, obj.last_height);
+        }
+    };
+    struct AdPenaltyHistory {
+        uint8_t version{1};
+        std::vector<AdPenaltyHistoryRecord> records;
+        SERIALIZE_METHODS(AdPenaltyHistory, obj) {
+            READWRITE(obj.version, LIMITED_VECTOR(obj.records, 4096));
+        }
+    };
+    bool ReadAdPenaltyHistory(const uint256& genesis, AdPenaltyHistory& history)
+    {
+        const auto key = std::make_pair(std::string{"adpenaltyhistoryv1"}, genesis);
+        if (!m_batch->Exists(key)) { history = {}; return true; }
+        return m_batch->Read(key, history) && history.version == 1 && history.records.size() <= 4096;
+    }
+    bool WriteAdPenaltyHistory(const uint256& genesis, const AdPenaltyHistory& history)
+    {
+        if (genesis.IsNull() || history.version != 1 || history.records.size() > 4096 ||
+            HasActiveTxn()) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adpenaltyhistoryv1"}, genesis), history, true)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
 

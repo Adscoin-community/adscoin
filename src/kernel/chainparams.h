@@ -227,6 +227,7 @@ public:
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::unordered_map<Consensus::BuriedDeployment, int> activation_heights{};
         bool fastprune{false};
+        std::optional<std::pair<int, int>> treasury_activation{};
         std::optional<DIP3Parameters> dip3_parameters{};
         std::optional<BudgetParameters> budget_parameters{};
         //! Size and threshold overrides for LLMQ_TEST, LLMQ_TEST_INSTANTSEND and LLMQ_TEST_PLATFORM

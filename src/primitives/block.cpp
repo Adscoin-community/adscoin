@@ -6,16 +6,16 @@
 #include <primitives/block.h>
 
 #include <hash.h>
-#include <hash_x11.h>
+#include <adscoin/rinhash_header.h>
+#include <stdexcept>
 #include <streams.h>
 #include <tinyformat.h>
 
 uint256 CBlockHeader::GetHash() const
 {
-    std::vector<unsigned char> vch(80);
-    VectorWriter ss{vch, 0};
-    ss << *this;
-    return HashX11((const char *)vch.data(), (const char *)vch.data() + vch.size());
+    const auto hash = adscoin::ComputeRinHash(*this);
+    if (!hash) throw std::runtime_error("RinHash block header computation failed");
+    return *hash;
 }
 
 std::string CBlock::ToString() const

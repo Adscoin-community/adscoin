@@ -262,6 +262,9 @@ ChainLockSigner::BlockTxs::mapped_type ChainLockSigner::GetBlockTxs(const uint25
 
 llmq::RecoveredSigResult ChainLockSigner::HandleNewRecoveredSig(const llmq::CRecoveredSig& recoveredSig)
 {
+    if (recoveredSig.getLlmqType() != Params().GetConsensus().llmqTypeChainLocks) {
+        return std::monostate{};
+    }
     if (!m_chainlocks.IsEnabled()) {
         return std::monostate{};
     }

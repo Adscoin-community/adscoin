@@ -6,6 +6,10 @@
 #ifndef BITCOIN_NET_PROCESSING_H
 #define BITCOIN_NET_PROCESSING_H
 
+#include <map>
+#include <set>
+#include <array>
+#include <utility>
 #include <net.h>
 #include <validationinterface.h>
 
@@ -230,6 +234,43 @@ public:
 
     /** Relay transaction to all peers. */
     virtual void RelayTransaction(const uint256& txid) = 0;
+
+    virtual std::optional<std::map<uint256, std::array<uint8_t, 32>>> LiveAdvertisingDeliveryKeys() { return std::nullopt; }
+    virtual std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() { return {}; }
+    virtual std::set<uint256> ActiveAdvertisingDeliveryNodes() { return {}; }
+    virtual std::set<uint256> ActiveAdvertisingExchangeNodes() { return {}; }
+    virtual std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+        AdvertisingAssignmentLoad() { return {}; }
+    virtual bool PublishAdvertisingExchangeHeartbeat(DataStream&) { return false; }
+    virtual bool RequestAdvertisingCreative(const uint256& hash) { return false; }
+    // Submit a serialized signed advertising message through normal admission.
+    // Return nullopt on acceptance, otherwise a local diagnostic.
+    virtual std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) { return std::string{"Advertising unavailable"}; }
+
+    // Retrieve a currently valid unsigned local award proposal as wire bytes.
+    virtual std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) { return {}; }
+    virtual std::vector<std::vector<uint8_t>> ListAdvertisingEvidenceWork(const uint256& recipient, const std::optional<uint256>& after, size_t limit) { return {}; }
+    virtual std::vector<std::vector<uint8_t>> GetAdvertisingDelegations(const uint256& award) { return {}; }
+    virtual std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> ListAdvertisingDelegationWork(const uint160& key, const std::optional<std::pair<uint256, uint256>>& after, size_t limit) { return {}; }
+    virtual std::vector<std::vector<uint8_t>> GetAdvertisingEvidenceNotices(const uint256& award) { return {}; }
+    virtual std::vector<std::vector<uint8_t>> GetAdvertisingDisputeKeys(const uint256& award) { return {}; }
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) { return std::nullopt; }
+    virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingBidWork(const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms, int64_t price_cap, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListCompletedAdvertisingAwards(const uint160& key, const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
+    // Retrieve a currently valid certified PoAD settlement payload.
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256&, const std::optional<uint256>&, uint256&) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingPrepareCertificate(const std::vector<uint8_t>&, const uint256&, uint32_t) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingViewCertificate(const std::vector<uint8_t>& proposal_bytes, uint32_t round) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> NextAdvertisingPrepare(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocationByDeadline(const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingPoADPayloads(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::pair<std::pair<uint64_t, uint256>, std::vector<uint8_t>>>> ListAdvertisingPoADPayloadsByDeadline(const std::optional<std::pair<uint64_t, uint256>>& after, size_t limit) { return std::nullopt; }
 
     /** Relay recovered sigs to all interested peers */
     virtual void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;

@@ -517,6 +517,8 @@ static RPCHelpMan quorum_memberof()
 
 static UniValue quorum_sign_helper(const JSONRPCRequest& request, Consensus::LLMQType llmqType)
 {
+    if (llmqType == Consensus::LLMQType::ADSCOIN_TREASURY_25_76)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Treasury signatures require treasury transaction validation");
     const NodeContext& node = EnsureAnyNodeContext(request.context);
     if (!node.active_ctx) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Only available in masternode mode.");

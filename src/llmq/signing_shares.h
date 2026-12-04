@@ -508,6 +508,7 @@ public:
 
     void AsyncSign(CQuorumCPtr quorum, const uint256& id, const uint256& msgHash)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingSigns, !cs);
+    bool SubmitTreasuryCandidate(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingSigns, !cs);
     static bool IsQuorumSigningAllowed(const ChainstateManager& chainman);
     std::optional<CSigShare> CreateSigShare(const CQuorum& quorum, const uint256& id, const uint256& msgHash) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs);

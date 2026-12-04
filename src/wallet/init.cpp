@@ -1,3 +1,4 @@
+#include <util/strencodings.h>
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2022 The Bitcoin Core developers
 // Distributed under the MIT software license, see the accompanying
@@ -82,6 +83,31 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
         ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-wallet=<path>", "Specify wallet path to load at startup. Can be used multiple times to load multiple wallets. Path is to a directory containing wallet data and log files. If the path is not absolute, it is interpreted relative to <walletdir>. This only loads existing wallets and does not create new ones. For backwards compatibility this also accepts names of existing top-level data files in <walletdir>.", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-walletbackupsdir=<dir>", "Specify full path to directory for automatic wallet backups (must exist)", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidprofile=<campaign:terms:maxprice:budget>", "Repeatable automatic bid campaign profile; up to 64 unique campaigns per wallet signer", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidcampaign=<hex>", "Campaign authorized for automatic bidding using -adawardwallet and -adawardkey", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidterms=<hex>", "Serialized authenticated campaign terms for automatic bidding", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidmaxprice=<amt>", "Maximum price per automatic bid", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidrecycle", "Explicitly allow reuse of losing automatic bid exposure after the award epoch and history-depth confirmation window; existing untracked charges remain reserved", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidbudget=<amt>", "Lifetime cumulative automatic bid exposure limit, including unsuccessful bids", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardwallet=<name>", "Wallet explicitly authorized to automatically sign auction awards for -adawardkey", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardkey=<address>", "P2PKH signer address for automatic auction award authorization", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardmaxfee=<amt>", "Maximum miner fee for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardbudget=<amt>", "Lifetime miner fee budget for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardoutput=<amt>", "Ordinary self-payment output amount for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardrole=<role>", "Automatic award signer role: advertiser or exchange", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adverifierwallet=<name>", "Wallet authorized to automatically sign PoAD proposals for -adverifiernode", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adverifiernode=<hex>", "Registered advertising verifier node ID for automatic PoAD voting", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionwallet=<name>", "Wallet explicitly authorized to fund certified dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionaddress=<address>", "Spendable self-payment address for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionmaxfee=<amt>", "Maximum miner fee per automatic dispute resolution", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionbudget=<amt>", "Lifetime miner fee budget for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionoutput=<amt>", "Ordinary self-payment output amount for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltywallet=<name>", "Wallet explicitly authorized to fund automatic advertising verifier penalties", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltymaxfee=<amt>", "Maximum miner fee per automatic advertising penalty", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltybudget=<amt>", "Lifetime cumulative miner fee reservation limit for automatic advertising penalties; no automatic reset", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adsettlementwallet=<name>", "Wallet authorized to automatically settle its own advertising campaigns; requires -adsettlementmaxfee", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adsettlementbudget=<amt>", "Lifetime cumulative miner fee reservation limit for automatic advertising settlement on this network; required, no automatic reset", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adsettlementmaxfee=<amt>", "Maximum miner fee per automatic advertising settlement; zero disables automatic spending", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-walletbroadcast", strprintf("Make the wallet broadcast transactions (default: %u)", DEFAULT_WALLETBROADCAST), ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-walletdir=<dir>", "Specify directory to hold wallets (default: <datadir>/wallets if it exists, otherwise <datadir>)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
 #if HAVE_SYSTEM

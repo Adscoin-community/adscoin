@@ -98,6 +98,27 @@ struct BIP9Deployment {
  */
 struct Params {
     uint256 hashGenesisBlock;
+    // Reserved activation height; no network schedules treasury yet.
+    int adscoinTreasuryHeight{std::numeric_limits<int>::max()};
+    int adscoinTreasurySpendHeight{std::numeric_limits<int>::max()};
+
+    // Advertising remains disabled until all consensus rules are configured.
+    int adscoinAdvertisingHeight{std::numeric_limits<int>::max()};
+    uint32_t adscoinAdEpochBlocks{0};
+    uint32_t adscoinAdAnchorConfirmations{0};
+    uint32_t adscoinAdAwardLifetime{0};
+    uint32_t adscoinAdDisputeWindow{0};
+    uint32_t adscoinAdHistoryDepth{0};
+    uint32_t adscoinAdVerifierMinAge{0};
+    uint32_t adscoinAdChallengeBlocks{0};
+    uint16_t adscoinAdSlashBps{0};
+    uint32_t adscoinAdMaxEvents{0};
+    uint32_t adscoinAdMaxBids{0};
+    uint32_t adscoinAdMaxCampaignBlocks{0};
+    uint64_t adscoinAdMaxAuctionMs{0};
+    uint64_t adscoinAdMaxDeliveryMs{0};
+    uint64_t adscoinAdMaxClockSkewMs{0};
+    uint160 adscoinAdFeeKey;
     uint256 hashDevnetGenesisBlock;
     int nSubsidyHalvingInterval;
     /** Block height at which BIP16 becomes active */

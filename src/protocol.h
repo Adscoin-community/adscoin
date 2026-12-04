@@ -286,6 +286,7 @@ inline constexpr const char* QSIGSHARESINV{"qsigsinv"};
 inline constexpr const char* QGETSIGSHARES{"qgetsigs"};
 inline constexpr const char* QBSIGSHARES{"qbsigs"};
 inline constexpr const char* QSIGREC{"qsigrec"};
+inline constexpr const char* TREASURYREQ{"treasuryreq"};
 inline constexpr const char* QSIGSHARE{"qsigshare"};
 inline constexpr const char* QGETDATA{"qgetdata"};
 inline constexpr const char* QDATA{"qdata"};
@@ -298,6 +299,29 @@ inline constexpr const char* HEADERS2{"headers2"};
 inline constexpr const char* GETQUORUMROTATIONINFO{"getqrinfo"};
 inline constexpr const char* QUORUMROTATIONINFO{"qrinfo"};
 inline constexpr const char* PLATFORMBAN{"platformban"};
+inline constexpr const char* ADHELLO{"adhello"};
+inline constexpr const char* ADGETCREATIVE{"adgetcreativ"};
+inline constexpr const char* ADCREATIVE{"adcreative"};
+inline constexpr const char* ADCHUNKCAP{"adchunkcap"};
+inline constexpr const char* ADGETCHUNK{"adgetchunk"};
+inline constexpr const char* ADCHUNK{"adchunk"};
+inline constexpr const char* ADDELIVERYKEY{"addelivkey"};
+inline constexpr const char* ADDELIVERYBEAT{"addelivbeat"};
+inline constexpr const char* ADEXCHANGEBEAT{"adexchbeat"};
+inline constexpr const char* ADREQUEST{"adrequest"};
+inline constexpr const char* ADBID{"adbid"};
+inline constexpr const char* ADAWARD{"adaward"};
+inline constexpr const char* ADAWARDSIG{"adawardsig"};
+inline constexpr const char* ADPOADVIEW{"adpoadview"};
+inline constexpr const char* ADPOADPREP{"adpoadprep"};
+inline constexpr const char* ADPOADPROP{"adpoadprop"};
+inline constexpr const char* ADEQUIVOCATION{"adequivoc"};
+inline constexpr const char* ADPOADVOTE{"adpoadvote"};
+inline constexpr const char* ADDISPVOTE{"addispvote"};
+inline constexpr const char* ADDISPKEY{"addispkey"};
+inline constexpr const char* ADDISPEVID{"addispevid"};
+inline constexpr const char* ADDELEGATE{"addelegate"};
+inline constexpr const char* ADPOADCERT{"adpoadcert"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -366,6 +390,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::QGETSIGSHARES,
     NetMsgType::QBSIGSHARES,
     NetMsgType::QSIGREC,
+    NetMsgType::TREASURYREQ,
     NetMsgType::QSIGSHARE,
     NetMsgType::QGETDATA,
     NetMsgType::QDATA,
@@ -378,6 +403,29 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::ADHELLO,
+    NetMsgType::ADGETCREATIVE,
+    NetMsgType::ADCREATIVE,
+    NetMsgType::ADCHUNKCAP,
+    NetMsgType::ADGETCHUNK,
+    NetMsgType::ADCHUNK,
+    NetMsgType::ADDELIVERYKEY,
+    NetMsgType::ADDELIVERYBEAT,
+    NetMsgType::ADEXCHANGEBEAT,
+    NetMsgType::ADREQUEST,
+    NetMsgType::ADBID,
+    NetMsgType::ADAWARD,
+    NetMsgType::ADAWARDSIG,
+    NetMsgType::ADPOADCERT,
+    NetMsgType::ADPOADPREP,
+    NetMsgType::ADPOADVIEW,
+    NetMsgType::ADPOADPROP,
+    NetMsgType::ADPOADVOTE,
+    NetMsgType::ADDISPVOTE,
+    NetMsgType::ADDISPKEY,
+    NetMsgType::ADDISPEVID,
+    NetMsgType::ADDELEGATE,
+    NetMsgType::ADEQUIVOCATION,
 })};
 
 /* Whether the message type violates blocks-relay-only policy */

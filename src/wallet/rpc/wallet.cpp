@@ -1256,6 +1256,20 @@ RPCHelpMan sendtoaddress();
 RPCHelpMan sendmany();
 RPCHelpMan settxfee();
 RPCHelpMan fundrawtransaction();
+RPCHelpMan createadvertisingcampaign();
+RPCHelpMan createadvertisingawardtx();
+RPCHelpMan createadvertisingdispute();
+RPCHelpMan createadvertisingresolution();
+RPCHelpMan createadvertisingdelegationtx();
+RPCHelpMan createadvertisingnode();
+RPCHelpMan updateadvertisingnode();
+RPCHelpMan retireadvertisingnode();
+RPCHelpMan exitadvertisingnode();
+RPCHelpMan settleadvertising();
+RPCHelpMan slashadvertisingverifier();
+RPCHelpMan getadvertisingsettlementstatus();
+RPCHelpMan getadvertisingpenaltystatus();
+RPCHelpMan refundadvertisingcampaign();
 RPCHelpMan send();
 RPCHelpMan sendall();
 RPCHelpMan walletprocesspsbt();
@@ -1264,6 +1278,24 @@ RPCHelpMan signrawtransactionwithwallet();
 
 // signmessage
 RPCHelpMan signmessage();
+RPCHelpMan signadvertising();
+RPCHelpMan signadvertisingresolution();
+RPCHelpMan authorizeadvertisingdisputekey();
+RPCHelpMan decryptadvertisingdisputeevidence();
+RPCHelpMan listadvertisingdisputeevidence();
+RPCHelpMan publishadvertisingdisputeevidence();
+RPCHelpMan signadvertisingdelegation();
+RPCHelpMan getadvertisingfailoversuggestion();
+RPCHelpMan publishadvertisingdelegation();
+RPCHelpMan listadvertisingdelegations();
+RPCHelpMan getadvertisingresolutioncertificate();
+RPCHelpMan requestadvertising();
+RPCHelpMan getadvertisingrequest();
+RPCHelpMan recoveradvertisingrequest();
+RPCHelpMan listadvertisingrequests();
+RPCHelpMan signadvertisingpoad();
+RPCHelpMan prepareadvertisingpoad();
+RPCHelpMan changeadvertisingpoadview();
 
 // transactions
 RPCHelpMan listreceivedbyaddress();
@@ -1279,6 +1311,20 @@ Span<const CRPCCommand> GetWalletRPCCommands()
 {
     static const CRPCCommand commands[]{
         {"rawtransactions", &fundrawtransaction},
+        {"wallet", &createadvertisingcampaign},
+        {"wallet", &createadvertisingawardtx},
+        {"wallet", &createadvertisingdispute},
+        {"wallet", &createadvertisingresolution},
+        {"wallet", &createadvertisingdelegationtx},
+        {"wallet", &createadvertisingnode},
+        {"wallet", &updateadvertisingnode},
+        {"wallet", &retireadvertisingnode},
+        {"wallet", &exitadvertisingnode},
+        {"wallet", &settleadvertising},
+        {"wallet", &slashadvertisingverifier},
+        {"wallet", &getadvertisingsettlementstatus},
+        {"wallet", &getadvertisingpenaltystatus},
+        {"wallet", &refundadvertisingcampaign},
         {"wallet", &abandontransaction},
         {"wallet", &abortrescan},
         {"wallet", &addmultisigaddress},
@@ -1337,6 +1383,24 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &settxfee},
         {"wallet", &setwalletflag},
         {"wallet", &signmessage},
+        {"wallet", &signadvertising},
+        {"wallet", &signadvertisingresolution},
+        {"wallet", &authorizeadvertisingdisputekey},
+        {"wallet", &decryptadvertisingdisputeevidence},
+        {"wallet", &listadvertisingdisputeevidence},
+        {"wallet", &publishadvertisingdisputeevidence},
+        {"wallet", &signadvertisingdelegation},
+        {"wallet", &getadvertisingfailoversuggestion},
+        {"wallet", &publishadvertisingdelegation},
+        {"wallet", &listadvertisingdelegations},
+        {"wallet", &getadvertisingresolutioncertificate},
+        {"wallet", &requestadvertising},
+        {"wallet", &getadvertisingrequest},
+        {"wallet", &recoveradvertisingrequest},
+        {"wallet", &listadvertisingrequests},
+        {"wallet", &signadvertisingpoad},
+        {"wallet", &prepareadvertisingpoad},
+        {"wallet", &changeadvertisingpoadview},
         {"wallet", &signrawtransactionwithwallet},
         {"wallet", &simulaterawtransaction},
         {"wallet", &sendall},

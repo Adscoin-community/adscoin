@@ -32,6 +32,14 @@ static TransactionError HandleATMPError(const TxValidationState& state, std::str
 
 TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef tx, bilingual_str& err_string, const CAmount& max_tx_fee, bool relay, bool wait_callback, bool bypass_limits)
 {
+    return BroadcastTransactionWithAdmission(node, tx, err_string, max_tx_fee,
+        relay, wait_callback, {}, bypass_limits);
+}
+
+TransactionError BroadcastTransactionWithAdmission(NodeContext& node, const CTransactionRef tx,
+    bilingual_str& err_string, const CAmount& max_tx_fee, bool relay, bool wait_callback,
+    const std::function<bool(CAmount)>& authorize, bool bypass_limits)
+{
     // BroadcastTransaction can be called by RPC or by the wallet.
     // chainman, mempool and peerman are initialized before the RPC server and wallet are started
     // and reset after the RPC sever and wallet are stopped.
@@ -68,19 +76,29 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             // transaction if relay=true.
             //
         } else {
-            // Transaction is not already in the mempool.
-            if (max_tx_fee > 0) {
-                // First, call ATMP with test_accept and check the fee. If ATMP
-                // fails here, return error immediately.
-                const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/true, bypass_limits);
-            if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
-                return HandleATMPError(result.m_state, err_string.original);
-            } else if (result.m_base_fees.value() > max_tx_fee) {
-                return TransactionError::MAX_FEE_EXCEEDED;
+            // Transaction is not already in the mempool. A funded admission
+            // must have a positive fee ceiling and pass the same preflight
+            // used for ordinary maximum-fee checks.
+            if (authorize && max_tx_fee <= 0) {
+                err_string = Untranslated("Funded admission requires a positive fee ceiling");
+                return TransactionError::MEMPOOL_ERROR;
             }
-        }
-        // Try to submit the transaction to the mempool.
-        const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/false, bypass_limits);
+            if (max_tx_fee > 0) {
+                const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/true, bypass_limits);
+                if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+                    return HandleATMPError(result.m_state, err_string.original);
+                } else if (result.m_base_fees.value() > max_tx_fee) {
+                    return TransactionError::MAX_FEE_EXCEEDED;
+                }
+                // Reserve funds only after preflight, while cs_main prevents
+                // concurrent chain/mempool admission from invalidating it.
+                if (authorize && !authorize(result.m_base_fees.value())) {
+                    err_string = Untranslated("Funded admission authorization failed");
+                    return TransactionError::MEMPOOL_ERROR;
+                }
+            }
+            // Try to submit the transaction to the mempool.
+            const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/false, bypass_limits);
             if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
                 return HandleATMPError(result.m_state, err_string.original);
             }

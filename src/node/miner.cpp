@@ -6,6 +6,9 @@
 
 #include <common/args.h>
 #include <node/miner.h>
+#include <adscoin/subsidy.h>
+#include <adscoin/treasury.h>
+#include <adscoin/ad_pending.h>
 
 #include <chain.h>
 #include <chainparams.h>
@@ -173,47 +176,37 @@ static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const
 
 void BlockAssembler::FillBlockPayments(CMutableTransaction& txNew, const CBlockIndex* pindexPrev, const CAmount blockSubsidy, const CAmount feeReward)
 {
-    int nBlockHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
-    const auto mn_list{m_dmnman.GetListForBlock(pindexPrev)};
-    std::vector<CTxOut>& voutMasternodePaymentsRet{pblocktemplate->voutMasternodePayments};
-    std::vector<CTxOut>& voutSuperblockPaymentsRet{pblocktemplate->voutSuperblockPayments};
-
-    // Only create superblocks when one is actually triggered.
-    if (const auto& superblock_status{m_chainstate.m_chainman.m_options.superblock_status}) {
-        SuperblockStatus superblock{superblock_status(mn_list, nBlockHeight)};
-        if (superblock.state == SuperblockStatus::State::Triggered) {
-            LogPrint(BCLog::GOBJECT, "%s -- Triggered superblock creation at height %d\n", __func__, nBlockHeight);
-            voutSuperblockPaymentsRet = std::move(superblock.payments);
+    const int height = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
+    const auto shares = adscoin::SplitSubsidy(height);
+    const auto mn_list = m_dmnman.GetListForBlock(pindexPrev);
+    const auto payee = mn_list.GetMNPayee(pindexPrev);
+    auto& payments = pblocktemplate->voutMasternodePayments;
+    pblocktemplate->voutSuperblockPayments.clear();
+    if (!GetMasternodePayments(mn_list, pindexPrev, payee, blockSubsidy, feeReward,
+                               MnRewardEra::Classic, chainparams.GetConsensus(), payments)) {
+        throw std::runtime_error("AdsCoin masternode payout construction failed");
+    }
+    CAmount paid = 0;
+    for (const auto& output : payments) {
+        if (!MoneyRange(output.nValue) || output.nValue > shares.masternode - paid) {
+            throw std::runtime_error("AdsCoin masternode payout exceeds share");
         }
+        paid += output.nValue;
     }
-
-    const MnRewardEra era{GetMnRewardEraAfter(pindexPrev, m_chainstate.m_chainman)};
-    if (!GetMasternodePayments(mn_list, pindexPrev, mn_list.GetMNPayee(pindexPrev), blockSubsidy, feeReward, era, chainparams.GetConsensus(), voutMasternodePaymentsRet)) {
-        LogPrintf("%s -- ERROR Failed to get payee\n", __func__);
-        LogPrint(BCLog::MNPAYMENTS, "%s -- No masternode to pay (MN list probably empty)\n", __func__);
-    } else {
-        for (const auto& txout : voutMasternodePaymentsRet) {
-            CTxDestination dest;
-            ExtractDestination(txout.scriptPubKey, dest);
-
-            LogPrintf("%s -- Masternode payment %lld to %s\n", __func__, txout.nValue, EncodeDestination(dest));
-        }
+    if (paid != (payee ? shares.masternode : 0)) {
+        throw std::runtime_error("AdsCoin masternode payout total mismatch");
     }
-
-    txNew.vout.insert(txNew.vout.end(), voutMasternodePaymentsRet.begin(), voutMasternodePaymentsRet.end());
-    txNew.vout.insert(txNew.vout.end(), voutSuperblockPaymentsRet.begin(), voutSuperblockPaymentsRet.end());
-
-    std::string voutMasternodeStr;
-    for (const auto& txout : voutMasternodePaymentsRet) {
-        // subtract MN payment from miner reward
-        txNew.vout[0].nValue -= txout.nValue;
-        if (!voutMasternodeStr.empty())
-            voutMasternodeStr += ",";
-        voutMasternodeStr += txout.ToString();
-    }
-
-    LogPrint(BCLog::MNPAYMENTS, "%s -- nBlockHeight %d blockReward %lld voutMasternodePaymentsRet \"%s\" txNew %s", __func__, // NOLINT(bitcoin-unterminated-logprintf)
-                            nBlockHeight, blockSubsidy + feeReward, voutMasternodeStr, txNew.ToString());
+    txNew.vout[0].nValue = shares.miner + feeReward;
+    for (const auto& output : txNew.vout)
+        if (adscoin::IsTreasuryScript(output.scriptPubKey))
+            throw std::runtime_error("Reserved treasury script cannot be a miner payout");
+    for (const auto& output : payments)
+        if (adscoin::IsTreasuryScript(output.scriptPubKey))
+            throw std::runtime_error("Reserved treasury script cannot be a masternode payout");
+    txNew.vout.insert(txNew.vout.end(), payments.begin(), payments.end());
+    const auto treasury = adscoin::TreasuryIssuance(height, chainparams.GetConsensus());
+    if (treasury > 0)
+        txNew.vout.emplace_back(treasury, adscoin::TreasuryScript());
 }
 
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn)
@@ -565,6 +558,7 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
     // This credit pool is used only to check withdrawal limits and to find
     // duplicates of indexes. There's used `BlockSubsidy` equaled to 0
+    std::unique_ptr<adscoin::AdPendingView> advertising_pending;
     std::optional<CCreditPoolDiff> creditPoolDiff;
     if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_V20)) {
         CCreditPool creditPool = m_chainstate.m_special_tx.m_cpoolman->GetCreditPool(pindexPrev);
@@ -830,6 +824,29 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
             }
         }
 
+        std::vector<CTransactionRef> package_advertising;
+        if (validPackage) {
+            for (const auto& entry : sortedEntries)
+                if (adscoin::IsAdTransaction(entry->GetTx()))
+                    package_advertising.push_back(entry->GetSharedTx());
+            if (!package_advertising.empty() && !creditPoolTransactions.empty()) {
+                // Independent special-state ledgers must not partially commit
+                // if the other ledger rejects a mixed speculative package.
+                validPackage = false;
+            }
+            if (validPackage && !package_advertising.empty()) {
+                try {
+                    if (!advertising_pending)
+                        advertising_pending = std::make_unique<adscoin::AdPendingView>(
+                            m_chainstate.m_special_tx.TreasuryDatabase(),
+                            chainparams.GetConsensus(), *pindexPrev, m_chainstate.CoinsTip());
+                    validPackage = advertising_pending->ApplyPackage(package_advertising);
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogError("Advertising template state unavailable: %s\n", e.what());
+                    validPackage = false;
+                }
+            }
+        }
         if (validPackage && creditPoolDiff != std::nullopt && !creditPoolTransactions.empty()) {
             TxValidationState state;
             if (!creditPoolDiff->ProcessLockUnlockTransactions(creditPoolTransactions, state)) {

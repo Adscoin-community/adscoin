@@ -6,6 +6,12 @@
 #include <rpc/server.h>
 
 #include <addrman.h>
+#include <key_io.h>
+#include <random.h>
+#include <evo/evochainstate.h>
+#include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_poad_proposal.h>
+#include <streams.h>
 #include <addrman_impl.h>
 #include <banman.h>
 #include <chainparams.h>
@@ -1246,11 +1252,448 @@ static RPCHelpMan getrawaddrman()
     };
 }
 
+static RPCHelpMan submitadvertising()
+{
+    return RPCHelpMan{
+        "submitadvertising",
+        "Validate and submit a signed advertising protocol message to the local RTB engine and eligible peers.\n"
+        "Acceptance is local and does not guarantee peer delivery or on-chain confirmation.",
+        {
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, adawardsig, adaward, adpoadview, adpoadprep, adpoadprop, adpoadvote, adpoadcert, adequivoc or local adreceipt"},
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized signed message body without network header"},
+        },
+        RPCResult{RPCResult::Type::BOOL, "", "True if locally accepted"},
+        RPCExamples{HelpExampleCli("submitadvertising", "\"adrequest\" \"<hex>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto& command = request.params[0].get_str();
+            size_t limit{0};
+            if (command == "adreceipt") limit = 330;
+            else if (command == NetMsgType::ADREQUEST) limit = adscoin::AD_PEER_REQUEST_LIMIT;
+            else if (command == NetMsgType::ADBID) limit = adscoin::AD_PEER_BID_LIMIT;
+            else if (command == NetMsgType::ADAWARD) limit = adscoin::AD_PEER_AWARD_LIMIT;
+            else if (command == NetMsgType::ADAWARDSIG) limit = adscoin::AD_PEER_SIGNATURE_LIMIT;
+            else if (command == NetMsgType::ADPOADVIEW) limit = adscoin::AdPoADViewMessage::MAX_WIRE_BYTES;
+            else if (command == NetMsgType::ADPOADPREP) limit = adscoin::AdPoADPrepareMessage::MAX_WIRE_BYTES;
+            else if (command == NetMsgType::ADPOADPROP) limit = adscoin::AdPoADProposal::MAX_WIRE_BYTES;
+            else if (command == NetMsgType::ADPOADVOTE) limit = adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES;
+            else if (command == NetMsgType::ADEQUIVOCATION) limit = adscoin::AdEquivocationProof::WIRE_SIZE;
+            else if (command == NetMsgType::ADPOADCERT) limit = adscoin::AdSettlement::MAX_WIRE_BYTES;
+            else throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown advertising command");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > limit * 2 || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid advertising payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes || bytes->empty())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid advertising payload hex");
+            DataStream stream{Span<const uint8_t>{*bytes}};
+            NodeContext& node = EnsureAnyNodeContext(request.context);
+            PeerManager& peerman = EnsurePeerman(node);
+            if (auto error = peerman.SubmitAdvertising(command, stream))
+                throw JSONRPCError(RPC_MISC_ERROR, *error);
+            return true;
+        },
+    };
+}
+
+static RPCHelpMan getadvertisingproposal()
+{
+    return RPCHelpMan{
+        "getadvertisingproposal",
+        "Return the unsigned award proposal for a closed locally observed auction. "
+        "The bid book may not include every bid on the network. No funds are reserved by this call.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Opportunity identifier"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned serialized award payload"},
+            {RPCResult::Type::STR_HEX, "digest", "Award signature commitment"},
+            {RPCResult::Type::STR_HEX, "campaign", "Winning campaign identifier"},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingproposal", "\"<opportunity-id>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto id = ParseHashV(request.params[0], "opportunity");
+            NodeContext& node = EnsureAnyNodeContext(request.context);
+            const auto bytes = EnsurePeerman(node).GetAdvertisingProposal(id);
+            if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "No currently valid closed auction proposal");
+            DataStream stream{Span<const uint8_t>{*bytes}};
+            const auto proposal = adscoin::DecodeAdPeerAward(stream);
+            if (!proposal) throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid local award proposal");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(*bytes));
+            result.pushKV("digest", proposal->award.Commitment(Params().GetConsensus().hashGenesisBlock).GetHex());
+            result.pushKV("campaign", proposal->award.campaign_id.GetHex());
+            return result;
+        },
+    };
+}
+
+// Unsigned builders share the same active-chain checks as wallet signing.
+static RPCHelpMan createadvertisingrequest()
+{
+    return RPCHelpMan{"createadvertisingrequest",
+        "Construct an unsigned advertising request using the active epoch and anchor. "
+        "The placement nonce must remain stable for the same placement.",
+        {
+            {"publisher", RPCArg::Type::STR, RPCArg::Optional::NO, "Publisher P2PKH address"},
+            {"placement_nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Stable placement nonce"},
+            {"exchange", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Exchange node identifier"},
+            {"delivery", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery node identifier"},
+            {"delivery_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte Ed25519 delivery public key"},
+            {"event_type", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 impression, 2 click, 3 conversion"},
+            {"reserve", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Minimum price per event"},
+            {"auction_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Auction duration in milliseconds"},
+            {"delivery_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Delivery duration after closing in milliseconds"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned request"},
+            {RPCResult::Type::STR_HEX, "opportunity", "Opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "publisher", "Publisher identifier"},
+            {RPCResult::Type::STR_HEX, "placement", "Placement identifier"},
+            {RPCResult::Type::STR_HEX, "digest", "Request signing commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pk = std::get_if<PKHash>(&dest);
+            if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected publisher P2PKH address");
+            adscoin::AdPeerRequest message;
+            auto& r = message.opportunity;
+            r.publisher_key = ToKeyID(*pk);
+            message.placement_nonce = ParseHashV(request.params[1], "placement_nonce");
+            r.exchange_id = ParseHashV(request.params[2], "exchange");
+            r.delivery_id = ParseHashV(request.params[3], "delivery");
+            const auto& key_hex = request.params[4].get_str();
+            if (key_hex.size() != 64) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery key length");
+            const auto key = TryParseHex<unsigned char>(key_hex);
+            if (!key || key->size() != r.delivery_key.size())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery key");
+            std::copy(key->begin(), key->end(), r.delivery_key.begin());
+            const auto event = request.params[5].getInt<int>();
+            const auto auction = request.params[7].getInt<int64_t>();
+            const auto delivery = request.params[8].getInt<int64_t>();
+            if (event < 1 || event > 3 || auction <= 0 || delivery <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid event or duration");
+            r.event_type = static_cast<uint8_t>(event);
+            r.reserve = AmountFromValue(request.params[6]);
+            auto& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            const auto& params = Params().GetConsensus();
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || now <= 0 || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising inactive or chain not synchronized");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!policy || !evo || !evo->evodb)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto wall = static_cast<uint64_t>(now);
+            const auto a = static_cast<uint64_t>(auction);
+            const auto d = static_cast<uint64_t>(delivery);
+            if (a > policy->max_auction_ms || d > policy->max_delivery_ms ||
+                a > std::numeric_limits<uint64_t>::max() - wall ||
+                d > std::numeric_limits<uint64_t>::max() - wall - a)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Advertising duration exceeds policy");
+            const auto epoch = adscoin::AdEpochAt(policy->epochs, static_cast<uint32_t>(tip->nHeight) + 1);
+            const auto height = epoch ? adscoin::AdEpochAnchor(policy->epochs, *epoch) : std::nullopt;
+            const auto* anchor = height && *height <= static_cast<uint32_t>(tip->nHeight)
+                ? tip->GetAncestor(static_cast<int>(*height)) : nullptr;
+            if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "No eligible advertising epoch anchor");
+            r.epoch = *epoch;
+            r.anchor_height = *height;
+            r.anchor = anchor->GetBlockHash();
+            r.nonce = GetRandHash();
+            r.publisher_id = adscoin::AdPublisherId(params.hashGenesisBlock, r.publisher_key);
+            r.placement_id = adscoin::AdPlacementId(params.hashGenesisBlock, r.publisher_id, message.placement_nonce);
+            r.opens_ms = wall;
+            r.closes_ms = wall + a;
+            r.delivery_end_ms = r.closes_ms + d;
+            const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+            if (!validator.Ready() || !validator.CanSign(message, r.publisher_key))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid advertising request or ineligible nodes");
+            DataStream stream{};
+            stream << message;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(stream));
+            result.pushKV("opportunity", r.Id(params.hashGenesisBlock).GetHex());
+            result.pushKV("publisher", r.publisher_id.GetHex());
+            result.pushKV("placement", r.placement_id.GetHex());
+            result.pushKV("digest", r.Commitment(params.hashGenesisBlock).GetHex());
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan createadvertisingbid()
+{
+    return RPCHelpMan{"createadvertisingbid",
+        "Construct an unsigned bid for an authenticated publisher request. "
+        "Campaign terms must match the on-chain campaign commitment. Prices are per event.",
+        {
+            {"advertiser", RPCArg::Type::STR, RPCArg::Optional::NO, "Advertiser P2PKH address"},
+            {"request", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Signed advertising request payload"},
+            {"campaign", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Registered campaign identifier"},
+            {"creative", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Committed creative hash"},
+            {"price", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Bid price per event"},
+            {"max_impression", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum impression price, zero if disabled"},
+            {"max_click", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum click price, zero if disabled"},
+            {"max_conversion", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum conversion price, zero if disabled"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned bid"},
+            {RPCResult::Type::STR_HEX, "opportunity", "Opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "digest", "Bid signing commitment"},
+            {RPCResult::Type::STR_HEX, "terms", "Campaign terms commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pk = std::get_if<PKHash>(&dest);
+            if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected advertiser P2PKH address");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AD_PEER_REQUEST_LIMIT || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid request payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid request payload hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto signed_request = adscoin::DecodeAdPeerRequest(input);
+            if (!signed_request) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed advertising request");
+            adscoin::AdPeerBid message;
+            message.request = *signed_request;
+            const auto& r = message.request.opportunity;
+            auto& b = message.bid;
+            auto& terms = message.terms;
+            const auto& params = Params().GetConsensus();
+            b.request = r.Commitment(params.hashGenesisBlock);
+            b.campaign_id = ParseHashV(request.params[2], "campaign");
+            b.creative_hash = ParseHashV(request.params[3], "creative");
+            b.price = AmountFromValue(request.params[4]);
+            terms.creative_hash = b.creative_hash;
+            terms.publisher_id = r.publisher_id;
+            terms.placement_id = r.placement_id;
+            terms.max_impression = AmountFromValue(request.params[5]);
+            terms.max_click = AmountFromValue(request.params[6]);
+            terms.max_conversion = AmountFromValue(request.params[7]);
+            terms.event_mask = (terms.max_impression > 0 ? 1 : 0) |
+                (terms.max_click > 0 ? 2 : 0) | (terms.max_conversion > 0 ? 4 : 0);
+            auto& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || now <= 0 || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising inactive or chain not synchronized");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!policy || !evo || !evo->evodb)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy,
+                static_cast<uint64_t>(now));
+            if (!validator.Ready() || !validator.CanSign(message, ToKeyID(*pk)))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Bid not authorized by campaign, request or available budget");
+            DataStream output{};
+            output << message;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(output));
+            result.pushKV("opportunity", r.Id(params.hashGenesisBlock).GetHex());
+            result.pushKV("digest", b.Commitment(params.hashGenesisBlock).GetHex());
+            result.pushKV("terms", terms.Commitment(params.hashGenesisBlock).GetHex());
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan createadvertisingpoad()
+{
+    return RPCHelpMan{"createadvertisingpoad",
+        "Construct a canonical PoAD proposal from signed delivery receipts and confirmed awards. Does not sign or broadcast.",
+        {
+            {"events", RPCArg::Type::ARR, RPCArg::Optional::NO, "Serialized signed delivery receipts", {
+                {"event", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "One serialized AdDeliveryEvent"},
+            }},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "proposal", "Canonical unsigned PoAD proposal"},
+            {RPCResult::Type::STR_HEX, "commitment", "Batch commitment"},
+            {RPCResult::Type::STR_HEX, "assignment", "Verifier assignment"},
+            {RPCResult::Type::NUM, "sequence", "Next campaign settlement sequence"},
+            {RPCResult::Type::AMOUNT, "gross", "Total authorized advertising charges"},
+            {RPCResult::Type::ARR, "verifiers", "Assigned verifier identifiers", {
+                {RPCResult::Type::STR_HEX, "", "Node identifier"},
+            }},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto& list = request.params[0].get_array();
+            if (list.empty() || list.size() > adscoin::AdSettlement::MAX_EVENTS)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid receipt count");
+            adscoin::AdPoADProposal proposal;
+            for (size_t i = 0; i < list.size(); ++i) {
+                const auto& hex = list[i].get_str();
+                if (hex.empty() || hex.size() > 660 || hex.size() % 2)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid receipt length");
+                const auto bytes = TryParseHex<unsigned char>(hex);
+                if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid receipt hex");
+                DataStream stream{Span<const uint8_t>{*bytes}};
+                const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(stream, 330);
+                if (!event) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed receipt");
+                proposal.events.push_back(*event);
+            }
+            auto& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+            if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising policy or database unavailable");
+            auto candidate = state.Begin(*tip);
+            const auto& first = proposal.events.front();
+            const auto award = candidate->Market().ReadAward(first.auction_id);
+            const auto campaign = candidate->Market().ReadCampaign(first.campaign_id);
+            if (!award || !campaign || campaign->settlement_sequence == std::numeric_limits<uint32_t>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown award or campaign, or exhausted sequence");
+            const auto batch = adscoin::BuildAdPoADBatch(params.hashGenesisBlock, first.campaign_id,
+                award->award.anchor, award->award.anchor_height, award->award.epoch,
+                proposal.events, policy->max_events, campaign->settlement_sequence + 1);
+            if (!batch) throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot construct canonical batch");
+            proposal.batch = *batch;
+            const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, proposal);
+            if (!validated) throw JSONRPCError(RPC_INVALID_PARAMETER, "Receipts rejected by confirmed advertising state");
+            DataStream output{};
+            output << proposal;
+            UniValue verifiers{UniValue::VARR};
+            for (const auto& member : validated->quorum.members) verifiers.push_back(member.id.GetHex());
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("proposal", HexStr(output));
+            result.pushKV("commitment", batch->Commitment(params.hashGenesisBlock).GetHex());
+            result.pushKV("assignment", batch->Assignment(params.hashGenesisBlock).GetHex());
+            result.pushKV("sequence", static_cast<int64_t>(batch->sequence));
+            result.pushKV("gross", ValueFromAmount(validated->amounts.gross));
+            result.pushKV("verifiers", verifiers);
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan getadvertisingpoad()
+{
+    return RPCHelpMan{"getadvertisingpoad",
+        "Retrieve a currently valid PoAD settlement payload after the local node has collected a quorum certificate. Does not create or broadcast a transaction.",
+        {
+            {"commitment", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "PoAD batch commitment"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Certified settlement payload"},
+            {RPCResult::Type::STR_HEX, "commitment", "Batch commitment"},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingpoad", "\"<commitment>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto commitment = ParseHashV(request.params[0], "commitment");
+            auto& node = EnsureAnyNodeContext(request.context);
+            const auto payload = EnsurePeerman(node).GetAdvertisingPoAD(commitment);
+            if (!payload)
+                throw JSONRPCError(RPC_MISC_ERROR, "No currently valid certified PoAD batch for this commitment");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(*payload));
+            result.pushKV("commitment", commitment.GetHex());
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan listadvertisingpoad()
+{
+    return RPCHelpMan{"listadvertisingpoad",
+        "List currently valid certified PoAD commitments awaiting confirmed settlement. "
+        "A listed commitment may already have a pending mempool transaction.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive pagination cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum number of commitments (1-256)"},
+        },
+        RPCResult{RPCResult::Type::ARR, "", "", {
+            {RPCResult::Type::STR_HEX, "", "PoAD commitment"},
+        }},
+        RPCExamples{HelpExampleCli("listadvertisingpoad", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const auto limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto ids = EnsurePeerman(EnsureAnyNodeContext(request.context)).ListAdvertisingPoAD(after, limit);
+            if (!ids) throw JSONRPCError(RPC_MISC_ERROR, "Certified PoAD queue unavailable");
+            UniValue result{UniValue::VARR};
+            for (const auto& id : *ids) result.push_back(id.GetHex());
+            return result;
+        },
+    };
+}
+
+static RPCHelpMan listadvertisingequivocation()
+{
+    return RPCHelpMan{"listadvertisingequivocation",
+        "List locally collected conflicting PoAD signatures validated against the active chain. "
+        "Does not construct, fund or broadcast a penalty transaction.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive evidence ID cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum evidence records (1-256)"},
+        },
+        RPCResult{RPCResult::Type::ARR, "", "", {
+            {RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "id", "Evidence ID"},
+                {RPCResult::Type::STR_HEX, "node", "Verifier node ID"},
+                {RPCResult::Type::STR_HEX, "first", "First signed commitment"},
+                {RPCResult::Type::STR_HEX, "second", "Second signed commitment"},
+                {RPCResult::Type::STR_HEX, "payload", "Serialized equivocation proof"},
+            }},
+        }},
+        RPCExamples{HelpExampleCli("listadvertisingequivocation", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const auto limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto evidence = EnsurePeerman(EnsureAnyNodeContext(request.context)).ListAdvertisingEquivocation(after, limit);
+            if (!evidence) throw JSONRPCError(RPC_MISC_ERROR, "Advertising evidence unavailable");
+            UniValue result{UniValue::VARR};
+            for (const auto& bytes : *evidence) {
+                DataStream stream{Span<const uint8_t>{bytes}};
+                adscoin::AdEquivocationProof proof;
+                stream >> proof;
+                if (!stream.empty() || !proof.ValidShape()) continue;
+                UniValue row{UniValue::VOBJ};
+                row.pushKV("id", proof.Id(Params().GetConsensus().hashGenesisBlock).GetHex());
+                row.pushKV("node", proof.slot.node_id.GetHex());
+                row.pushKV("first", proof.first.commitment.GetHex());
+                row.pushKV("second", proof.second.commitment.GetHex());
+                row.pushKV("payload", HexStr(bytes));
+                result.push_back(row);
+            }
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
         {"network", &getconnectioncount},
         {"network", &ping},
+        {"network", &submitadvertising},
+        {"network", &createadvertisingrequest},
+        {"network", &createadvertisingbid},
+        {"network", &createadvertisingpoad},
+        {"network", &getadvertisingpoad},
+        {"network", &listadvertisingpoad},
+        {"network", &listadvertisingequivocation},
+        {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
         {"network", &disconnectnode},
