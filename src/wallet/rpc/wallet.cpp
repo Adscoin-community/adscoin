@@ -1261,6 +1261,8 @@ RPCHelpMan createadvertisingawardtx();
 RPCHelpMan createadvertisingnode();
 RPCHelpMan updateadvertisingnode();
 RPCHelpMan retireadvertisingnode();
+RPCHelpMan exitadvertisingnode();
+RPCHelpMan refundadvertisingcampaign();
 RPCHelpMan send();
 RPCHelpMan sendall();
 RPCHelpMan walletprocesspsbt();
@@ -1290,6 +1292,8 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &createadvertisingnode},
         {"wallet", &updateadvertisingnode},
         {"wallet", &retireadvertisingnode},
+        {"wallet", &exitadvertisingnode},
+        {"wallet", &refundadvertisingcampaign},
         {"wallet", &abandontransaction},
         {"wallet", &abortrescan},
         {"wallet", &addmultisigaddress},
