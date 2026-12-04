@@ -239,6 +239,8 @@ public:
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) { return std::nullopt; }
     // Retrieve a currently valid certified PoAD settlement payload.
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256&, const std::optional<uint256>&, uint256&) { return std::nullopt; }
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingPrepareCertificate(const std::vector<uint8_t>&, const uint256&, uint32_t) { return std::nullopt; }
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingViewCertificate(const std::vector<uint8_t>& proposal_bytes, uint32_t round) { return std::nullopt; }
     virtual std::optional<std::vector<uint8_t>> NextAdvertisingPrepare(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) { return std::nullopt; }
     virtual std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) { return std::nullopt; }
