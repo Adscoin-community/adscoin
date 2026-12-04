@@ -52,11 +52,11 @@ inline bool CheckAdNodeExit(const uint256& genesis, const CTransaction& tx,
                             const CCoinsViewCache& view)
 {
     const auto p = DecodeAdNodeExit(tx);
-    if (!p || genesis.IsNull() || !state.ValidShape() || !state.IsActive() ||
+    if (!p || genesis.IsNull() || !state.ValidShape() || !state.HasLockedBond() || !state.IsRetiring() ||
         p->node_id != state.registration.Id(genesis) ||
         p->expected_sequence != state.update_sequence ||
         !exit_not_before || *exit_not_before == 0 || height < *exit_not_before ||
-        height <= state.registered_height || height < state.updated_height ||
+        height <= state.retired_height || height < state.updated_height ||
         tx.IsCoinBase() || tx.vin.empty() || tx.vout.empty() ||
         HasAdEscrowOutput(tx) || HasAdNodeBondOutput(tx)) return false;
     const auto amount = AdNodeCollateral(state.registration.role);
