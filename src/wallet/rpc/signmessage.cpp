@@ -722,6 +722,68 @@ RPCHelpMan getadvertisingresolutioncertificate()
 
 // The encryption key is generated and retained by the verifier's encryption
 // service. Only its public half crosses this RPC boundary.
+RPCHelpMan publishadvertisingdelegation()
+{
+    return RPCHelpMan{"publishadvertisingdelegation",
+        "Publish a jointly signed delivery delegation proposal. Does not activate replacement settlement rights.",
+        {{"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Complete delegation certificate"}},
+        RPCResult{RPCResult::Type::BOOL, "", "Accepted by local proposal pool"},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Network unavailable");
+            const auto hex = request.params[0].get_str();
+            if (hex.size() != 2 * adscoin::AdDeliveryDelegation::WIRE_SIZE)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation length");
+            const auto raw = TryParseHex<unsigned char>(hex);
+            if (!raw) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation encoding");
+            DataStream wire{Span<const uint8_t>{*raw}};
+            return !node->peerman->SubmitAdvertising(NetMsgType::ADDELEGATE, wire);
+        },
+    };
+}
+
+RPCHelpMan listadvertisingdelegations()
+{
+    return RPCHelpMan{"listadvertisingdelegations",
+        "List valid locally known delivery delegation proposals. Multiple proposals may coexist; none is authoritative for settlement.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "multiple", "More than one proposal"},
+            {RPCResult::Type::ARR, "proposals", "Locally authenticated proposals", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "commitment", "Delegation commitment"},
+                {RPCResult::Type::STR_HEX, "replacement", "Replacement node"},
+                {RPCResult::Type::STR_HEX, "payload", "Signed certificate"}
+            }}}}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Network unavailable");
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            const auto proposals = node->peerman->GetAdvertisingDelegations(award);
+            UniValue entries{UniValue::VARR};
+            for (const auto& raw : proposals) {
+                DataStream input{Span<const uint8_t>{raw}};
+                adscoin::AdDeliveryDelegation delegation;
+                input >> delegation;
+                if (!input.empty() || !delegation.ValidShape() || delegation.award != award)
+                    throw JSONRPCError(RPC_MISC_ERROR, "Invalid delegation pool entry");
+                UniValue entry{UniValue::VOBJ};
+                entry.pushKV("commitment", delegation.Commitment(genesis).GetHex());
+                entry.pushKV("replacement", delegation.replacement.GetHex());
+                entry.pushKV("payload", HexStr(raw));
+                entries.push_back(entry);
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("multiple", proposals.size() > 1);
+            result.pushKV("proposals", entries);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertisingdelegation()
 {
     return RPCHelpMan{"signadvertisingdelegation",
