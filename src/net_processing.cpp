@@ -9,6 +9,7 @@
 #include <adscoin/ad_peer_cache.h>
 #include <adscoin/ad_bid_book.h>
 #include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_peer_store.h>
 #include <adscoin/ad_peer_validation.h>
 #include <banman.h>
@@ -894,6 +895,7 @@ private:
     adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
     adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
     adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
     void TickAdvertising() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
 
@@ -4470,7 +4472,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::ADREQUEST || msg_type == NetMsgType::ADBID ||
-        msg_type == NetMsgType::ADAWARD || msg_type == NetMsgType::ADAWARDSIG) {
+        msg_type == NetMsgType::ADAWARD || msg_type == NetMsgType::ADAWARDSIG ||
+        msg_type == NetMsgType::ADPOADVOTE) {
         if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
             pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn()) return;
         AcceptAdvertising(msg_type, vRecv, pfrom.GetId());
@@ -6462,7 +6465,7 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(cons
         if (!proposal || !validator.ResolveAwardSigners(*proposal)) return std::nullopt;
         DataStream stream{};
         stream << *proposal;
-        return std::vector<uint8_t>(stream.begin(), stream.end());
+        return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
     } catch (const EvoDbInconsistencyError& e) {
         LogPrint(BCLog::NET, "Advertising proposal unavailable: %s\n", e.what());
         return std::nullopt;
@@ -6473,7 +6476,8 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
 {
     AssertLockHeld(g_msgproc_mutex);
     if (msg_type != NetMsgType::ADREQUEST && msg_type != NetMsgType::ADBID &&
-        msg_type != NetMsgType::ADAWARD && msg_type != NetMsgType::ADAWARDSIG) return false;
+        msg_type != NetMsgType::ADAWARD && msg_type != NetMsgType::ADAWARDSIG &&
+        msg_type != NetMsgType::ADPOADVOTE) return false;
     if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
         !m_ad_peer_cache.Admit(source, vRecv.size())) return false;
         const size_t wire_bytes = vRecv.size();
@@ -6483,17 +6487,41 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         std::optional<adscoin::AdPeerMessage> accepted;
         std::optional<adscoin::AdAwardSignatureMessage> accepted_signature;
         std::optional<adscoin::AdAwardPayload> completed_award;
+        std::optional<adscoin::AdPoADVoteMessage> accepted_vote;
         {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
         m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_award_signing.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        m_ad_poad_signing.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return false;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
         auto* evo = m_chainman.ActiveEvoIfLoaded();
         if (!policy || !evo || !evo->evodb) return false;
         try {
+            if (msg_type == NetMsgType::ADPOADVOTE) {
+                const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADVoteMessage>(
+                    vRecv, adscoin::AdPoADVoteMessage::MAX_WIRE_BYTES);
+                if (!message) return false;
+                const auto commitment = message->proposal.batch.Commitment(params.hashGenesisBlock);
+                HashWriter replay;
+                replay << std::string_view{"AdsCoin/Peer/PoADVote/v1"} << params.hashGenesisBlock
+                    << commitment << message->vote.member_index;
+                const auto key = replay.GetHash();
+                if (m_ad_peer_cache.Seen(key)) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                    *candidate, *policy, message->proposal);
+                if (!validated || !m_ad_poad_signing.Accept(params.hashGenesisBlock,
+                        message->proposal.batch, validated->quorum, message->vote)) return false;
+                // The pool also deduplicates votes; cache saturation does not
+                // invalidate a vote already admitted by the bounded pool.
+                (void)m_ad_peer_cache.Remember(key);
+                accepted_vote = *message;
+            } else {
             const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
                 *tip, *policy, static_cast<uint64_t>(now));
             if (!validator.Ready()) return false;
@@ -6538,13 +6566,14 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     }
                 }
             }
+            } // RTB messages
         } catch (const EvoDbInconsistencyError& e) {
             // Local database failures must not count against the remote peer.
             LogPrintf("Advertising peer validation unavailable: %s\n", e.what());
             return false;
         }
         } // Release cs_main before acquiring the connection-manager lock.
-        if (!accepted && !accepted_signature) return false;
+        if (!accepted && !accepted_signature && !accepted_vote) return false;
         size_t forwarded{0};
         m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
             if (forwarded >= 8 || target->GetId() == source ||
@@ -6554,7 +6583,9 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             const auto remote = GetPeerRef(target->GetId());
             if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
                 !m_ad_peer_cache.AdmitOutbound(wire_bytes)) return;
-            if (accepted_signature) {
+            if (accepted_vote) {
+                MakeAndPushMessage(*target, NetMsgType::ADPOADVOTE, *accepted_vote);
+            } else if (accepted_signature) {
                 MakeAndPushMessage(*target, NetMsgType::ADAWARDSIG, *accepted_signature);
             } else if (accepted) {
                 std::visit([&](const auto& payload) {
@@ -6596,6 +6627,7 @@ void PeerManagerImpl::TickAdvertising()
         !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) {
         m_ad_bid_book.ResetTip(uint256{});
         m_ad_award_signing.ResetTip(uint256{});
+        m_ad_poad_signing.ResetTip(uint256{});
         m_ad_peer_store.ResetTip(uint256{});
         m_ad_peer_cache.ResetTip(uint256{});
         return;
@@ -6613,6 +6645,7 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_store.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
         m_ad_award_signing.ResetTip(tip->GetBlockHash());
+        m_ad_poad_signing.ResetTip(tip->GetBlockHash());
         m_ad_award_signing.Prune(static_cast<uint64_t>(now), policy->max_clock_skew_ms);
         const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
             policy->max_clock_skew_ms, 32);
