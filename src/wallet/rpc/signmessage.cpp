@@ -734,6 +734,7 @@ RPCHelpMan authorizeadvertisingdisputekey()
             {RPCResult::Type::STR_HEX, "commitment", "Domain-separated authorization commitment"},
             {RPCResult::Type::STR_HEX, "public_key", "Authorized encryption public key"},
             {RPCResult::Type::BOOL, "managed", "Private key stored in encrypted wallet"},
+            {RPCResult::Type::BOOL, "accepted", "Authorization accepted by local P2P admission"},
         }},
         RPCExamples{""},
         [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
@@ -757,6 +758,7 @@ RPCHelpMan authorizeadvertisingdisputekey()
             }
             const auto& params = Params().GetConsensus();
             const auto genesis = params.hashGenesisBlock;
+            {
             LOCK(cs_main);
             const auto* tip = node->chainman->ActiveChain().Tip();
             auto* evo = node->chainman->ActiveEvoIfLoaded();
@@ -794,13 +796,17 @@ RPCHelpMan authorizeadvertisingdisputekey()
             if (!SignAdWalletAuthorization(*wallet, key.Commitment(genesis),
                     CKeyID{member->operator_key}, key.signature) || !key.Verify(genesis, *quorum))
                 throw JSONRPCError(RPC_WALLET_ERROR, "Encryption key authorization failed");
+            }
             DataStream wire{};
             wire << key;
+            const auto payload = HexStr(wire);
+            const bool accepted = node->peerman && !node->peerman->SubmitAdvertising(NetMsgType::ADDISPKEY, wire);
             UniValue result{UniValue::VOBJ};
-            result.pushKV("payload", HexStr(wire));
+            result.pushKV("payload", payload);
             result.pushKV("commitment", key.Commitment(genesis).GetHex());
             result.pushKV("public_key", HexStr(key.encryption_key));
             result.pushKV("managed", managed);
+            result.pushKV("accepted", accepted);
             return result;
         },
     };
