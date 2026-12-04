@@ -420,7 +420,7 @@ struct Peer {
     std::chrono::steady_clock::time_point m_ad_view_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<adscoin::AdPoADPreparePool::RelayCursor> m_ad_prepare_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_prepare_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
-    std::optional<uint256> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<std::pair<uint32_t, uint256>> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_evidence_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::optional<uint256> m_ad_poad_vote_commitment GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -959,6 +959,8 @@ private:
 
     std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdEquivocationProof> m_ad_equivocation GUARDED_BY(g_msgproc_mutex);
+    // Derived index: anchor order is challenge-deadline order under the chain policy.
+    std::set<std::pair<uint32_t, uint256>> m_ad_evidence_order GUARDED_BY(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
     std::optional<PoADSnapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
@@ -6691,7 +6693,10 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
             // A stale or unusable signing snapshot must not discard valid proofs.
             for (const auto& proof : saved.evidence) {
                 if (m_ad_equivocation.size() >= 4096) break;
-                if (valid_evidence(proof)) m_ad_equivocation.try_emplace(proof.Id(genesis), proof);
+                if (valid_evidence(proof)) {
+                    const auto id = proof.Id(genesis);
+                    m_ad_equivocation.try_emplace(id, proof);
+                }
             }
         }
         m_ad_poad_restore.reset();
@@ -6700,9 +6705,13 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
     m_ad_poad_signing.RevalidateTip(tip.GetBlockHash(), validate);
     m_ad_poad_prepare.Revalidate(genesis, validate);
     m_ad_poad_view.Revalidate(genesis, validate);
+    m_ad_evidence_order.clear();
     for (auto it = m_ad_equivocation.begin(); it != m_ad_equivocation.end();) {
         if (!valid_evidence(it->second)) it = m_ad_equivocation.erase(it);
-        else ++it;
+        else {
+            m_ad_evidence_order.emplace(it->second.slot.anchor_height, it->first);
+            ++it;
+        }
     }
     for (auto it = m_ad_poad_proposals.begin(); it != m_ad_poad_proposals.end();) {
         if (!validate(it->second.batch, it->second.events)) it = m_ad_poad_proposals.erase(it);
@@ -7111,6 +7120,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                             policy->epochs, policy->min_verifier_age, slot, proof.context);
                     })) return false;
                 m_ad_equivocation.emplace(id, proof);
+                m_ad_evidence_order.emplace(proof.slot.anchor_height, id);
                 m_ad_poad_dirty = true;
                 accepted_evidence.push_back(proof);
                 LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
@@ -7523,7 +7533,7 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
     if (now >= peer.m_ad_evidence_next) {
         peer.m_ad_evidence_next = now + std::chrono::seconds{5};
         static constexpr size_t MAX_EVIDENCE_REPLAY_BATCH{8};
-        std::vector<std::pair<uint256, adscoin::AdEquivocationProof>> evidence;
+        std::vector<std::pair<std::pair<uint32_t, uint256>, adscoin::AdEquivocationProof>> evidence;
         bool exhausted{false};
         {
             LOCK(cs_main);
@@ -7535,13 +7545,15 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
                 try {
                     if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
                         auto it = peer.m_ad_evidence_cursor
-                            ? m_ad_equivocation.upper_bound(*peer.m_ad_evidence_cursor)
-                            : m_ad_equivocation.begin();
-                        for (; it != m_ad_equivocation.end() &&
+                            ? m_ad_evidence_order.upper_bound(*peer.m_ad_evidence_cursor)
+                            : m_ad_evidence_order.begin();
+                        for (; it != m_ad_evidence_order.end() &&
                             evidence.size() < MAX_EVIDENCE_REPLAY_BATCH; ++it) {
-                            evidence.emplace_back(it->first, it->second);
+                            const auto proof = m_ad_equivocation.find(it->second);
+                            if (proof != m_ad_equivocation.end())
+                                evidence.emplace_back(*it, proof->second);
                         }
-                        exhausted = it == m_ad_equivocation.end();
+                        exhausted = it == m_ad_evidence_order.end();
                     }
                 } catch (const EvoDbInconsistencyError& e) {
                     LogPrint(BCLog::NET, "Advertising evidence replay unavailable: %s\n", e.what());
