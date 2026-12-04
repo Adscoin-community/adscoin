@@ -15,8 +15,9 @@ struct AdBudgetReservation {
     uint32_t expires_height{0};
     bool released{false};
     SERIALIZE_METHODS(AdBudgetReservation, obj) {
-        READWRITE(obj.campaign, obj.award_commitment, obj.prices, obj.consumed,
-                  obj.expires_height, obj.released);
+        READWRITE(obj.campaign, obj.award_commitment);
+        for (auto& price : obj.prices) READWRITE(price);
+        READWRITE(obj.consumed, obj.expires_height, obj.released);
     }
     [[nodiscard]] bool ValidShape() const {
         if (campaign.IsNull() || award_commitment.IsNull() || expires_height == 0 ||
