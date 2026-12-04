@@ -602,6 +602,31 @@ public:
         return TxnCommit();
     }
 
+    // Persist the exact signed delegation before relay; retries must reuse
+    // the same anchor and time window rather than sign competing replacements.
+    bool ReadAdDelegationDecision(const uint256& genesis, const uint256& award,
+        const uint160& signer, uint8_t role, std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        const auto key = std::make_pair(std::string{"addelegationdecisionv1"},
+            std::make_pair(genesis, std::make_pair(award, std::make_pair(signer, role))));
+        return !m_batch->Exists(key) || (m_batch->Read(key, payload) && !payload.empty() && payload.size() <= 512);
+    }
+    bool RecordAdDelegationDecision(const uint256& genesis, const uint256& award,
+        const uint160& signer, uint8_t role, const std::vector<uint8_t>& payload)
+    {
+        if (genesis.IsNull() || award.IsNull() || signer.IsNull() ||
+            (role != 1 && role != 2) || payload.empty() || payload.size() > 512 || HasActiveTxn()) return false;
+        std::vector<uint8_t> saved;
+        if (!ReadAdDelegationDecision(genesis, award, signer, role, saved)) return false;
+        if (!saved.empty()) return saved == payload;
+        const auto key = std::make_pair(std::string{"addelegationdecisionv1"},
+            std::make_pair(genesis, std::make_pair(award, std::make_pair(signer, role))));
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, payload, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
     // Award funding is independent of settlement and penalty budgets.
     // A saved transaction is immutable for the opportunity; no replacement
     // can silently reserve additional fees after a crash.
