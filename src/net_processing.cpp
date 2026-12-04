@@ -6483,7 +6483,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             else if (msg_type == NetMsgType::ADAWARD) accept(adscoin::DecodeAdPeerAward(vRecv));
             else {
                 auto message = adscoin::DecodeAdAwardSignature(vRecv);
-                if (!message) return;
+                if (!message) return false;
                 const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
                 if (m_ad_peer_cache.Seen(key) ||
                     !message->Verify(params.hashGenesisBlock, validator)) return false;
