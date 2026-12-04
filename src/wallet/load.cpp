@@ -13,6 +13,7 @@
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_dispute.h>
+#include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_peer_validation.h>
@@ -1734,6 +1735,48 @@ void StartWallets(WalletContext& context)
         if (id_hex.size() == 64 && IsHex(id_hex)) {
             const auto id = uint256S(id_hex);
             if (!id.IsNull()) {
+                // The persisted authenticated notice pool is the review inbox.
+                // Prefetch ciphertext even while the verifier wallet is locked.
+                // Never decrypt, approve or sign a decision in this worker.
+                auto evidence_cursor = std::make_shared<std::optional<uint256>>();
+                auto evidence_retry = std::make_shared<std::map<uint256, std::chrono::steady_clock::time_point>>();
+                context.scheduler->scheduleEvery([&context, name, id, evidence_cursor, evidence_retry] {
+                    auto* node = context.node_context;
+                    if (!node || !node->peerman || !node->chainman) return;
+                    for (const auto& wallet : GetWallets(context)) {
+                        if (wallet->GetName() != name) continue;
+                        try {
+                            const auto now = std::chrono::steady_clock::now();
+                            for (auto it = evidence_retry->begin(); it != evidence_retry->end();) {
+                                if (it->second <= now) it = evidence_retry->erase(it);
+                                else ++it;
+                            }
+                            const auto page = node->peerman->ListAdvertisingEvidenceWork(id, *evidence_cursor, 8);
+                            if (page.empty()) { evidence_cursor->reset(); return; }
+                            adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+                            size_t requested{0};
+                            for (const auto& raw : page) {
+                                DataStream input{Span<const uint8_t>{raw}};
+                                adscoin::AdPrivateEvidenceNotice notice;
+                                input >> notice;
+                                if (!input.empty() || !notice.ValidShape() || notice.recipient != id) continue;
+                                *evidence_cursor = notice.award;
+                                if (evidence_retry->count(notice.content)) continue;
+                                if (evidence_retry->size() >= 4096) break;
+                                const bool available = store.Read(notice.content).has_value();
+                                if (!available) {
+                                    (void)node->peerman->RequestAdvertisingCreative(notice.content);
+                                    ++requested;
+                                }
+                                evidence_retry->emplace(notice.content, now + (available ? std::chrono::seconds{120} : std::chrono::seconds{25}));
+                                if (requested >= 2) break;
+                            }
+                        } catch (const std::exception& e) {
+                            LogPrint(BCLog::NET, "Dispute evidence prefetch deferred: %s\n", e.what());
+                        }
+                        return;
+                    }
+                }, 10s);
                 auto recovery_cursor = std::make_shared<std::optional<uint256>>();
                 auto recovery_deadlines = std::make_shared<std::map<uint256,
                     std::pair<uint32_t, std::chrono::steady_clock::time_point>>>();

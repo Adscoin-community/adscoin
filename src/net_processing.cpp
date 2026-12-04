@@ -704,6 +704,7 @@ public:
     void PrefetchAdvertisingCreatives() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) override;
+    std::vector<std::vector<uint8_t>> ListAdvertisingEvidenceWork(const uint256& recipient, const std::optional<uint256>& after, size_t limit) override;
     std::vector<std::vector<uint8_t>> GetAdvertisingEvidenceNotices(const uint256& award) override;
     std::vector<std::vector<uint8_t>> GetAdvertisingDisputeKeys(const uint256& award) override;
     std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) override;
@@ -7375,6 +7376,28 @@ std::vector<std::pair<uint256, std::vector<uint8_t>>> PeerManagerImpl::ListAdver
         DataStream wire{};
         wire << resolution;
         result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
+    }
+    return result;
+}
+
+std::vector<std::vector<uint8_t>> PeerManagerImpl::ListAdvertisingEvidenceWork(
+    const uint256& recipient, const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::vector<uint8_t>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (recipient.IsNull() || !tip || !evo || !evo->evodb ||
+        m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    for (const auto& [id, notice] : m_ad_evidence_notices) {
+        if (id.second != recipient || (after && !( *after < id.first))) continue;
+        if (result.size() >= std::min<size_t>(limit, 256)) break;
+        DataStream wire{};
+        wire << notice;
+        result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
     }
     return result;
 }

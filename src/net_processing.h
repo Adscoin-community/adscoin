@@ -248,6 +248,7 @@ public:
 
     // Retrieve a currently valid unsigned local award proposal as wire bytes.
     virtual std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) { return {}; }
+    virtual std::vector<std::vector<uint8_t>> ListAdvertisingEvidenceWork(const uint256& recipient, const std::optional<uint256>& after, size_t limit) { return {}; }
     virtual std::vector<std::vector<uint8_t>> GetAdvertisingEvidenceNotices(const uint256& award) { return {}; }
     virtual std::vector<std::vector<uint8_t>> GetAdvertisingDisputeKeys(const uint256& award) { return {}; }
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) { return std::nullopt; }

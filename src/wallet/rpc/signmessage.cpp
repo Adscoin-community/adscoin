@@ -793,6 +793,61 @@ RPCHelpMan publishadvertisingdisputeevidence()
     };
 }
 
+RPCHelpMan listadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"listadvertisingdisputeevidence",
+        "List authenticated active dispute evidence notices addressed to a verifier. Ciphertext availability is not proof of successful decryption or evidence review.",
+        {{"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Verifier node ID"},
+         {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive award cursor"},
+         {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum entries (1-256)"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::ARR, "entries", "Active review inbox", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "award", "Award ID"},
+                {RPCResult::Type::STR_HEX, "evidence", "Plaintext commitment"},
+                {RPCResult::Type::STR_HEX, "content", "Ciphertext commitment"},
+                {RPCResult::Type::BOOL, "available", "Hash-verified ciphertext stored locally"},
+                {RPCResult::Type::STR, "status", "Awaiting download or awaiting review"}
+            }}}},
+            {RPCResult::Type::STR, "next", "Exclusive cursor, empty at end"}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Network unavailable");
+            const auto id = ParseHashV(request.params[0], "node");
+            std::optional<uint256> after;
+            if (!request.params[1].isNull()) after = ParseHashV(request.params[1], "after");
+            const int limit = request.params[2].isNull() ? 32 : request.params[2].getInt<int>();
+            if (id.IsNull() || limit < 1 || limit > 256)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid verifier or limit");
+            const auto page = node->peerman->ListAdvertisingEvidenceWork(id, after, limit);
+            adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+            UniValue entries{UniValue::VARR};
+            std::string next;
+            for (const auto& raw : page) {
+                DataStream input{Span<const uint8_t>{raw}};
+                adscoin::AdPrivateEvidenceNotice notice;
+                input >> notice;
+                if (!input.empty() || !notice.ValidShape() || notice.recipient != id)
+                    throw JSONRPCError(RPC_MISC_ERROR, "Invalid review inbox entry");
+                const bool available = store.Read(notice.content).has_value();
+                UniValue item{UniValue::VOBJ};
+                item.pushKV("award", notice.award.GetHex());
+                item.pushKV("evidence", notice.evidence.GetHex());
+                item.pushKV("content", notice.content.GetHex());
+                item.pushKV("available", available);
+                item.pushKV("status", available ? "awaiting_review" : "awaiting_download");
+                entries.push_back(item);
+                next = notice.award.GetHex();
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("entries", entries);
+            result.pushKV("next", page.size() == static_cast<size_t>(limit) ? next : "");
+            return result;
+        },
+    };
+}
+
 RPCHelpMan decryptadvertisingdisputeevidence()
 {
     return RPCHelpMan{"decryptadvertisingdisputeevidence",
