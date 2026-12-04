@@ -101,6 +101,34 @@ public:
         tip = next;
     }
 
+    [[nodiscard]] std::vector<AdAwardSignatureMessage> Save() const {
+        std::vector<AdAwardSignatureMessage> result;
+        for (const auto& [id, entry] : pending) {
+            auto proposal = entry.payload;
+            proposal.award.advertiser_signature = {};
+            proposal.award.exchange_signature = {};
+            if (entry.advertiser)
+                result.push_back({1, 1, proposal, entry.payload.award.advertiser_signature});
+            if (entry.exchange)
+                result.push_back({1, 2, proposal, entry.payload.award.exchange_signature});
+        }
+        return result;
+    }
+
+    void Restore(const uint256& genesis, const uint256& next,
+        uint64_t now, uint64_t max_close_age, const AdPeerValidation& validator,
+        const std::vector<AdAwardSignatureMessage>& saved)
+    {
+        if (saved.size() > MAX_PENDING * 2 || next.IsNull()) return;
+        AdAwardSigningPool trial;
+        trial.tip = next;
+        for (const auto& message : saved)
+            if (message.Verify(genesis, validator))
+                (void)trial.Accept(genesis, message, now, max_close_age);
+        pending.swap(trial.pending);
+        tip = next;
+    }
+
     void Prune(uint64_t now, uint64_t max_close_age) {
         for (auto it = pending.begin(); it != pending.end();) {
             const auto& r = it->second.payload.request;

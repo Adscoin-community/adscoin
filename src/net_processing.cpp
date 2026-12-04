@@ -600,6 +600,7 @@ struct PoADSnapshot {
     std::vector<adscoin::AdEquivocationProof> evidence;
     std::vector<adscoin::AdPoADPreparePool::SavedEntry> prepares;
     std::vector<adscoin::AdPoADViewMessage> views;
+    std::vector<adscoin::AdAwardSignatureMessage> award_signatures;
 
     // Version 1 is the original signing-only snapshot. Version 2 appends
     // bounded proposal and receipt vectors after the original wire fields.
@@ -611,7 +612,8 @@ struct PoADSnapshot {
         }
         if (obj.signing.version >= 3) READWRITE(LIMITED_VECTOR(obj.evidence, 4096));
         if (obj.signing.version >= 4) READWRITE(LIMITED_VECTOR(obj.prepares, 256));
-        if (obj.signing.version == 5) READWRITE(LIMITED_VECTOR(obj.views, 256 * adscoin::AD_QUORUM_SIZE));
+        if (obj.signing.version >= 5) READWRITE(LIMITED_VECTOR(obj.views, 256 * adscoin::AD_QUORUM_SIZE));
+        if (obj.signing.version >= 6) READWRITE(LIMITED_VECTOR(obj.award_signatures, 512));
     }
 };
 std::optional<PoADSnapshot> ReadPoADSnapshot();
@@ -941,6 +943,17 @@ private:
     adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
     adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
     adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
+    std::vector<adscoin::AdAwardSignatureMessage> m_ad_award_restore GUARDED_BY(g_msgproc_mutex);
+    void RestoreAdvertisingAwards(const uint256& genesis, const uint256& tip,
+        uint64_t now, uint64_t max_close_age, const adscoin::AdPeerValidation& validator)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
+    {
+        if (!m_ad_award_restore.empty()) {
+            m_ad_award_signing.Restore(genesis, tip, now, max_close_age, validator, m_ad_award_restore);
+            m_ad_award_restore.clear();
+            m_ad_poad_dirty = true;
+        }
+    }
     adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADViewPool m_ad_poad_view GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADPreparePool m_ad_poad_prepare GUARDED_BY(g_msgproc_mutex);
@@ -2305,6 +2318,8 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
     if (!opts.ignore_incoming_txs) {
         auto saved = ReadPoADSnapshot();
         LOCK(g_msgproc_mutex);
+        if (saved && saved->signing.genesis == m_chainparams.GetConsensus().hashGenesisBlock)
+            m_ad_award_restore = std::move(saved->award_signatures);
         m_ad_poad_restore = std::move(saved);
     }
     // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
@@ -6570,7 +6585,7 @@ std::optional<PoADSnapshot> ReadPoADSnapshot()
         HashVerifier verifier{file};
         PoADSnapshot saved;
         verifier >> saved;
-        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3 && saved.signing.version != 4 && saved.signing.version != 5)
+        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3 && saved.signing.version != 4 && saved.signing.version != 5 && saved.signing.version != 6)
             throw std::runtime_error{"Unsupported PoAD snapshot version"};
         uint256 checksum;
         file >> checksum;
@@ -6623,7 +6638,8 @@ void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
             m_ad_poad_signing.IsAtTip(uint256{})) return;
         saved.emplace();
         saved->signing = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
-        saved->signing.version = 5;
+        saved->signing.version = 6;
+        saved->award_signatures = m_ad_award_restore.empty() ? m_ad_award_signing.Save() : m_ad_award_restore;
         saved->views = m_ad_poad_view.Save();
         saved->prepares = m_ad_poad_prepare.Save();
         for (const auto& [id, proof] : m_ad_equivocation) saved->evidence.push_back(proof);
@@ -7517,6 +7533,8 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             if (!validator.Ready()) return false;
             m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
                 static_cast<uint64_t>(now), policy->max_bids, validator);
+            RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
             m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
                 static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
             const auto accept = [&](const auto& message) {
@@ -7542,6 +7560,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     !message->Verify(params.hashGenesisBlock, validator)) return false;
                 if (!m_ad_award_signing.Accept(params.hashGenesisBlock, *message,
                         static_cast<uint64_t>(now), policy->max_clock_skew_ms)) return false;
+                m_ad_poad_dirty = true;
                 if (!m_ad_peer_cache.Remember(key)) return false;
                 accepted_signature = *message;
                 auto award = m_ad_award_signing.Complete(
@@ -7675,6 +7694,8 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_cache.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
         m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
             static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
