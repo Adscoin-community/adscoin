@@ -45,6 +45,9 @@ struct AdBudgetReservation {
 class AdReservedBudget {
     const uint256 genesis;
     AdCowMap<AdBudgetReservation> records;
+    std::map<uint256, AdBudgetReservation> changes;
+    uint256 parent_tip;
+    friend class AdReservationDb;
     mutable AdCowMap<CAmount> totals;
     mutable AdCowMap<std::set<uint256>> by_campaign;
     using BudgetReader = std::function<std::pair<CAmount, std::set<uint256>>(const uint256&)>;
@@ -100,7 +103,10 @@ public:
     void ReplaceWith(AdReservedBudget&& trial) {
         if (genesis != trial.genesis || !trial.valid)
             throw EvoDbInconsistencyError("Invalid reservation trial ledger");
+        if (parent_tip != trial.parent_tip)
+            throw EvoDbInconsistencyError("Reservation trial parent mismatch");
         records = std::move(trial.records);
+        changes = std::move(trial.changes);
         totals = std::move(trial.totals);
         by_campaign = std::move(trial.by_campaign);
         read_budget = std::move(trial.read_budget);
@@ -129,6 +135,7 @@ public:
         totals.Set(r.campaign, Reserved(r.campaign) + r.Outstanding());
         by_campaign.Set(r.campaign, std::move(ids));
         records.Set(id, r);
+        changes.insert_or_assign(id, r);
         return true;
     }
     [[nodiscard]] std::optional<AdAuthorizedClaim> Consume(
@@ -149,6 +156,7 @@ public:
         totals.Set(updated.campaign, Reserved(updated.campaign) - claim->price.gross);
         if (updated.Outstanding() == 0) RemoveOutstanding(updated.campaign, event.auction_id);
         records.Set(event.auction_id, updated);
+        changes.insert_or_assign(event.auction_id, updated);
         return claim;
     }
     // Expiry is not sufficient if a dispute or unresolved claim exists.
@@ -164,12 +172,14 @@ public:
         updated.released = true;
         RemoveOutstanding(updated.campaign, id);
         records.Set(id, updated);
+        changes.insert_or_assign(id, updated);
         return true;
     }
     [[nodiscard]] std::optional<AdBudgetReservation> Read(const uint256& id) const {
         const auto* value = records.Find(id);
         return value ? std::optional<AdBudgetReservation>{*value} : std::nullopt;
     }
+    [[nodiscard]] const std::map<uint256, AdBudgetReservation>& Changes() const { return changes; }
     // Full materialization is reserved for the existing persistence boundary.
     [[nodiscard]] std::map<uint256, AdBudgetReservation> Records() const { return records.Materialize(); }
 };
