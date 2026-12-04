@@ -62,9 +62,15 @@ std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<C
     const std::function<bool(const CTransaction&, CAmount)>& reserve_fee);
 
 namespace {
-// Retry the exact previously funded bytes before constructing a replacement.
-// The normal mempool checks still apply; no new budget is reserved on replay.
-static std::optional<uint256> ReplayReservedAdTransaction(CWallet& wallet,
+// Only absence or a confirmed spent input permits constructing a different
+// transaction. Temporary rejection, unreadable storage and policy changes
+// must not trigger an additional funded attempt.
+struct AdReplayResult {
+    std::optional<uint256> txid;
+    bool may_rebuild{false};
+};
+
+static AdReplayResult ReplayReservedAdTransaction(CWallet& wallet,
     node::NodeContext& node, const uint256& genesis, const uint256& work,
     bool penalty, const std::vector<uint8_t>& payload, CAmount max_fee)
 {
@@ -72,24 +78,46 @@ static std::optional<uint256> ReplayReservedAdTransaction(CWallet& wallet,
     {
         LOCK(wallet.cs_wallet);
         WalletBatch batch(wallet.GetDatabase());
+        if (!batch.HasAdReservedTransaction(genesis, work, penalty))
+            return {std::nullopt, true};
         if (!batch.ReadAdReservedTransaction(genesis, work, penalty, saved))
-            return std::nullopt;
+            return {};
     }
     const auto& [fee, tx] = saved;
-    if (fee <= 0 || fee > max_fee || tx.vExtraPayload != payload ||
+    if (fee <= 0 || fee > max_fee || tx.vExtraPayload != payload || tx.vin.size() != 2 ||
         tx.nType != (penalty ? TRANSACTION_ADSCOIN_AD_NODE_SLASH : TRANSACTION_ADSCOIN_AD_SETTLEMENT))
-        return std::nullopt;
+        return {};
     const auto signed_ref = MakeTransactionRef(tx);
+    {
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch(wallet.GetDatabase());
+        if (!batch.HasAdTransactionFeeReceipt(genesis, signed_ref->GetHash(), penalty, fee))
+            return {};
+    }
     bilingual_str error;
-    if (node::BroadcastTransactionWithAdmission(node, signed_ref, error, fee, true, false,
+    const auto result = node::BroadcastTransactionWithAdmission(node, signed_ref, error, fee, true, false,
         [&](CAmount actual_fee) {
             if (actual_fee != fee) return false;
             LOCK(wallet.cs_wallet);
             WalletBatch batch(wallet.GetDatabase());
             return batch.HasAdTransactionFeeReceipt(genesis, signed_ref->GetHash(), penalty, fee);
-        }) != TransactionError::OK)
-        return std::nullopt;
-    return signed_ref->GetHash();
+        });
+    if (result == TransactionError::OK || result == TransactionError::ALREADY_IN_CHAIN)
+        return {signed_ref->GetHash(), false};
+    if (result == TransactionError::MISSING_INPUTS) {
+        LOCK(cs_main);
+        if (node.chainman->IsInitialBlockDownload()) return {};
+        const auto& view = node.chainman->ActiveChainstate().CoinsTip();
+        // Only replace when the ordinary fee input is no longer available
+        // on the active chain, not merely spent by a mempool competitor.
+        // The protected input must still exist; otherwise reconciliation
+        // should determine whether this operation is already settled.
+        if (!view.AccessCoin(tx.vin[0].prevout).IsSpent() &&
+            view.AccessCoin(tx.vin[1].prevout).IsSpent())
+            return {std::nullopt, true};
+    }
+    LogPrint(BCLog::NET, "Reserved advertising transaction replay deferred: %s\n", error.original);
+    return {};
 }
 
 struct AdvertisingPenaltyWorker {
@@ -220,8 +248,9 @@ struct AdvertisingPenaltyWorker {
                 WalletBatch batch(selected->GetDatabase());
                 return batch.ReserveAdTransactionFee(genesis, id, tx, true, fee, budget, total);
             };
-            auto sent = ReplayReservedAdTransaction(*selected, *node, genesis, id, true, payload, max_fee);
-            if (!sent) sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
+            const auto replay = ReplayReservedAdTransaction(*selected, *node, genesis, id, true, payload, max_fee);
+            auto sent = replay.txid;
+            if (!sent && replay.may_rebuild) sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
                 max_fee, reserve);
             if (sent) {
                 state.failures = 0;
@@ -665,9 +694,10 @@ struct AdvertisingSettlementWorker {
                 }
                 return true;
             };
-            auto submitted = ReplayReservedAdTransaction(*selected, *node,
+            const auto replay = ReplayReservedAdTransaction(*selected, *node,
                 Params().GetConsensus().hashGenesisBlock, commitment, false, state.payload, max_fee);
-            if (!submitted) submitted = TryAutomaticAdvertisingSettlement(selected, *node,
+            auto submitted = replay.txid;
+            if (!submitted && replay.may_rebuild) submitted = TryAutomaticAdvertisingSettlement(selected, *node,
                 state.payload, max_fee, reserve);
             if (submitted) {
                 state.txid = *submitted;

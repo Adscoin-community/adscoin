@@ -382,6 +382,12 @@ public:
             saved == fee;
     }
 
+    bool HasAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
+    {
+        return m_batch->Exists(std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work)));
+    }
+
     bool ReadAdReservedTransaction(const uint256& genesis, const uint256& work,
         bool penalty, std::pair<int64_t, CMutableTransaction>& saved)
     {
