@@ -18,6 +18,7 @@
 #include <random.h>
 #include <util/moneystr.h>
 #include <map>
+#include <functional>
 #include <optional>
 
 #include <coinjoin/client.h>
@@ -41,7 +42,8 @@
 
 namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
-    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee);
+    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
+    const std::function<bool(CAmount)>& reserve_fee);
 
 namespace {
 struct AdvertisingSettlementWorker {
@@ -80,12 +82,79 @@ struct AdvertisingSettlementWorker {
     };
     bool loaded{false};
     bool dirty{false};
+    bool budget_ready{false};
+    CAmount reserved_total{0};
 
     static uint256 WalletId(const std::string& name)
     {
         HashWriter writer;
         writer << std::string_view{"AdsCoin/SettlementWorker/v1"} << name;
         return writer.GetHash();
+    }
+
+    struct Budget {
+        uint8_t version{1};
+        uint256 genesis;
+        uint256 wallet;
+        CAmount total{0};
+        SERIALIZE_METHODS(Budget, obj) {
+            READWRITE(obj.version, obj.genesis, obj.wallet, obj.total);
+        }
+    };
+
+    static fs::path BudgetPath(WalletContext& context, const std::string& name)
+    {
+        return context.args->GetDataDirNet() /
+            fs::u8path("adsettlement-budget-" + WalletId(name).GetHex() + ".dat");
+    }
+
+    bool SaveBudget(WalletContext& context, const std::string& name, CAmount total)
+    {
+        const auto path = BudgetPath(context, name);
+        const auto tmp = context.args->GetDataDirNet() /
+            fs::u8path(strprintf("adsettlement-budget.%016x.tmp", GetRand<uint64_t>()));
+        AutoFile file{fsbridge::fopen(tmp, "wb")};
+        if (file.IsNull()) return false;
+        bool written{false};
+        try {
+            HashedSourceWriter writer{file};
+            writer << Budget{1, Params().GetConsensus().hashGenesisBlock, WalletId(name), total};
+            file << writer.GetHash();
+            written = FileCommit(file.Get());
+        } catch (const std::exception& e) {
+            LogPrintf("Settlement budget write failed: %s\n", e.what());
+        }
+        const bool closed = file.fclose() == 0;
+        if (written && closed && RenameOver(tmp, path)) return true;
+        remove(tmp);
+        return false;
+    }
+
+    bool LoadBudget(WalletContext& context, const std::string& name)
+    {
+        const auto path = BudgetPath(context, name);
+        AutoFile file{fsbridge::fopen(path, "rb")};
+        if (file.IsNull()) {
+            std::error_code ec;
+            if (fs::exists(path, ec) || ec) return false;
+            // Do not recreate a missing ledger once initialized in this process.
+            if (reserved_total != 0) return false;
+            return SaveBudget(context, name, 0);
+        }
+        try {
+            Budget budget;
+            HashVerifier verifier{file};
+            verifier >> budget;
+            uint256 checksum;
+            file >> checksum;
+            if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
+                std::ferror(file.Get()) || budget.version != 1 ||
+                budget.genesis != Params().GetConsensus().hashGenesisBlock ||
+                budget.wallet != WalletId(name) || !MoneyRange(budget.total) ||
+                budget.total < reserved_total) return false;
+            reserved_total = budget.total;
+            return true;
+        } catch (const std::exception&) { return false; }
     }
 
     void Load(WalletContext& context, const std::string& name)
@@ -147,7 +216,7 @@ struct AdvertisingSettlementWorker {
         return false;
     }
 
-    void Tick(WalletContext& context, const std::string& name, CAmount max_fee)
+    void Tick(WalletContext& context, const std::string& name, CAmount max_fee, CAmount budget)
     {
         auto* node = context.node_context;
         if (!node || !node->peerman || !node->chainman || !node->mempool) return;
@@ -156,6 +225,13 @@ struct AdvertisingSettlementWorker {
             if (wallet->GetName() == name) { selected = wallet; break; }
         }
         if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions()) return;
+        if (!budget_ready) {
+            budget_ready = LoadBudget(context, name);
+            if (!budget_ready) {
+                LogPrintf("Automatic settlement paused: budget ledger unavailable\n");
+                return;
+            }
+        }
         if (!loaded) Load(context, name);
         auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
         if (!ids) return;
@@ -239,7 +315,21 @@ struct AdvertisingSettlementWorker {
                     }
                 } catch (const std::exception&) { continue; }
             }
-            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node, state.payload, max_fee);
+            if (reserved_total >= budget) return;
+            const auto remaining = budget - reserved_total;
+            const auto reserve = [&](CAmount fee) {
+                if (!budget_ready || fee <= 0 || fee > max_fee ||
+                    fee > budget - reserved_total) return false;
+                const auto total = reserved_total + fee;
+                if (!SaveBudget(context, name, total)) {
+                    budget_ready = false;
+                    return false;
+                }
+                reserved_total = total;
+                return true;
+            };
+            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node,
+                state.payload, std::min(max_fee, remaining), reserve);
             if (submitted) {
                 state.txid = *submitted;
                 state.failures = 0;
@@ -389,16 +479,19 @@ void StartWallets(WalletContext& context)
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
     if (context.args->IsArgSet("-adsettlementwallet") &&
-        context.args->IsArgSet("-adsettlementmaxfee")) {
+        context.args->IsArgSet("-adsettlementmaxfee") &&
+        context.args->IsArgSet("-adsettlementbudget")) {
         const auto max_fee = ParseMoney(context.args->GetArg("-adsettlementmaxfee", ""));
-        if (max_fee && MoneyRange(*max_fee) && *max_fee > 0) {
+        const auto budget = ParseMoney(context.args->GetArg("-adsettlementbudget", ""));
+        if (max_fee && MoneyRange(*max_fee) && *max_fee > 0 &&
+            budget && MoneyRange(*budget) && *budget > 0) {
             const auto name = context.args->GetArg("-adsettlementwallet", "");
             auto worker = std::make_shared<AdvertisingSettlementWorker>();
-            context.scheduler->scheduleEvery([&context, name, max_fee, worker] {
-                worker->Tick(context, name, *max_fee);
+            context.scheduler->scheduleEvery([&context, name, max_fee, budget, worker] {
+                worker->Tick(context, name, *max_fee, *budget);
             }, 30s);
         } else {
-            LogPrintf("Automatic advertising settlement disabled: invalid fee cap\n");
+            LogPrintf("Automatic advertising settlement disabled: invalid fee cap or budget\n");
         }
     }
 }
