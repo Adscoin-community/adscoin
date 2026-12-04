@@ -29,13 +29,13 @@ class AdNodeDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_node_v2"}, id);
+        return std::make_pair(std::string{"ads_ad_node_v3"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_node_undo_v2"}, block);
+        return std::make_pair(std::string{"ads_ad_node_undo_v3"}, block);
     }
     static auto BondKey(const COutPoint& bond) {
-        return std::make_pair(std::string{"ads_ad_node_bond_v2"}, bond);
+        return std::make_pair(std::string{"ads_ad_node_bond_v3"}, bond);
     }
     // Compare the immutable registration bytes, including the original signature.
     static bool SameRegistration(const AdNodeState& a, const AdNodeState& b) {
@@ -46,11 +46,17 @@ class AdNodeDb {
             a.bond == b.bond && a.registered_height == b.registered_height;
     }
     static bool ValidUpdate(const AdNodeState& previous, const AdNodeState& next) {
-        return SameRegistration(previous, next) &&
-            next.update_sequence > previous.update_sequence &&
-            next.updated_height >= previous.updated_height;
+        if (!SameRegistration(previous, next) || previous.IsExited() ||
+            next.update_sequence < previous.update_sequence ||
+            next.updated_height < previous.updated_height) return false;
+        if (next.update_sequence == previous.update_sequence) {
+            return next.IsExited() && next.updated_height == previous.updated_height &&
+                next.current_operator_key == previous.current_operator_key &&
+                next.current_service_hash == previous.current_service_hash;
+        }
+        return true;
     }
-    static std::string TipKey() { return "ads_ad_node_tip_v2"; }
+    static std::string TipKey() { return "ads_ad_node_tip_v3"; }
 
 public:
     AdNodeDb(CEvoDB& database, const uint256& genesis_hash)
@@ -94,6 +100,7 @@ public:
                 return false;
             const auto previous = Read(id);
             if (previous && !ValidUpdate(*previous, value)) return false;
+            if (!previous && value.IsExited()) return false;
             if (!value.bond.IsNull() && !bonds.insert(value.bond).second) return false;
             if (!previous && !value.bond.IsNull() && db.Exists(BondKey(value.bond)))
                 return false;
@@ -120,6 +127,7 @@ public:
             const auto state = Read(entry.id);
             if (entry.id.IsNull() || !state ||
                 !current.emplace(entry.id, *state).second) return false;
+            if (!entry.existed && state->IsExited()) return false;
             if (entry.existed && (first_block || !entry.previous.ValidShape() ||
                 entry.previous.registration.Id(genesis) != entry.id ||
                 !ValidUpdate(entry.previous, *state))) return false;
