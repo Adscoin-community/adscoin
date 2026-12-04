@@ -642,6 +642,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
@@ -6656,6 +6657,34 @@ std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
     }
 }
 
+std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal(
+    const std::optional<uint256>& after, uint256& commitment)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
+        for (; it != m_ad_poad_proposals.end(); ++it) {
+            if (m_ad_poad_signing.Complete(params.hashGenesisBlock, it->first)) continue;
+            DataStream stream{};
+            stream << it->second;
+            commitment = it->first;
+            return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD proposal queue unavailable: %s\n", e.what());
+    }
+    return std::nullopt;
+}
+
 bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6745,6 +6774,8 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 // invalidate a vote already admitted by the bounded pool.
                 (void)m_ad_peer_cache.Remember(key);
                 m_ad_poad_dirty = true;
+                if (m_ad_poad_proposals.size() < 256)
+                    m_ad_poad_proposals.try_emplace(commitment, message->proposal);
                 accepted_vote = *message;
                 if (!was_complete) {
                     const auto cert = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment);
@@ -6833,6 +6864,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             ++forwarded;
         });
         if (completed_poad) {
+            m_ad_poad_proposals.erase(completed_poad->certificate.commitment);
             size_t cert_forwarded{0};
             const auto cert_bytes = GetSerializeSize(*completed_poad);
             m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
