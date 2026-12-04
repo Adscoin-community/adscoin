@@ -5,6 +5,7 @@
 
 #include <consensus/amount.h>
 #include <hash.h>
+#include <llmq/params.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
 #include <uint256.h>
@@ -58,6 +59,29 @@ inline uint256 TreasuryAuthorizationHash(const uint256& genesis,
         h << in.prevout << in.nSequence;
     }
     h << tx.vout << tx.nLockTime;
+    return h.GetHash();
+}
+
+// One request ID per proposal, epoch and quorum. Conflicting transaction
+// bodies in the same session cannot receive another honest member vote.
+// A new epoch permits a fresh certificate after the previous window expires.
+inline uint256 TreasuryRequestId(const uint256& genesis, const TreasuryAuthorization& auth)
+{
+    HashWriter h;
+    h << std::string_view{"AdsCoin/Treasury/Request/v1"} << genesis
+      << auth.proposal_id << auth.epoch_height << auth.quorum_hash;
+    return h.GetHash();
+}
+
+// Exactly the existing LLMQ SignHash wire preimage. Keep the treasury
+// consensus helper independent of the node-only signature manager.
+inline uint256 TreasuryQuorumSigningHash(const uint256& genesis,
+                                          const CTransaction& tx,
+                                          const TreasuryAuthorization& auth)
+{
+    HashWriter h;
+    h << Consensus::LLMQType::ADSCOIN_TREASURY_25_76 << auth.quorum_hash
+      << TreasuryRequestId(genesis, auth) << TreasuryAuthorizationHash(genesis, tx, auth);
     return h.GetHash();
 }
 
