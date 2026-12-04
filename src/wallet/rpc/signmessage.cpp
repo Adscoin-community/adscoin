@@ -6,6 +6,7 @@
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delegation_db.h>
 #include <adscoin/ad_dispute_crypto.h>
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_claim_db.h>
@@ -746,9 +747,12 @@ RPCHelpMan publishadvertisingdelegation()
 RPCHelpMan listadvertisingdelegations()
 {
     return RPCHelpMan{"listadvertisingdelegations",
-        "List valid locally known delivery delegation proposals. Multiple proposals may coexist; none is authoritative for settlement.",
+        "Read the confirmed delivery delegation and locally known proposals. Only the confirmed certificate is authoritative for settlement.",
         {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"}},
         RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "confirmed", "A delegation is recorded on the active chain"},
+            {RPCResult::Type::NUM, "confirmed_height", "Confirmation height or zero"},
+            {RPCResult::Type::STR, "confirmed_payload", "Confirmed certificate hex or empty"},
             {RPCResult::Type::BOOL, "multiple", "More than one proposal"},
             {RPCResult::Type::ARR, "proposals", "Locally authenticated proposals", {{RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "commitment", "Delegation commitment"},
@@ -763,6 +767,27 @@ RPCHelpMan listadvertisingdelegations()
             const auto award = ParseHashV(request.params[0], "award");
             const auto genesis = Params().GetConsensus().hashGenesisBlock;
             const auto proposals = node->peerman->GetAdvertisingDelegations(award);
+            uint32_t confirmed_height{0};
+            std::string confirmed_payload;
+            {
+                LOCK(cs_main);
+                if (!node->chainman || node->chainman->IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb ||
+                    !adscoin::AdvertisingScheduledAt(tip->nHeight, Params().GetConsensus()))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+                adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+                if (!delegations.IsAtTip(tip->GetBlockHash()))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Delegation state unavailable");
+                if (const auto record = delegations.Read(award)) {
+                    DataStream wire{};
+                    wire << record->certificate;
+                    confirmed_payload = HexStr(wire);
+                    confirmed_height = record->height;
+                }
+            }
             UniValue entries{UniValue::VARR};
             for (const auto& raw : proposals) {
                 DataStream input{Span<const uint8_t>{raw}};
@@ -777,6 +802,9 @@ RPCHelpMan listadvertisingdelegations()
                 entries.push_back(entry);
             }
             UniValue result{UniValue::VOBJ};
+            result.pushKV("confirmed", confirmed_height != 0);
+            result.pushKV("confirmed_height", static_cast<int64_t>(confirmed_height));
+            result.pushKV("confirmed_payload", confirmed_payload);
             result.pushKV("multiple", proposals.size() > 1);
             result.pushKV("proposals", entries);
             return result;
@@ -877,17 +905,20 @@ RPCHelpMan signadvertisingdelegation()
             adscoin::AdReservationDb reservations(*evo->evodb, genesis);
             adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
             adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
             const auto block = tip->GetBlockHash();
             if (!policy || !awards.IsAtTip(block) || !campaigns.IsAtTip(block) ||
-                !reservations.IsAtTip(block) || !disputes.IsAtTip(block) || !nodes.IsAtTip(block))
+                !reservations.IsAtTip(block) || !disputes.IsAtTip(block) || !nodes.IsAtTip(block) || !delegations.IsAtTip(block))
                 throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            if (delegations.Read(award_id))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Award already has a confirmed delegation");
             const auto award = awards.Read(award_id);
             if (!award) throw JSONRPCError(RPC_INVALID_PARAMETER, "Award unavailable");
             const auto campaign = campaigns.Read(award->award.campaign_id);
             const auto reservation = reservations.ReadRecord(block, award_id);
             const auto dispute = disputes.ReadRecord(block, award_id);
             const auto replacement_state = nodes.Read(replacement);
-            if (!campaign || !campaign->IsOpen() || !reservation || reservation->released ||
+            if (!campaign || !campaign->IsOpen() || static_cast<uint64_t>(tip->nHeight) + 1 >= campaign->campaign.expiry_height || !reservation || reservation->released ||
                 reservation->Outstanding() <= 0 || reservation->award_commitment != award->award.Commitment(genesis) ||
                 static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
                 (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
