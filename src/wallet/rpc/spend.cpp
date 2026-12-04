@@ -1287,7 +1287,7 @@ RPCHelpMan settleadvertising()
             {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Certified settlement payload or local 32-byte PoAD commitment"},
             {"fee_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Confirmed ordinary wallet input; omit with fee_vout for automatic selection"},
             {"fee_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Fee input output index"},
-            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Miner fee; required as an explicit spending limit"},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Miner fee; omit to estimate using wallet fee policy"},
             {"broadcast", RPCArg::Type::BOOL, RPCArg::Default{false}, "Submit signed transaction to the mempool and relay"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
@@ -1324,10 +1324,11 @@ RPCHelpMan settleadvertising()
             const auto settlement = adscoin::DecodeAdSettlement(CTransaction{tx});
             if (!settlement) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed certified settlement");
             const bool automatic = request.params[1].isNull() && request.params[2].isNull();
-            if (request.params[1].isNull() != request.params[2].isNull() || request.params[3].isNull())
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify fee and either both fee input fields or neither");
-            const auto fee = AmountFromValue(request.params[3]);
-            if (fee <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid miner fee");
+            if (request.params[1].isNull() != request.params[2].isNull())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify both fee input fields or neither");
+            const bool estimate_fee = request.params[3].isNull();
+            CAmount fee = estimate_fee ? 0 : AmountFromValue(request.params[3]);
+            if (!estimate_fee && fee <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid miner fee");
             const bool broadcast = !request.params[4].isNull() && request.params[4].get_bool();
             COutPoint fee_input;
             if (!automatic) {
@@ -1367,24 +1368,55 @@ RPCHelpMan settleadvertising()
             EnsureWalletIsUnlocked(*wallet);
             if (fee > wallet->m_default_max_tx_fee)
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee exceeds wallet maximum");
+            const auto& amounts = validated->amounts;
+            tx.vin.emplace_back(campaign->escrow);
+            for (const auto& [script, value] : amounts.payouts)
+                tx.vout.emplace_back(value, script);
+            if (amounts.remaining > 0)
+                tx.vout.emplace_back(amounts.remaining, adscoin::AdEscrowScript(proposal.batch.campaign_id));
+            const auto estimate = [&](const COutPoint& input, const CTxOut& output) -> std::optional<CAmount> {
+                const int input_size = CalculateMaximumSignedInputSize(output, wallet.get(), nullptr);
+                if (input_size <= 0) return std::nullopt;
+                CMutableTransaction trial{tx};
+                trial.vin.emplace_back(input);
+                trial.vout.emplace_back(output);
+                // The unsigned fee input already contributes its empty-input bytes.
+                // Adding the full signed-input estimate is conservative and also
+                // covers compact-size boundary changes.
+                const auto size = GetSerializeSize(CTransaction{trial}) + input_size;
+                CCoinControl control;
+                FeeCalculation calculation;
+                const auto rate = GetMinimumFeeRate(*wallet, control, &calculation);
+                if (rate == CFeeRate(0) ||
+                    (calculation.reason == FeeReason::FALLBACK && !wallet->m_allow_fallback_fee))
+                    return std::nullopt;
+                const auto required = std::max(rate, wallet->chain().mempoolMinFee()).GetFee(size);
+                if (required <= 0 || required > wallet->m_default_max_tx_fee ||
+                    required > output.nValue) return std::nullopt;
+                return required;
+            };
             if (automatic) {
                 CCoinControl control;
                 control.m_min_depth = 1;
                 CoinFilterParams filter;
-                filter.min_amount = fee;
+                filter.min_amount = estimate_fee ? 1 : fee;
                 CAmount best{MAX_MONEY};
                 for (const auto& output : AvailableCoins(*wallet, &control, std::nullopt, filter).All()) {
                     if (!output.spendable || !output.safe || output.outpoint == campaign->escrow ||
                         adscoin::AdEscrowCampaign(output.txout.scriptPubKey) ||
                         adscoin::AdNodeBondId(output.txout.scriptPubKey)) continue;
                     const auto& confirmed = view.AccessCoin(output.outpoint);
-                    if (confirmed.IsSpent() || confirmed.out.nValue < fee ||
+                    if (confirmed.IsSpent() || !MoneyRange(confirmed.out.nValue) ||
                         confirmed.out.nValue > best) continue;
-                    if (confirmed.out.nValue > fee &&
-                        IsDust(CTxOut{confirmed.out.nValue - fee, confirmed.out.scriptPubKey},
+                    const auto candidate_fee = estimate_fee ? estimate(output.outpoint, confirmed.out)
+                        : std::optional<CAmount>{fee};
+                    if (!candidate_fee || confirmed.out.nValue < *candidate_fee) continue;
+                    if (confirmed.out.nValue > *candidate_fee &&
+                        IsDust(CTxOut{confirmed.out.nValue - *candidate_fee, confirmed.out.scriptPubKey},
                                wallet->chain().relayDustFee())) continue;
                     best = confirmed.out.nValue;
                     fee_input = output.outpoint;
+                    fee = *candidate_fee;
                 }
                 if (fee_input.IsNull())
                     throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "No confirmed spendable fee input");
@@ -1395,13 +1427,12 @@ RPCHelpMan settleadvertising()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary fee input");
             if (wallet->IsSpent(fee_input) || !wallet->IsMine(fee_input))
                 throw JSONRPCError(RPC_WALLET_ERROR, "Fee input does not belong to wallet");
-            tx.vin.emplace_back(campaign->escrow);
+            if (estimate_fee && !automatic) {
+                const auto estimated = estimate(fee_input, coin.out);
+                if (!estimated) throw JSONRPCError(RPC_WALLET_ERROR, "Cannot estimate an affordable settlement fee");
+                fee = *estimated;
+            }
             tx.vin.emplace_back(fee_input);
-            const auto& amounts = validated->amounts;
-            for (const auto& [script, value] : amounts.payouts)
-                tx.vout.emplace_back(value, script);
-            if (amounts.remaining > 0)
-                tx.vout.emplace_back(amounts.remaining, adscoin::AdEscrowScript(proposal.batch.campaign_id));
             if (coin.out.nValue > fee) {
                 tx.vout.emplace_back(coin.out.nValue - fee, coin.out.scriptPubKey);
                 if (IsDust(tx.vout.back(), wallet->chain().relayDustFee()))
@@ -1414,7 +1445,10 @@ RPCHelpMan settleadvertising()
                 tx.vin[1].scriptSig.empty() || !tx.vin[0].scriptSig.empty())
                 throw JSONRPCError(RPC_WALLET_ERROR, "Ordinary input signing failed");
             const CTransaction signed_tx{tx};
-            if (fee < GetRequiredFee(*wallet, GetSerializeSize(signed_tx)))
+            const auto signed_size = GetSerializeSize(signed_tx);
+            if (estimate_fee && fee < wallet->chain().mempoolMinFee().GetFee(signed_size))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Estimated fee below current mempool minimum");
+            if (fee < GetRequiredFee(*wallet, signed_size))
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee too low");
             adscoin::AdPendingView pending(*evo->evodb, params, *tip, view);
             if (!pending.Ready() || !pending.Apply(signed_tx))
