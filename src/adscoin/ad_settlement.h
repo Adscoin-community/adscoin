@@ -18,6 +18,11 @@ struct AdSettlement {
     }
     static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32 + 4)
         + (1 + 32 + AD_QUORUM_THRESHOLD * (1 + 65));
+    static constexpr size_t MAX_WIRE_BYTES = HEADER_SIZE + 3 + MAX_EVENTS * 330;
+    [[nodiscard]] bool ValidShape() const {
+        return version == 3 && batch.ValidShape() && events.size() == batch.count &&
+            events.size() <= MAX_EVENTS && certificate.version == 1 && !certificate.commitment.IsNull();
+    }
 };
 
 inline std::optional<AdSettlement> DecodeAdSettlement(const CTransaction& tx)
