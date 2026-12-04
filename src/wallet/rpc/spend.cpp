@@ -1281,7 +1281,8 @@ RPCHelpMan exitadvertisingnode()
 // wait for validation callbacks serviced by its own scheduler.
 static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext* node, const std::string& hex, COutPoint fee_input,
-    bool automatic, bool estimate_fee, CAmount fee, bool broadcast, bool wait_callback)
+    bool automatic, bool estimate_fee, CAmount fee, bool broadcast, bool wait_callback,
+    std::optional<CAmount> auto_fee_cap = std::nullopt)
 {
     if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
     constexpr size_t limit = adscoin::AdSettlement::HEADER_SIZE + 3 + adscoin::AdSettlement::MAX_EVENTS * 330;
@@ -1328,6 +1329,10 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     auto& view = chainman.ActiveChainstate().CoinsTip();
     LOCK(wallet->cs_wallet);
     EnsureWalletIsUnlocked(*wallet);
+    if (auto_fee_cap && (!wallet->GetBroadcastTransactions() ||
+        wallet->GetLastBlockHash() != tip->GetBlockHash() ||
+        !(wallet->IsMine(CTxDestination{PKHash(CKeyID{campaign->campaign.advertiser_key})}) & ISMINE_SPENDABLE)))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Automatic settlement wallet not ready or not campaign owner");
     if (fee > wallet->m_default_max_tx_fee)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee exceeds wallet maximum");
     const auto& amounts = validated->amounts;
@@ -1354,7 +1359,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
             return std::nullopt;
         const auto required = std::max(rate, wallet->chain().mempoolMinFee()).GetFee(size);
         if (required <= 0 || required > wallet->m_default_max_tx_fee ||
-            required > output.nValue) return std::nullopt;
+            required > output.nValue || (auto_fee_cap && required > *auto_fee_cap)) return std::nullopt;
         return required;
     };
     if (automatic) {
@@ -1432,6 +1437,31 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     }
     result.pushKV("broadcast", broadcast);
     return result;
+}
+
+// Called by the wallet scheduler. Never wait on validation callbacks here.
+bool TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
+    node::NodeContext& node, const uint256& commitment, CAmount max_fee)
+{
+    if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
+        !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||
+        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+    try {
+        const auto payload = node.peerman->GetAdvertisingPoAD(commitment);
+        if (!payload) return false;
+        const auto result = BuildAdvertisingSettlement(wallet, &node, HexStr(*payload),
+            COutPoint{}, true, true, 0, true, false, max_fee);
+        LogPrint(BCLog::NET, "Automatic advertising settlement submitted: %s\n",
+            result["txid"].get_str());
+        return true;
+    } catch (const UniValue& error) {
+        LogPrint(BCLog::NET, "Automatic advertising settlement deferred: %s\n", error.write());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Automatic advertising settlement database unavailable: %s\n", e.what());
+    } catch (const std::exception& e) {
+        LogPrint(BCLog::NET, "Automatic advertising settlement failed: %s\n", e.what());
+    }
+    return false;
 }
 
 RPCHelpMan settleadvertising()
