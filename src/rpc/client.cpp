@@ -38,6 +38,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     {"listadvertisingpoad", 1, "limit"},
     {"getadvertisingsettlementstatus", 1, "limit"},
     {"getadvertisingpenaltystatus", 1, "limit"},
+    {"changeadvertisingpoadview", 2, "round"},
+    {"changeadvertisingpoadview", 3, "apply"},
     {"prepareadvertisingpoad", 2, "round"},
     {"prepareadvertisingpoad", 3, "broadcast"},
     {"createadvertisingpoad", 0, "events"},
