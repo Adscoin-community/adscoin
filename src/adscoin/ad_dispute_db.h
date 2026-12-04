@@ -277,6 +277,12 @@ public:
             ids.insert(ids.end(), it->second.begin(), it->second.end());
         return ids;
     }
+    [[nodiscard]] AdDisputeLedger BeginLedger(const uint256& parent) const {
+        auto records = ReadLazy(parent);
+        auto pending = ReadPending();
+        return AdDisputeLedger(genesis, std::move(records),
+            std::move(pending.campaigns), pending.deadlines);
+    }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
             db.Exists(TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
