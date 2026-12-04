@@ -490,6 +490,24 @@ public:
             }
         } catch (const std::exception&) { return false; }
     }
+    // Durable, unsigned failover suggestions. These are not authorizations.
+    bool ReadAdFailoverSuggestion(const uint256& genesis, const uint256& award,
+        std::vector<uint8_t>& payload)
+    {
+        payload.clear();
+        const auto key = std::make_pair(std::string{"adfailoversuggestionv1"}, std::make_pair(genesis, award));
+        return !m_batch->Exists(key) || (m_batch->Read(key, payload) && payload.size() == 64);
+    }
+    bool WriteAdFailoverSuggestion(const uint256& genesis, const uint256& award,
+        const std::vector<uint8_t>& payload)
+    {
+        if (genesis.IsNull() || award.IsNull() || payload.size() != 64 || HasActiveTxn()) return false;
+        std::vector<uint8_t> previous;
+        if (!ReadAdFailoverSuggestion(genesis, award, previous)) return false;
+        if (previous == payload) return true;
+        return WriteIC(std::make_pair(std::string{"adfailoversuggestionv1"}, std::make_pair(genesis, award)),
+            payload, !previous.empty());
+    }
     bool WriteAdRequestJournal(const uint256& genesis, const uint256& opportunity,
         const std::vector<uint8_t>& expected, const std::vector<uint8_t>& payload)
     {

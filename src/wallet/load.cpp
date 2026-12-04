@@ -13,6 +13,7 @@
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_dispute.h>
+#include <adscoin/ad_delegation_db.h>
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_award_signing.h>
@@ -1304,6 +1305,127 @@ void StartWallets(WalletContext& context)
             }
         }
     }, 2s);
+    // Monitor only locally journaled publisher requests. No unlocked wallet,
+    // private key or spending authority is needed to produce suggestions.
+    struct FailoverObservation {
+        uint256 anchor, original, replacement;
+        std::chrono::steady_clock::time_point first, last;
+    };
+    struct FailoverScan {
+        uint256 cursor;
+        std::map<uint256, FailoverObservation> observations;
+    };
+    auto failover_scans = std::make_shared<std::map<std::string, FailoverScan>>();
+    context.scheduler->scheduleEvery([&context, failover_scans] {
+        auto* node = context.node_context;
+        if (!node || !node->peerman || !node->chainman || node->chainman->IsInitialBlockDownload()) {
+            failover_scans->clear(); return;
+        }
+        const auto live = node->peerman->LiveAdvertisingDeliveryKeys();
+        if (!live || live->empty()) { failover_scans->clear(); return; }
+        const auto load = node->peerman->AdvertisingAssignmentLoad().second;
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        const auto clock = std::chrono::steady_clock::now();
+        const auto wallets = GetWallets(context);
+        std::set<std::string> loaded;
+        for (const auto& wallet : wallets) loaded.insert(wallet->GetName());
+        for (auto it = failover_scans->begin(); it != failover_scans->end();) {
+            if (!loaded.count(it->first)) it = failover_scans->erase(it); else ++it;
+        }
+        for (const auto& wallet : wallets) {
+            auto& scan = (*failover_scans)[wallet->GetName()];
+            for (auto it = scan.observations.begin(); it != scan.observations.end();) {
+                if (clock - it->second.last > std::chrono::minutes{3}) it = scan.observations.erase(it);
+                else ++it;
+            }
+            try {
+                std::vector<std::pair<uint256, std::vector<uint8_t>>> records;
+                bool more{false};
+                {
+                    LOCK(wallet->cs_wallet);
+                    WalletBatch journal(wallet->GetDatabase());
+                    if (!journal.ListAdRequestJournal(genesis, scan.cursor, 32, records, more)) {
+                        scan = {}; continue;
+                    }
+                }
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                const auto wall = GetTime<std::chrono::milliseconds>().count();
+                if (!tip || !evo || !evo->evodb || wall <= 0 ||
+                    !adscoin::AdvertisingScheduledAt(tip->nHeight, Params().GetConsensus())) { scan = {}; continue; }
+                const auto block = tip->GetBlockHash();
+                adscoin::AdAwardDb awards(*evo->evodb, genesis);
+                adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+                adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                if (!awards.IsAtTip(block) || !reservations.IsAtTip(block) || !disputes.IsAtTip(block) ||
+                    !delegations.IsAtTip(block) || !nodes.IsAtTip(block) || !campaigns.IsAtTip(block)) {
+                    scan = {}; continue;
+                }
+                for (const auto& [opportunity, raw] : records) {
+                    DataStream input{Span<const uint8_t>{raw}};
+                    const auto request = adscoin::DecodeAdPeerRequest(input);
+                    const auto record = awards.ReadOpportunity(opportunity);
+                    if (!request || !record || request->opportunity.Id(genesis) != opportunity ||
+                        request->opportunity.publisher_key != record->award.publisher_key) continue;
+                    const auto& award = record->award;
+                    const auto id = award.Id(genesis);
+                    const auto reservation = reservations.ReadRecord(block, id);
+                    const auto dispute = disputes.ReadRecord(block, id);
+                    const auto campaign = campaigns.Read(award.campaign_id);
+                    if (!reservation || !campaign || !campaign->IsOpen() || reservation->released ||
+                        reservation->award_commitment != award.Commitment(genesis) || reservation->Outstanding() <= 0 ||
+                        static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
+                        static_cast<uint64_t>(tip->nHeight) + 1 >= campaign->campaign.expiry_height ||
+                        delegations.Read(id) || (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
+                        static_cast<uint64_t>(wall) < award.earliest_ms || static_cast<uint64_t>(wall) >= award.latest_ms ||
+                        (live->count(award.delivery_id) && live->at(award.delivery_id) == award.delivery_key)) {
+                        scan.observations.erase(id); continue;
+                    }
+                    std::optional<std::tuple<uint32_t, uint256, uint256>> best;
+                    for (const auto& [candidate, key] : *live) {
+                        if (candidate == award.delivery_id || candidate == award.exchange_id) continue;
+                        const auto state = nodes.Read(candidate);
+                        if (!state || !state->ValidShape() || !state->IsActive() ||
+                            state->registration.Id(genesis) != candidate ||
+                            state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+                            state->current_service_hash != adscoin::AdDeliveryKeyCommitment(key)) continue;
+                        HashWriter rank;
+                        rank << std::string_view{"AdsCoin/Delivery/ReplacementRank/v1"} << genesis << id << candidate;
+                        const auto found = load.find(candidate);
+                        const auto score = std::make_tuple(found == load.end() ? 0U : found->second, rank.GetHash(), candidate);
+                        if (!best || score < *best) best = score;
+                    }
+                    if (!best) { scan.observations.erase(id); continue; }
+                    const auto candidate = std::get<2>(*best);
+                    const auto* anchor = tip->GetAncestor(static_cast<int>(record->recorded_height));
+                    if (!anchor) { scan.observations.erase(id); continue; }
+                    if (!scan.observations.count(id) && scan.observations.size() >= 4096) continue;
+                    auto& observation = scan.observations[id];
+                    if (observation.anchor != anchor->GetBlockHash() || observation.original != award.delivery_id ||
+                        observation.replacement != candidate || clock - observation.last > std::chrono::seconds{45}) {
+                        observation = {anchor->GetBlockHash(), award.delivery_id, candidate, clock, clock};
+                        continue;
+                    }
+                    observation.last = clock;
+                    if (clock - observation.first < std::chrono::seconds{30}) continue;
+                    DataStream wire{};
+                    wire << candidate << live->at(candidate);
+                    const std::vector<uint8_t> payload(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+                    LOCK(wallet->cs_wallet);
+                    WalletBatch journal(wallet->GetDatabase());
+                    (void)journal.WriteAdFailoverSuggestion(genesis, id, payload);
+                }
+                scan.cursor = more && !records.empty() ? records.back().first : uint256{};
+            } catch (const std::exception& e) {
+                scan = {};
+                LogPrint(BCLog::NET, "Delivery failover monitor deferred: %s\n", e.what());
+            }
+        }
+    }, 10s);
     if (context.args->IsArgSet("-adawardwallet") &&
         context.args->GetArg("-adawardrole", "") == "advertiser" &&
         (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign"))) {

@@ -1285,6 +1285,7 @@ RPCHelpMan decryptadvertisingdisputeevidence();
 RPCHelpMan listadvertisingdisputeevidence();
 RPCHelpMan publishadvertisingdisputeevidence();
 RPCHelpMan signadvertisingdelegation();
+RPCHelpMan getadvertisingfailoversuggestion();
 RPCHelpMan publishadvertisingdelegation();
 RPCHelpMan listadvertisingdelegations();
 RPCHelpMan getadvertisingresolutioncertificate();
@@ -1389,6 +1390,7 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &listadvertisingdisputeevidence},
         {"wallet", &publishadvertisingdisputeevidence},
         {"wallet", &signadvertisingdelegation},
+        {"wallet", &getadvertisingfailoversuggestion},
         {"wallet", &publishadvertisingdelegation},
         {"wallet", &listadvertisingdelegations},
         {"wallet", &getadvertisingresolutioncertificate},

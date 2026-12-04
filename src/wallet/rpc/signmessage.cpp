@@ -784,6 +784,42 @@ RPCHelpMan listadvertisingdelegations()
     };
 }
 
+RPCHelpMan getadvertisingfailoversuggestion()
+{
+    return RPCHelpMan{"getadvertisingfailoversuggestion",
+        "Read a durable unsigned failover suggestion created by the publisher wallet monitor. Historical observation only; revalidate the current route before signing.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "available", "Saved suggestion exists"},
+            {RPCResult::Type::STR, "replacement", "Suggested delivery node"},
+            {RPCResult::Type::STR, "public_key", "Suggested delivery key"}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            LOCK(wallet->cs_wallet);
+            WalletBatch journal(wallet->GetDatabase());
+            std::vector<uint8_t> payload;
+            if (!journal.ReadAdFailoverSuggestion(genesis, award, payload))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Failover journal unreadable");
+            uint256 replacement;
+            adscoin::AdDeliveryKey key{};
+            if (!payload.empty()) {
+                DataStream wire{Span<const uint8_t>{payload}};
+                wire >> replacement >> key;
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("available", !payload.empty());
+            result.pushKV("replacement", payload.empty() ? "" : replacement.GetHex());
+            result.pushKV("public_key", payload.empty() ? "" : HexStr(key));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertisingdelegation()
 {
     return RPCHelpMan{"signadvertisingdelegation",
