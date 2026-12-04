@@ -14,6 +14,7 @@
 #include <adscoin/ad_escrow.h>
 #include <adscoin/ad_node.h>
 #include <adscoin/ad_consensus_policy.h>
+#include <adscoin/ad_pending.h>
 #include <adscoin/treasury_block.h>
 
 #include <arith_uint256.h>
@@ -884,14 +885,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false;
     }
 
-    // Conservative global conflict slot until independent advertising
-    // state transitions can be ordered cumulatively in block templates.
     const bool advertising = adscoin::IsAdTransaction(tx);
-    if (advertising) {
-        for (const auto& held : m_pool.mapTx)
-            if (adscoin::IsAdTransaction(held.GetTx()))
-                return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
-    }
 
     if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         // quorum commitment is not allowed outside of blocks
@@ -1050,6 +1044,30 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (advertising && !CheckSpecialTxForMempool(tx,
             GetSpecialTxRules(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman), state))
         return false;
+    // Check the candidate against all pending advertising actions in a stable
+    // txid order. Standalone validation above also ensures it is independently
+    // valid against confirmed state; mining can safely omit pending actions.
+    if (advertising) {
+        try {
+            adscoin::AdPendingView pending{m_special_tx.TreasuryDatabase(),
+                chainparams.GetConsensus(), *m_active_chainstate.m_chain.Tip(),
+                m_active_chainstate.CoinsTip()};
+            if (!pending.Ready()) return state.Error("Advertising pending state unavailable");
+            std::map<uint256, const CTransaction*> actions;
+            for (const auto& held : m_pool.mapTx)
+                if (adscoin::IsAdTransaction(held.GetTx()))
+                    actions.emplace(held.GetTx().GetHash(), &held.GetTx());
+            actions.emplace(tx.GetHash(), &tx);
+            // Bound repeated signature and ledger replay work on admission.
+            if (actions.size() > 64)
+                return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "advertising-pending-limit");
+            for (const auto& [id, action] : actions)
+                if (!pending.Apply(*action))
+                    return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
     // The mempool holds txs for the next block, so pass height+1 to CheckTxInputs
     if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend, advertising && IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckTxInputs
