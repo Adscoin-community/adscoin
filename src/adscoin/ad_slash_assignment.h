@@ -31,6 +31,9 @@ inline std::optional<AdNodeState> ResolveAdSlashAssignment(
         AdPoADBatch batch;
         batch.campaign_id = context.subject;
         batch.epoch = context.epoch;
+        batch.sequence = context.sequence;
+        // Only an already settled sequence or the immediate successor is eligible.
+        if (uint64_t{context.sequence} > uint64_t{campaign->settlement_sequence} + 1) return std::nullopt;
         if (batch.Assignment(genesis) != slot.assignment) return std::nullopt;
     } else {
         const auto dispute = candidate.Market().ReadDispute(context.subject);
