@@ -231,6 +231,10 @@ public:
     /** Relay transaction to all peers. */
     virtual void RelayTransaction(const uint256& txid) = 0;
 
+    // Submit a serialized signed advertising message through normal admission.
+    // Return nullopt on acceptance, otherwise a local diagnostic.
+    virtual std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) { return std::string{"Advertising unavailable"}; }
+
     /** Relay recovered sigs to all interested peers */
     virtual void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
 
