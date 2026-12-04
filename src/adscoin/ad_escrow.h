@@ -64,7 +64,7 @@ inline std::optional<uint256> AdEscrowCampaign(const CScript& script)
 inline bool IsAdTransaction(const CTransaction& tx)
 {
     return tx.nType >= TRANSACTION_ADSCOIN_AD_CAMPAIGN &&
-           tx.nType <= TRANSACTION_ADSCOIN_AD_AWARD;
+           tx.nType <= TRANSACTION_ADSCOIN_AD_NODE_RETIRE;
 }
 inline bool HasAdEscrowOutput(const CTransaction& tx)
 {
