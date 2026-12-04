@@ -558,7 +558,7 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
     // This credit pool is used only to check withdrawal limits and to find
     // duplicates of indexes. There's used `BlockSubsidy` equaled to 0
-    std::vector<CTransactionRef> accepted_advertising;
+    std::unique_ptr<adscoin::AdPendingView> advertising_pending;
     std::optional<CCreditPoolDiff> creditPoolDiff;
     if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_V20)) {
         CCreditPool creditPool = m_chainstate.m_special_tx.m_cpoolman->GetCreditPool(pindexPrev);
@@ -829,15 +829,18 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
             for (const auto& entry : sortedEntries)
                 if (adscoin::IsAdTransaction(entry->GetTx()))
                     package_advertising.push_back(entry->GetSharedTx());
-            if (!package_advertising.empty()) {
+            if (!package_advertising.empty() && !creditPoolTransactions.empty()) {
+                // Independent special-state ledgers must not partially commit
+                // if the other ledger rejects a mixed speculative package.
+                validPackage = false;
+            }
+            if (validPackage && !package_advertising.empty()) {
                 try {
-                    adscoin::AdPendingView trial{m_chainstate.m_special_tx.TreasuryDatabase(),
-                        chainparams.GetConsensus(), *pindexPrev, m_chainstate.CoinsTip()};
-                    validPackage = trial.Ready();
-                    for (const auto& tx : accepted_advertising)
-                        if (validPackage && !trial.Apply(*tx)) validPackage = false;
-                    for (const auto& tx : package_advertising)
-                        if (validPackage && !trial.Apply(*tx)) validPackage = false;
+                    if (!advertising_pending)
+                        advertising_pending = std::make_unique<adscoin::AdPendingView>(
+                            m_chainstate.m_special_tx.TreasuryDatabase(),
+                            chainparams.GetConsensus(), *pindexPrev, m_chainstate.CoinsTip());
+                    validPackage = advertising_pending->ApplyPackage(package_advertising);
                 } catch (const EvoDbInconsistencyError& e) {
                     LogError("Advertising template state unavailable: %s\n", e.what());
                     validPackage = false;
@@ -862,7 +865,6 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
 
         // This transaction will make it in; reset the failed counter.
         nConsecutiveFailed = 0;
-        accepted_advertising.insert(accepted_advertising.end(), package_advertising.begin(), package_advertising.end());
         signals = std::move(packageSignals);
         keyChangedMNs.insert(packageKeyChangedMNs.begin(), packageKeyChangedMNs.end());
         if (package_mn_list) {
