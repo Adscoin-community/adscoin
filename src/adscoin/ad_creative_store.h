@@ -54,16 +54,30 @@ public:
         std::error_code ec;
         fs::create_directories(root, ec);
         if (ec || !fs::is_directory(fs::symlink_status(root, ec)) || ec) return false;
+        const auto path = root / fs::u8path(hash.GetHex());
         uint64_t used{0};
+        bool already_present{false};
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             const auto status = it->symlink_status(ec);
             if (ec || !fs::is_regular_file(status)) return false;
             const auto size = it->file_size(ec);
             if (ec || size > MAX_STORE_BYTES - used) return false;
             used += size;
+            if (it->path() != path || size != bytes.size()) continue;
+            // Idempotent uploads must succeed even when the store is full.
+            // Verify the existing bytes rather than trusting the filename.
+            FILE* existing = fsbridge::fopen(path, "rb");
+            if (!existing) return false;
+            std::vector<uint8_t> stored(bytes.size());
+            already_present = std::fread(stored.data(), 1, stored.size(), existing) == stored.size() &&
+                std::fgetc(existing) == EOF && !std::ferror(existing) && stored == bytes;
+            if (std::fclose(existing) != 0) return false;
         }
-        if (ec || bytes.size() > MAX_STORE_BYTES - used) return false;
-        const auto path = root / fs::u8path(hash.GetHex());
+        if (ec) return false;
+        if (already_present) return true;
+        // Keep the temporary file within the physical quota even when
+        // replacing a corrupt object. Never evict an unrelated creative.
+        if (bytes.size() > MAX_STORE_BYTES - used) return false;
         const auto temp = root / fs::u8path(strprintf(".creative-%016x.tmp", GetRand<uint64_t>()));
         FILE* file = fsbridge::fopen(temp, "wb");
         if (!file) return false;
