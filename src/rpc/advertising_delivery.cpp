@@ -385,8 +385,31 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
         const auto old = g_ad_sessions.find(existing->second);
         if (old == g_ad_sessions.end()) return std::nullopt;
         if (old->second.event.delivery_node_id == delivery && old->second.delivery_key == key &&
-            old->second.expires >= now) return existing->second;
-        return std::nullopt;
+            old->second.expires >= now && old->second.expires == expires) return existing->second;
+        // A chain reorganization or confirmed delegation can change an
+        // unprepared session's route or deadline. Replace only unused tokens;
+        // prepared evidence and signed receipts must remain immutable.
+        const auto& prior = old->second;
+        if (prior.submitting || prior.accepted || !prior.event.evidence_hash.IsNull() ||
+            prior.event.timestamp_ms != 0 ||
+            std::any_of(prior.event.delivery_signature.begin(), prior.event.delivery_signature.end(),
+                [](uint8_t b) { return b != 0; })) return std::nullopt;
+        if (now > expires) return std::nullopt;
+        const auto replacement_token = GetRandHash();
+        if (replacement_token.IsNull() || g_ad_sessions.count(replacement_token)) return std::nullopt;
+        const auto old_token = existing->second;
+        const auto backup = prior;
+        event.nonce = replacement_token;
+        g_ad_sessions.erase(old);
+        g_ad_sessions.emplace(replacement_token, AdDeliverySession{event, award.publisher_key, key, expires});
+        existing->second = replacement_token;
+        if (!SaveAdSessions(genesis)) {
+            g_ad_sessions.erase(replacement_token);
+            g_ad_sessions.emplace(old_token, backup);
+            existing->second = old_token;
+            return std::nullopt;
+        }
+        return replacement_token;
     }
     if (g_ad_sessions.size() >= 4096 || now > expires) return std::nullopt;
     const auto token = GetRandHash();
@@ -589,7 +612,8 @@ RPCHelpMan getadvertisingdeliveryroute()
             const auto delegated = delegations.Read(award_id);
             const auto campaign = campaigns.Read(award.campaign_id);
             if (!reservation || reservation->award_commitment != award.Commitment(genesis) ||
-                reservation->campaign != award.campaign_id || !campaign)
+                reservation->campaign != award.campaign_id || !campaign ||
+                (delegated && delegated->certificate.award_commitment != award.Commitment(genesis)))
                 throw JSONRPCError(RPC_MISC_ERROR, "Award state inconsistent");
             uint256 delivery = award.delivery_id;
             auto key = award.delivery_key;
@@ -694,8 +718,10 @@ RPCHelpMan serveadvertising()
                 adscoin::AdDeliveryKey key;
                 uint64_t expires;
             };
+            // The caller holds cs_main through the final route check and
+            // session journal update, preventing a concurrent chain cutover.
             const auto resolve = [&]() -> std::pair<std::string, std::optional<DeliveryRoute>> {
-                LOCK(cs_main);
+                AssertLockHeld(cs_main);
                 const auto* tip = node->chainman->ActiveChain().Tip();
                 auto* evo = node->chainman->ActiveEvoIfLoaded();
                 const auto now = GetTime<std::chrono::milliseconds>().count();
@@ -747,7 +773,10 @@ RPCHelpMan serveadvertising()
             };
             UniValue result{UniValue::VOBJ};
             try {
-                const auto [status, record] = resolve();
+                const auto [status, record] = [&] {
+                    LOCK(cs_main);
+                    return resolve();
+                }();
                 if (!record) { result.pushKV("status", status); return result; }
                 const auto& award = record->record.award;
                 const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(award.creative_hash);
@@ -755,6 +784,7 @@ RPCHelpMan serveadvertising()
                     const bool queued = node->peerman->RequestAdvertisingCreative(award.creative_hash);
                     result.pushKV("status", queued ? "fetching" : "unavailable");
                 } else {
+                    LOCK(cs_main);
                     const auto [current_status, current] = resolve();
                     if (!current || current->record.award.Commitment(genesis) != award.Commitment(genesis) ||
                         current->delivery != record->delivery || current->key != record->key || current->expires != record->expires) {
