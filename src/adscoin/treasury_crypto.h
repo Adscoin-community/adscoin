@@ -32,7 +32,7 @@ inline bool VerifyTreasuryAuthorizationSignature(const uint256& genesis, const C
 {
     return auth.ValidMetadata(spend_height) && ValidTreasuryInputsShape(tx) &&
            VerifyTreasurySignature(committed_quorum_key,
-                                  TreasuryAuthorizationHash(genesis, tx, auth), auth.signature);
+                                  TreasuryQuorumSigningHash(genesis, tx, auth), auth.signature);
 }
 }
 #endif
