@@ -248,6 +248,7 @@ public:
     virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
     virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocationByDeadline(const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit) { return std::nullopt; }
     virtual std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingPoADPayloads(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
 
     /** Relay recovered sigs to all interested peers */
     virtual void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;

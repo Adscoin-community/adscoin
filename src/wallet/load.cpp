@@ -547,12 +547,20 @@ struct AdvertisingSettlementWorker {
         }
         if (!loaded) Load(context, name);
         if (!journal_readable) return;
-        auto ids = node->peerman->ListAdvertisingPoAD(discovery_cursor, 256);
-        if (!ids) return;
-        if (ids->empty() && discovery_cursor) {
+        auto page = node->peerman->ListAdvertisingPoADPayloads(discovery_cursor, 256);
+        if (!page) return;
+        if (page->empty() && discovery_cursor) {
             discovery_cursor.reset();
-            ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
-            if (!ids) return;
+            page = node->peerman->ListAdvertisingPoADPayloads(std::nullopt, 256);
+            if (!page) return;
+        }
+        // Keep the existing ID-based scheduling and cursor semantics while
+        // transferring complete certificates in one bounded snapshot.
+        auto ids = std::make_optional<std::vector<uint256>>();
+        std::map<uint256, std::vector<uint8_t>> fetched;
+        for (auto& [commitment, payload] : *page) {
+            ids->push_back(commitment);
+            fetched.emplace(commitment, std::move(payload));
         }
         // Advance discovery only as candidates are inspected below, not
         // merely because the network returned a page.
@@ -678,7 +686,6 @@ struct AdvertisingSettlementWorker {
         if (ids->empty()) { cursor.reset(); return; }
         // Fetch network certificates outside cs_main. Archived certificates
         // already carry their payload, so do not fetch them again.
-        std::map<uint256, std::vector<uint8_t>> fetched;
         std::map<uint256, adscoin::AdSettlement> decoded;
         for (const auto& commitment : *ids) {
             const auto known = retry.find(commitment);
@@ -689,9 +696,9 @@ struct AdvertisingSettlementWorker {
             if (known != retry.end() && !known->second.payload.empty()) {
                 bytes = &known->second.payload;
             } else {
-                auto payload = node->peerman->GetAdvertisingPoAD(commitment);
-                if (!payload) continue;
-                bytes = &fetched.emplace(commitment, std::move(*payload)).first->second;
+                const auto payload = fetched.find(commitment);
+                if (payload == fetched.end()) continue;
+                bytes = &payload->second;
             }
             try {
                 DataStream stream{Span<const uint8_t>{*bytes}};
