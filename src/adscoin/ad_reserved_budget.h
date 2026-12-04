@@ -45,8 +45,19 @@ class AdReservedBudget {
     const uint256 genesis;
     std::map<uint256, AdBudgetReservation> records;
     std::map<uint256, CAmount> totals;
+    std::map<uint256, std::set<uint256>> by_campaign;
     bool valid{true};
+    void RemoveOutstanding(const uint256& campaign, const uint256& id) {
+        const auto it = by_campaign.find(campaign);
+        if (it == by_campaign.end()) return;
+        it->second.erase(id);
+        if (it->second.empty()) by_campaign.erase(it);
+    }
 public:
+    [[nodiscard]] std::set<uint256> OutstandingAwards(const uint256& campaign) const {
+        const auto it = by_campaign.find(campaign);
+        return it == by_campaign.end() ? std::set<uint256>{} : it->second;
+    }
     AdReservedBudget(const uint256& chain_genesis,
                      std::map<uint256, AdBudgetReservation> parent)
         : genesis(chain_genesis), records(std::move(parent)) {
@@ -56,6 +67,7 @@ public:
             auto& total = totals[record.campaign];
             if (record.Outstanding() > MAX_MONEY - total) { valid = false; break; }
             total += record.Outstanding();
+            if (record.Outstanding() > 0) by_campaign[record.campaign].insert(id);
         }
     }
     [[nodiscard]] bool Valid() const { return valid; }
@@ -65,6 +77,7 @@ public:
             throw EvoDbInconsistencyError("Invalid reservation trial ledger");
         records.swap(trial.records);
         totals.swap(trial.totals);
+        by_campaign.swap(trial.by_campaign);
         valid = true;
     }
     [[nodiscard]] CAmount Reserved(const uint256& campaign) const {
@@ -85,6 +98,7 @@ public:
             Reserved(r.campaign) > state.remaining ||
             r.Outstanding() > state.remaining - Reserved(r.campaign)) return false;
         records.emplace(id, r);
+        by_campaign[r.campaign].insert(id);
         totals[r.campaign] += r.Outstanding();
         return true;
     }
@@ -103,6 +117,7 @@ public:
             totals.at(r.campaign) < claim->price.gross) return std::nullopt;
         r.consumed |= static_cast<uint8_t>(1U << i);
         totals.at(r.campaign) -= claim->price.gross;
+        if (r.Outstanding() == 0) RemoveOutstanding(r.campaign, event.auction_id);
         return claim;
     }
     // Expiry is not sufficient if a dispute or unresolved claim exists.
@@ -115,6 +130,7 @@ public:
             totals.at(r.campaign) < r.Outstanding()) return false;
         totals.at(r.campaign) -= r.Outstanding();
         r.released = true;
+        RemoveOutstanding(r.campaign, id);
         return true;
     }
     [[nodiscard]] const std::map<uint256, AdBudgetReservation>& Records() const { return records; }
