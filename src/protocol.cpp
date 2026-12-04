@@ -77,6 +77,7 @@ static_assert(std::ranges::all_of(std::array{
     NetMsgType::QGETSIGSHARES,
     NetMsgType::QBSIGSHARES,
     NetMsgType::QSIGREC,
+    NetMsgType::TREASURYREQ,
     NetMsgType::QSIGSHARE,
     NetMsgType::QGETDATA,
     NetMsgType::QDATA,
@@ -124,6 +125,7 @@ const static std::string netMessageTypesViolateBlocksOnly[] = {
     NetMsgType::QSIGSHARESINV,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::QWATCH,
+    NetMsgType::TREASURYREQ,
     NetMsgType::TX,
 };
 const static std::set<std::string> netMessageTypesViolateBlocksOnlySet(std::begin(netMessageTypesViolateBlocksOnly), std::end(netMessageTypesViolateBlocksOnly));
