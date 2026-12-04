@@ -110,7 +110,9 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     }
     case TRANSACTION_ADSCOIN_AD_SETTLEMENT: {
         const auto p = DecodeAdSettlement(tx);
-        if (!p ||
+        // Advertising activation on this development branch requires prepared
+        // settlements from its first active block. No local bypass.
+        if (!p || p->version != 4 ||
             !ValidAdEpochAnchor(policy.epochs, candidate.Parent(), p->batch.epoch,
                 p->batch.anchor_height, p->batch.anchor) ||
             policy.max_events == 0 || p->batch.count > policy.max_events ||
