@@ -12,6 +12,7 @@
 #include <adscoin/subsidy.h>
 #include <adscoin/treasury.h>
 #include <adscoin/ad_escrow.h>
+#include <adscoin/ad_node.h>
 #include <adscoin/treasury_block.h>
 
 #include <arith_uint256.h>
@@ -312,7 +313,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
     const int64_t treasury_height = pindexPrev ? int64_t{pindexPrev->nHeight} + 1 : 0;
     // Do not admit any reserved advertising transaction or escrow funding
     // until the complete authorized spending and refund paths are activated.
-    if (adscoin::IsAdTransaction(tx) || adscoin::HasAdEscrowOutput(tx))
+    if (adscoin::IsAdTransaction(tx) || adscoin::HasAdEscrowOutput(tx) || adscoin::HasAdNodeBondOutput(tx))
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-advertising-disabled");
     if (adscoin::IsTreasuryTransaction(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
@@ -2373,7 +2374,7 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
     const auto& treasury_params = m_chainman.GetConsensus();
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, treasury_params);
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx)) {
+        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)) {
             LogError("DisconnectBlock(): unexpected advertising escrow state\n");
             return DISCONNECT_FAILED;
         }
@@ -2628,7 +2629,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus());
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx))
+        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-advertising-disabled");
         if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params.GetConsensus())) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
@@ -5338,7 +5339,7 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
             m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
     }
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx)) return false;
+        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)) return false;
         if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params)) return false;
     }
     if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, params)))
