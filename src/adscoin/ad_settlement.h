@@ -8,7 +8,7 @@
 
 namespace adscoin {
 struct AdSettlement {
-    uint8_t version{2};
+    uint8_t version{3};
     AdPoADBatch batch;
     AdQuorumCertificate certificate;
     static constexpr size_t MAX_EVENTS = 256;
@@ -16,7 +16,7 @@ struct AdSettlement {
     SERIALIZE_METHODS(AdSettlement, obj) {
         READWRITE(obj.version, obj.batch, obj.certificate, LIMITED_VECTOR(obj.events, MAX_EVENTS));
     }
-    static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32)
+    static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32 + 4)
         + (1 + 32 + AD_QUORUM_THRESHOLD * (1 + 65));
 };
 
@@ -30,7 +30,7 @@ inline std::optional<AdSettlement> DecodeAdSettlement(const CTransaction& tx)
         DataStream wire{Span<const uint8_t>{tx.vExtraPayload}};
         AdSettlement p;
         wire >> p;
-        if (!wire.empty() || p.version != 2 || !p.batch.ValidShape() ||
+        if (!wire.empty() || p.version != 3 || !p.batch.ValidShape() ||
             p.events.size() != p.batch.count ||
             p.certificate.version != 1 || p.certificate.commitment.IsNull()) return std::nullopt;
         return p;
@@ -159,7 +159,9 @@ bool AdCampaignOverlay::Settle(const uint256& genesis, const CTransaction& tx,
     }
     auto state = Read(p->batch.campaign_id);
     if (!state || !state->ValidShape() || !state->IsOpen() ||
-        p->batch.anchor_height < state->registered_height) return false;
+        p->batch.anchor_height < state->registered_height ||
+        state->settlement_sequence == std::numeric_limits<uint32_t>::max() ||
+        p->batch.sequence != state->settlement_sequence + 1) return false;
     const auto verified = VerifyAdPoADBatch(genesis, p->batch, events, quorum,
         p->certificate, max_events, facts, verify,
         [&](const uint256& key) { return claims.Claimed(key); });
@@ -178,6 +180,7 @@ bool AdCampaignOverlay::Settle(const uint256& genesis, const CTransaction& tx,
     const auto txid = tx.GetHash().ToUint256();
     state->remaining = amounts->remaining;
     state->settled += amounts->gross;
+    ++state->settlement_sequence;
     state->last_settlement_height = height;
     state->last_settlement_txid = txid;
     if (state->remaining > 0) {
