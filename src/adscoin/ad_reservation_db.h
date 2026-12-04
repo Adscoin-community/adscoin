@@ -19,15 +19,20 @@ struct AdReservationUndo {
     }
 };
 
-// Store one current ledger and per-block changed-record undo.
+// Store independently keyed current records and per-block changed-record undo.
 // The enclosing EvoDB block transaction is shared with award and claim DBs.
 class AdReservationDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_reservation_tip_v1"; }
-    static std::string LedgerKey() { return "ads_ad_reservation_ledger_v1"; }
+    static std::string TipKey() { return "ads_ad_reservation_tip_v3"; }
+    static std::string LegacyTipKey() { return "ads_ad_reservation_tip_v1"; }
+    static std::string IndexKey() { return "ads_ad_reservation_index_v3"; }
+    static std::string HashKey() { return "ads_ad_reservation_hash_v3"; }
+    static auto RecordKey(const uint256& id) {
+        return std::make_pair(std::string{"ads_ad_reservation_record_v3"}, id);
+    }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_reservation_undo_v2"}, block);
+        return std::make_pair(std::string{"ads_ad_reservation_undo_v3"}, block);
     }
     uint256 Hash(const AdReservationRecords& records) const {
         HashWriter h;
@@ -63,15 +68,27 @@ public:
     }
     [[nodiscard]] AdReservationRecords Read(const uint256& parent) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Reservation ledger parent mismatch");
+        std::set<uint256> ids;
+        uint256 expected;
+        if (!db.Read(IndexKey(), ids) || !db.Read(HashKey(), expected))
+            throw EvoDbInconsistencyError("Missing reservation index or commitment");
         AdReservationRecords records;
-        if (!db.Read(LedgerKey(), records) || !AdReservedBudget(genesis, records).Valid())
+        for (const auto& id : ids) {
+            AdBudgetReservation value;
+            if (id.IsNull() || !db.Read(RecordKey(id), value) || !value.ValidShape())
+                throw EvoDbInconsistencyError("Missing or invalid reservation record");
+            records.emplace(id, std::move(value));
+        }
+        if (Hash(records) != expected || !AdReservedBudget(genesis, records).Valid())
             throw EvoDbInconsistencyError("Invalid reservation ledger");
         return records;
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(LedgerKey())) return false;
-        db.Write(LedgerKey(), AdReservationRecords{});
+            db.Exists(TipKey()) || db.Exists(LegacyTipKey()) ||
+            db.Exists(IndexKey()) || db.Exists(HashKey())) return false;
+        db.Write(IndexKey(), std::set<uint256>{});
+        db.Write(HashKey(), Hash(AdReservationRecords{}));
         db.Write(TipKey(), parent);
         return true;
     }
@@ -102,8 +119,21 @@ public:
                 !std::equal(before.begin(), before.end(), after.begin()))
                 undo.previous.emplace(id, it->second);
         }
+        // Validate new keys before staging any writes.
+        for (const auto& id : undo.inserted)
+            if (db.Exists(RecordKey(id)))
+                throw EvoDbInconsistencyError("Unindexed reservation record");
+        for (const auto& [id, old] : undo.previous)
+            db.Write(RecordKey(id), next.at(id));
+        for (const auto& id : undo.inserted)
+            db.Write(RecordKey(id), next.at(id));
+        if (!undo.inserted.empty()) {
+            std::set<uint256> ids;
+            for (const auto& [id, record] : next) ids.insert(id);
+            db.Write(IndexKey(), ids);
+        }
+        if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.next_hash);
         db.Write(UndoKey(block), undo);
-        if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), next);
         db.Write(TipKey(), block);
         return true;
     }
@@ -128,12 +158,20 @@ public:
             !AdReservedBudget(genesis, previous).Valid() ||
             !ValidTransition(previous, current, height) ||
             (first_block && !previous.empty())) return false;
+        for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
+        for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
         if (first_block) {
             db.Erase(TipKey());
-            db.Erase(LedgerKey());
+            db.Erase(IndexKey());
+            db.Erase(HashKey());
         } else {
-            if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), previous);
+            if (!undo.inserted.empty()) {
+                std::set<uint256> ids;
+                for (const auto& [id, record] : previous) ids.insert(id);
+                db.Write(IndexKey(), ids);
+            }
+            if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.previous_hash);
             db.Write(TipKey(), parent);
         }
         return true;
