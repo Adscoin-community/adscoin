@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_NODE_STATE_H
 #include <adscoin/ad_node_update.h>
 #include <adscoin/ad_node_exit.h>
+#include <adscoin/ad_node_retire.h>
 #include <adscoin/ad_node_slash.h>
 #include <functional>
 #include <map>
@@ -55,6 +56,18 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool Retire(const CTransaction& tx, uint32_t height,
+                              const CCoinsViewCache& view) {
+        const auto p = DecodeAdNodeRetire(tx);
+        if (!p) return false;
+        auto state = Read(p->node_id);
+        if (!state || !CheckAdNodeRetire(genesis, tx, *state, height, view)) return false;
+        state->retire_txid = tx.GetHash().ToUint256();
+        state->retired_height = height;
+        if (!state->ValidShape() || !state->IsRetiring()) return false;
+        changes.insert_or_assign(p->node_id, *state);
+        return true;
+    }
     [[nodiscard]] bool Exit(const CTransaction& tx, uint32_t height,
                             std::optional<uint32_t> exit_not_before,
                             const CCoinsViewCache& view) {
