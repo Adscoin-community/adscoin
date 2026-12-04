@@ -75,12 +75,55 @@ class AdDisputeDb {
         if (stored.campaigns != expected.campaigns || stored.deadlines != expected.deadlines)
             throw EvoDbInconsistencyError("Dispute index disagrees with records");
     }
-    void WritePending(const AdDisputeRecords& records) {
+    // Update only the memberships belonging to changed dispute records.
+    // The complete pending index is still authenticated on each read.
+    bool ApplyPendingDelta(const AdDisputeRecords& removed,
+                           const AdDisputeRecords& added, uint32_t next_height,
+                           bool require_empty, const AdDisputeLedger* candidate = nullptr) {
         const auto previous = ReadPending();
-        const auto next = BuildPending(records);
-        if (previous.campaigns == next.campaigns && previous.deadlines == next.deadlines) return;
-        db.Write(PendingKey(), next);
-        db.Write(PendingHashKey(), PendingHash(next));
+        auto next = previous;
+        const auto erase = [](auto& index, const auto& key, const uint256& id) {
+            const auto it = index.find(key);
+            if (it == index.end() || it->second.erase(id) != 1) return false;
+            if (it->second.empty()) index.erase(it);
+            return true;
+        };
+        std::set<uint256> pending_ids;
+        for (const auto& [campaign, ids] : next.campaigns)
+            pending_ids.insert(ids.begin(), ids.end());
+        for (const auto& [id, state] : removed) {
+            if (!state.Pending()) {
+                if (pending_ids.count(id)) return false;
+                continue;
+            }
+            if (pending_ids.erase(id) != 1 ||
+                !erase(next.campaigns, state.campaign, id) ||
+                !erase(next.deadlines, state.resolve_by, id)) return false;
+        }
+        for (const auto& [id, state] : added) {
+            if (pending_ids.count(id)) return false;
+            if (!state.Pending()) continue;
+            pending_ids.insert(id);
+            if (!next.campaigns[state.campaign].insert(id).second ||
+                !next.deadlines[state.resolve_by].insert(id).second) return false;
+        }
+        // Independently enforce expiration even for shards not touched by
+        // explicit transactions. On disconnect next_height is the parent height.
+        if (!next.deadlines.empty() && next.deadlines.begin()->first < next_height)
+            return false;
+        if (require_empty && (!next.campaigns.empty() || !next.deadlines.empty())) return false;
+        if (candidate) {
+            if (candidate->pending_by_campaign.Materialize() != next.campaigns) return false;
+            DeadlineIndex deadlines;
+            for (const auto& [height, id] : *candidate->deadlines)
+                if (!deadlines[height].insert(id).second) return false;
+            if (deadlines != next.deadlines) return false;
+        }
+        if (previous.campaigns != next.campaigns || previous.deadlines != next.deadlines) {
+            db.Write(PendingKey(), next);
+            db.Write(PendingHashKey(), PendingHash(next));
+        }
+        return true;
     }
     static std::string V4TipKey() { return "ads_ad_dispute_tip_v4"; }
     using ShardHashes = std::map<uint8_t, uint256>;
@@ -280,8 +323,10 @@ public:
     [[nodiscard]] AdDisputeLedger BeginLedger(const uint256& parent) const {
         auto records = ReadLazy(parent);
         auto pending = ReadPending();
-        return AdDisputeLedger(genesis, std::move(records),
+        AdDisputeLedger ledger(genesis, std::move(records),
             std::move(pending.campaigns), pending.deadlines);
+        ledger.parent_tip = parent;
+        return ledger;
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
@@ -299,41 +344,40 @@ public:
                                 uint32_t height, const AdDisputeLedger& ledger) {
         if (!db.HasActiveTransaction() || !IsAtTip(parent) || block.IsNull() ||
             block == parent || height == 0 || db.Exists(UndoKey(block))) return false;
-        const auto previous = Read(parent);
-        const auto& next = ledger.Records();
-        if (!ValidTransition(previous, next, height)) return false;
+        if (ledger.parent_tip != parent || ledger.genesis != genesis) return false;
+        const auto& changes = ledger.Changes();
         AdDisputeUndo undo;
         undo.parent = parent;
         undo.height = height;
         const auto before_hashes = ReadHashes();
         undo.previous_hash = HashDirectory(before_hashes);
-        for (const auto& [id, now] : next) {
+        std::set<uint8_t> affected;
+        for (const auto& [id, now] : changes) {
+            if (id.IsNull() || id != now.opening.award_id || !now.ValidShape()) return false;
+            affected.insert(Shard(id));
+        }
+        AdDisputeRecords previous;
+        for (const auto shard : affected) {
+            auto records = ReadShard(shard, before_hashes);
+            previous.merge(records);
+        }
+        auto next = previous;
+        for (const auto& [id, now] : changes) {
             const auto it = previous.find(id);
             if (it == previous.end()) {
+                if (db.Exists(RecordKey(id)))
+                    throw EvoDbInconsistencyError("Unindexed dispute record");
                 undo.inserted.insert(id);
-                continue;
-            }
-            DataStream before{}, after{};
-            before << it->second;
-            after << now;
-            if (before.size() != after.size() ||
-                !std::equal(before.begin(), before.end(), after.begin()))
+            } else {
                 undo.previous.emplace(id, it->second);
+            }
+            next.insert_or_assign(id, now);
         }
-        std::set<uint8_t> affected;
-        for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
-        for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        if (!ValidTransition(previous, next, height)) return false;
         const auto after_hashes = UpdateHashes(before_hashes, next, affected);
         undo.next_hash = HashDirectory(after_hashes);
-        // Validate new keys before staging any writes.
-        for (const auto& id : undo.inserted)
-            if (db.Exists(RecordKey(id)))
-                throw EvoDbInconsistencyError("Unindexed dispute record");
-        for (const auto& [id, old] : undo.previous)
-            db.Write(RecordKey(id), next.at(id));
-        for (const auto& id : undo.inserted)
-            db.Write(RecordKey(id), next.at(id));
-        WritePending(next);
+        if (!ApplyPendingDelta(undo.previous, changes, height, false, &ledger)) return false;
+        for (const auto& [id, now] : changes) db.Write(RecordKey(id), now);
         UpdateIndex(next, undo.inserted);
         if (before_hashes != after_hashes) {
             db.Write(ShardHashesKey(), after_hashes);
@@ -349,29 +393,38 @@ public:
         if (!db.HasActiveTransaction() || !IsAtTip(block) || parent.IsNull() ||
             block == parent || height == 0 || !db.Read(UndoKey(block), undo) ||
             undo.parent != parent || undo.height != height) return false;
-        const auto current = Read(block);
         const auto after_hashes = ReadHashes();
         if (HashDirectory(after_hashes) != undo.next_hash) return false;
-        auto previous = current;
-        for (const auto& id : undo.inserted) {
-            if (undo.previous.count(id) || previous.erase(id) != 1) return false;
-        }
-        for (const auto& [id, old] : undo.previous) {
-            const auto it = previous.find(id);
-            if (it == previous.end()) return false;
-            it->second = old;
-        }
         std::set<uint8_t> affected;
         for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
         for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        AdDisputeRecords current;
+        for (const auto shard : affected) {
+            auto records = ReadShard(shard, after_hashes);
+            current.merge(records);
+        }
+        auto previous = current;
+        AdDisputeRecords removed;
+        for (const auto& id : undo.inserted) {
+            const auto it = current.find(id);
+            if (undo.previous.count(id) || it == current.end()) return false;
+            removed.emplace(id, it->second);
+            previous.erase(id);
+        }
+        for (const auto& [id, old] : undo.previous) {
+            const auto it = current.find(id);
+            if (it == current.end() || !old.ValidShape() || old.opening.award_id != id) return false;
+            removed.emplace(id, it->second);
+            previous.insert_or_assign(id, old);
+        }
         const auto before_hashes = UpdateHashes(after_hashes, previous, affected);
         if (HashDirectory(before_hashes) != undo.previous_hash ||
             !ValidTransition(previous, current, height) ||
-            (first_block && !previous.empty())) return false;
+            (first_block && !before_hashes.empty())) return false;
+        if (!ApplyPendingDelta(removed, undo.previous, height - 1, first_block)) return false;
         for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
         for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
-        WritePending(previous);
         UpdateIndex(previous, undo.inserted);
         if (first_block) {
             db.Erase(TipKey());
