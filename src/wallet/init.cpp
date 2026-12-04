@@ -86,6 +86,7 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
     argsman.AddArg("-adbidcampaign=<hex>", "Campaign authorized for automatic bidding using -adawardwallet and -adawardkey", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adbidterms=<hex>", "Serialized authenticated campaign terms for automatic bidding", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adbidmaxprice=<amt>", "Maximum price per automatic bid", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adbidrecycle", "Explicitly allow reuse of losing automatic bid exposure after the award epoch and history-depth confirmation window; existing untracked charges remain reserved", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adbidbudget=<amt>", "Lifetime cumulative automatic bid exposure limit, including unsuccessful bids", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adawardwallet=<name>", "Wallet explicitly authorized to automatically sign auction awards for -adawardkey", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adawardkey=<address>", "P2PKH signer address for automatic auction award authorization", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);

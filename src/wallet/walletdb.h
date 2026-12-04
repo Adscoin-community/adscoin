@@ -13,6 +13,8 @@
 
 #include <stdint.h>
 #include <map>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -382,10 +384,51 @@ public:
             saved == fee;
     }
 
-    // Bid authorization is immutable for a campaign/opportunity. The
-    // lifetime bid exposure cap is conservative: even lost bids count.
+    struct AdBidExposureEntry {
+        uint256 opportunity;
+        uint256 award;
+        int64_t price{0};
+        uint32_t release_height{0};
+        SERIALIZE_METHODS(AdBidExposureEntry, obj) {
+            READWRITE(obj.opportunity, obj.award, obj.price, obj.release_height);
+        }
+    };
+    // The original cumulative budget remains the default. Recycling is an
+    // explicit, durable mode: legacy charges without a journal stay charged.
+    bool ReconcileAdBidExposure(const uint256& genesis, const uint256& campaign,
+        uint32_t height, const std::function<bool(const uint256&)>& awarded)
+    {
+        const auto scope = std::make_pair(genesis, campaign);
+        const auto journal = std::make_pair(std::string{"adbidpendingv2"}, scope);
+        const auto budget = std::make_pair(std::string{"adbidexposurev1"}, scope);
+        if (!m_batch->Exists(journal)) return true;
+        std::vector<AdBidExposureEntry> entries;
+        int64_t total{0};
+        if (HasActiveTxn() || !m_batch->Read(journal, entries) || entries.size() > 4096 ||
+            !m_batch->Read(budget, total) || total < 0) return false;
+        int64_t remaining = total;
+        std::vector<AdBidExposureEntry> keep;
+        std::set<uint256> seen;
+        for (const auto& entry : entries) {
+            if (entry.opportunity.IsNull() || entry.award.IsNull() ||
+                !entry.release_height || entry.price <= 0 || entry.price > remaining ||
+                !seen.insert(entry.opportunity).second) return false;
+            remaining -= entry.price;
+            if (height < entry.release_height) keep.push_back(entry);
+            else if (!awarded(entry.award)) total -= entry.price;
+        }
+        if (keep.size() == entries.size()) return true;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(journal, keep, true) || !WriteIC(budget, total, true)) {
+            TxnAbort(); return false;
+        }
+        return TxnCommit();
+    }
+
+    // Bid authorization remains immutable even after its exposure is released.
     bool ReserveAdBidExposure(const uint256& genesis, const uint256& campaign,
-        const uint256& opportunity, const uint256& digest, int64_t price, int64_t limit)
+        const uint256& opportunity, const uint256& digest, int64_t price, int64_t limit,
+        bool recycle = false, const uint256& award = uint256{}, uint32_t release_height = 0)
     {
         if (genesis.IsNull() || campaign.IsNull() || opportunity.IsNull() ||
             digest.IsNull() || price <= 0 || limit <= 0 || HasActiveTxn()) return false;
@@ -396,14 +439,31 @@ public:
         const bool exists = m_batch->Exists(budget);
         if (exists && !m_batch->Read(budget, total)) return false;
         if (total < 0 || total > limit) return false;
+        const auto journal = std::make_pair(std::string{"adbidpendingv2"}, std::make_pair(genesis, campaign));
+        const bool tracked = m_batch->Exists(journal);
+        if (tracked && !recycle) return false; // never reinterpret a recycled ledger as lifetime
+        std::vector<AdBidExposureEntry> entries;
+        if (tracked && (!m_batch->Read(journal, entries) || entries.size() > 4096)) return false;
+        if (recycle && (award.IsNull() || !release_height)) return false;
         if (m_batch->Exists(key)) {
             std::pair<uint256, int64_t> saved;
-            return exists && m_batch->Read(key, saved) && saved.first == digest &&
-                saved.second == price && price <= total;
+            if (!exists || !m_batch->Read(key, saved) || saved.first != digest ||
+                saved.second != price || price > total) return false;
+            if (!recycle) return true;
+            // A released or legacy decision must not be silently reactivated.
+            for (const auto& entry : entries)
+                if (entry.opportunity == opportunity)
+                    return entry.price == price && entry.award == award;
+            return false;
+        }
+        if (recycle) {
+            if (entries.size() >= 4096) return false;
+            entries.push_back({opportunity, award, price, release_height});
         }
         if (price > limit - total || !TxnBegin()) return false;
         if (!WriteIC(key, std::make_pair(digest, price), false) ||
-            !WriteIC(budget, total + price, exists)) {
+            !WriteIC(budget, total + price, exists) ||
+            (recycle && !WriteIC(journal, entries, tracked))) {
             TxnAbort();
             return false;
         }

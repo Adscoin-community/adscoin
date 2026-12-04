@@ -26,6 +26,7 @@
 #include <util/moneystr.h>
 #include <util/strencodings.h>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <functional>
@@ -1268,7 +1269,8 @@ void StartWallets(WalletContext& context)
         if (valid && !profiles.empty()) {
             const CKeyID key = ToKeyID(*pk);
             auto next_profile = std::make_shared<size_t>(0);
-            context.scheduler->scheduleEvery([&context, name, key, profiles = std::move(profiles), next_profile] {
+            const bool recycle = context.args->GetBoolArg("-adbidrecycle", false);
+            context.scheduler->scheduleEvery([&context, name, key, profiles = std::move(profiles), next_profile, recycle] {
                 auto* node = context.node_context;
                 if (!node || !node->peerman || !node->chainman) return;
                 for (const auto& wallet : GetWallets(context)) {
@@ -1281,6 +1283,23 @@ void StartWallets(WalletContext& context)
                     for (size_t slot = 0; slot < count; ++slot) {
                     const auto& [campaign, terms, price, budget] = profiles[*next_profile];
                     *next_profile = (*next_profile + 1) % profiles.size();
+                    if (recycle) {
+                        try {
+                            LOCK(cs_main);
+                            const auto* tip = node->chainman->ActiveChain().Tip();
+                            auto* evo = node->chainman->ActiveEvoIfLoaded();
+                            const auto& params = Params().GetConsensus();
+                            if (!tip || tip->nHeight < 0 || !evo || !evo->evodb ||
+                                node->chainman->IsInitialBlockDownload()) return;
+                            adscoin::AdAwardDb awards(*evo->evodb, params.hashGenesisBlock);
+                            if (!awards.IsAtTip(tip->GetBlockHash())) continue;
+                            LOCK(wallet->cs_wallet);
+                            WalletBatch batch(wallet->GetDatabase());
+                            if (!batch.ReconcileAdBidExposure(params.hashGenesisBlock, campaign,
+                                static_cast<uint32_t>(tip->nHeight),
+                                [&](const uint256& id) { return awards.Read(id).has_value(); })) continue;
+                        } catch (const std::exception&) { continue; }
+                    }
                     const auto work = node->peerman->ListAdvertisingBidWork(campaign, key, terms, price, 16 / count);
                     if (!work) continue;
                     for (const auto& bytes : *work) {
@@ -1307,9 +1326,21 @@ void StartWallets(WalletContext& context)
                                 const auto digest = message->bid.Commitment(params.hashGenesisBlock);
                                 if (!SignAdWalletAuthorization(*wallet, digest, key, message->bid.signature)) continue;
                                 WalletBatch batch(wallet->GetDatabase());
+                                const auto& r = message->request.opportunity;
+                                const auto opportunity = r.Id(params.hashGenesisBlock);
+                                // Registration is only valid in the request epoch. Wait a
+                                // further history-depth blocks before releasing a losing bid.
+                                const uint64_t release = uint64_t{policy->epochs.activation_height} +
+                                    (uint64_t{r.epoch} + 1) * policy->epochs.epoch_blocks +
+                                    policy->epochs.max_history_depth;
+                                if (recycle && release > std::numeric_limits<uint32_t>::max()) continue;
+                                adscoin::AdAuctionAward identity;
+                                identity.campaign_id = campaign;
+                                identity.opportunity = opportunity;
                                 if (!batch.ReserveAdBidExposure(params.hashGenesisBlock, campaign,
-                                    message->request.opportunity.Id(params.hashGenesisBlock),
-                                    digest, message->bid.price, budget)) continue;
+                                    opportunity, digest, message->bid.price, budget, recycle,
+                                    identity.Id(params.hashGenesisBlock),
+                                    recycle ? static_cast<uint32_t>(release) : 0)) continue;
                             }
                             DataStream output{};
                             output << *message;
