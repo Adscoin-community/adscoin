@@ -73,6 +73,34 @@ public:
         pending.clear();
         tip = next;
     }
+    // Preserve authenticated partial signatures across ordinary block
+    // connections. Revalidate both the proposal and each stored signature
+    // against the new active-chain snapshot before publishing the new tip.
+    void RevalidateTip(const uint256& genesis, const uint256& next,
+        uint64_t now, uint64_t max_close_age, const AdPeerValidation& validator)
+    {
+        if (next.IsNull()) { ResetTip(next); return; }
+        if (tip == next) { Prune(now, max_close_age); return; }
+        auto updated = pending;
+        for (auto it = updated.begin(); it != updated.end();) {
+            const auto& p = it->second;
+            const auto& r = p.payload.request;
+            const auto signers = validator.ResolveAwardSigners(p.payload);
+            if (now < r.closes_ms || now > r.delivery_end_ms ||
+                now - r.closes_ms > max_close_age || !signers ||
+                it->first != p.payload.award.Commitment(genesis) ||
+                p.proposal_id != AdSigningProposalId(genesis, p.payload) ||
+                (p.advertiser && !VerifyAdAwardSignature(it->first, signers->advertiser,
+                    p.payload.award.advertiser_signature)) ||
+                (p.exchange && !VerifyAdAwardSignature(it->first, signers->exchange,
+                    p.payload.award.exchange_signature))) {
+                it = updated.erase(it);
+            } else ++it;
+        }
+        pending.swap(updated);
+        tip = next;
+    }
+
     void Prune(uint64_t now, uint64_t max_close_age) {
         for (auto it = pending.begin(); it != pending.end();) {
             const auto& r = it->second.payload.request;

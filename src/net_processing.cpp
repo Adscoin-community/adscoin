@@ -7280,7 +7280,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         const auto* tip = m_chainman.ActiveChain().Tip();
         m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
-        m_ad_award_signing.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        if (!tip) m_ad_award_signing.ResetTip(uint256{});
         if (!tip) m_ad_poad_signing.ResetTip(uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return false;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
@@ -7517,6 +7517,8 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             if (!validator.Ready()) return false;
             m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
                 static_cast<uint64_t>(now), policy->max_bids, validator);
+            m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
             const auto accept = [&](const auto& message) {
                 if (!message) return;
                 const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
@@ -7673,7 +7675,8 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_cache.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.ResetTip(tip->GetBlockHash());
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
-        m_ad_award_signing.ResetTip(tip->GetBlockHash());
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_clock_skew_ms, validator);
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
         // Freeze one canonical proposal per campaign and confirmed sequence.
         // Subsequent receipts wait for the next settlement rather than
