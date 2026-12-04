@@ -20,7 +20,68 @@ struct AdDisputeUndo {
 class AdDisputeDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_dispute_tip_v5"; }
+    static std::string TipKey() { return "ads_ad_dispute_tip_v6"; }
+    static std::string V5TipKey() { return "ads_ad_dispute_tip_v5"; }
+    using PendingCampaigns = std::map<uint256, std::set<uint256>>;
+    using DeadlineIndex = std::map<uint32_t, std::set<uint256>>;
+    struct PendingIndex {
+        PendingCampaigns campaigns;
+        DeadlineIndex deadlines;
+        SERIALIZE_METHODS(PendingIndex, obj) { READWRITE(obj.campaigns, obj.deadlines); }
+    };
+    static std::string PendingKey() { return "ads_ad_dispute_pending_v6"; }
+    static std::string PendingHashKey() { return "ads_ad_dispute_pending_hash_v6"; }
+    uint256 PendingHash(const PendingIndex& index) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/Pending/v1"} << genesis << index;
+        return h.GetHash();
+    }
+    static PendingIndex BuildPending(const AdDisputeRecords& records) {
+        PendingIndex index;
+        for (const auto& [id, state] : records) {
+            if (!state.Pending()) continue;
+            index.campaigns[state.campaign].insert(id);
+            index.deadlines[state.resolve_by].insert(id);
+        }
+        return index;
+    }
+    PendingIndex ReadPending() const {
+        PendingIndex index;
+        uint256 hash;
+        if (!db.Read(PendingKey(), index) || !db.Read(PendingHashKey(), hash) ||
+            PendingHash(index) != hash)
+            throw EvoDbInconsistencyError("Invalid pending dispute index");
+        std::set<uint256> campaign_ids, deadline_ids;
+        for (const auto& [campaign, ids] : index.campaigns) {
+            if (campaign.IsNull() || ids.empty())
+                throw EvoDbInconsistencyError("Invalid pending dispute campaign");
+            for (const auto& id : ids)
+                if (id.IsNull() || !campaign_ids.insert(id).second)
+                    throw EvoDbInconsistencyError("Duplicate pending dispute campaign entry");
+        }
+        for (const auto& [height, ids] : index.deadlines) {
+            if (!height || ids.empty()) throw EvoDbInconsistencyError("Invalid dispute deadline");
+            for (const auto& id : ids)
+                if (id.IsNull() || !deadline_ids.insert(id).second)
+                    throw EvoDbInconsistencyError("Duplicate dispute deadline entry");
+        }
+        if (campaign_ids != deadline_ids)
+            throw EvoDbInconsistencyError("Pending dispute index membership mismatch");
+        return index;
+    }
+    void VerifyPending(const AdDisputeRecords& records) const {
+        const auto stored = ReadPending();
+        const auto expected = BuildPending(records);
+        if (stored.campaigns != expected.campaigns || stored.deadlines != expected.deadlines)
+            throw EvoDbInconsistencyError("Dispute index disagrees with records");
+    }
+    void WritePending(const AdDisputeRecords& records) {
+        const auto previous = ReadPending();
+        const auto next = BuildPending(records);
+        if (previous.campaigns == next.campaigns && previous.deadlines == next.deadlines) return;
+        db.Write(PendingKey(), next);
+        db.Write(PendingHashKey(), PendingHash(next));
+    }
     static std::string V4TipKey() { return "ads_ad_dispute_tip_v4"; }
     using ShardHashes = std::map<uint8_t, uint256>;
     static std::string ShardHashesKey() { return "ads_ad_dispute_shard_hashes_v5"; }
@@ -172,6 +233,7 @@ public:
         }
         if (!Valid(records))
             throw EvoDbInconsistencyError("Invalid dispute ledger");
+        VerifyPending(records);
         return records;
     }
     // The loader is bound to the exact committed parent and directory.
@@ -200,10 +262,27 @@ public:
         }
         return it->second;
     }
+    [[nodiscard]] std::set<uint256> ReadPendingCampaign(const uint256& parent,
+                                                       const uint256& campaign) const {
+        if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
+        const auto index = ReadPending();
+        const auto it = index.campaigns.find(campaign);
+        return it == index.campaigns.end() ? std::set<uint256>{} : it->second;
+    }
+    [[nodiscard]] std::vector<uint256> ReadDue(const uint256& parent, uint32_t height) const {
+        if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
+        const auto index = ReadPending();
+        std::vector<uint256> ids;
+        for (auto it = index.deadlines.begin(); it != index.deadlines.end() && it->first < height; ++it)
+            ids.insert(ids.end(), it->second.begin(), it->second.end());
+        return ids;
+    }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
-            db.Exists(IndexKey()) || db.Exists(HashKey())) return false;
+            db.Exists(TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
+            db.Exists(IndexKey()) || db.Exists(HashKey()) || db.Exists(PendingKey()) || db.Exists(PendingHashKey())) return false;
+        db.Write(PendingKey(), PendingIndex{});
+        db.Write(PendingHashKey(), PendingHash(PendingIndex{}));
         db.Write(IndexKey(), std::set<uint8_t>{});
         db.Write(ShardHashesKey(), ShardHashes{});
         db.Write(HashKey(), HashDirectory(ShardHashes{}));
@@ -248,6 +327,7 @@ public:
             db.Write(RecordKey(id), next.at(id));
         for (const auto& id : undo.inserted)
             db.Write(RecordKey(id), next.at(id));
+        WritePending(next);
         UpdateIndex(next, undo.inserted);
         if (before_hashes != after_hashes) {
             db.Write(ShardHashesKey(), after_hashes);
@@ -285,12 +365,15 @@ public:
         for (const auto& id : undo.inserted) db.Erase(RecordKey(id));
         for (const auto& [id, old] : undo.previous) db.Write(RecordKey(id), old);
         db.Erase(UndoKey(block));
+        WritePending(previous);
         UpdateIndex(previous, undo.inserted);
         if (first_block) {
             db.Erase(TipKey());
             db.Erase(IndexKey());
             db.Erase(HashKey());
             db.Erase(ShardHashesKey());
+            db.Erase(PendingKey());
+            db.Erase(PendingHashKey());
         } else {
             if (before_hashes != after_hashes) {
                 db.Write(ShardHashesKey(), before_hashes);
