@@ -291,6 +291,15 @@ RPCHelpMan requestadvertising()
     };
 }
 
+// Heartbeats are local observations, not proof of delivery failure.
+static std::string PublisherAssignmentHealth(const std::string& status, bool live,
+    bool observation_available, bool another_live)
+{
+    if (status == "chain_unavailable" || !observation_available) return "unknown";
+    if (live) return "heartbeat_fresh";
+    return another_live ? "heartbeat_missing_alternative_seen" : "heartbeat_missing";
+}
+
 RPCHelpMan listadvertisingrequests()
 {
     return RPCHelpMan{"listadvertisingrequests",
@@ -307,6 +316,9 @@ RPCHelpMan listadvertisingrequests()
                     {RPCResult::Type::STR_HEX, "exchange", "Assigned exchange"},
                     {RPCResult::Type::STR_HEX, "delivery", "Assigned delivery"},
                     {RPCResult::Type::STR, "status", "Current-chain recovery status"},
+                    {RPCResult::Type::STR, "exchange_health", "Local authenticated heartbeat observation"},
+                    {RPCResult::Type::STR, "delivery_health", "Local authenticated heartbeat observation"},
+                    {RPCResult::Type::BOOL, "reassignment_candidate", "Expired unconfirmed request with a missing heartbeat and observed alternative"},
                 }},
             }},
             {RPCResult::Type::STR, "next", "Cursor for the next page, or empty"},
@@ -329,6 +341,10 @@ RPCHelpMan listadvertisingrequests()
                     throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal enumeration failed");
             }
             auto* node = EnsureWalletContext(request.context).node_context;
+            const bool observe = node && node->peerman && node->chainman &&
+                !node->chainman->IsInitialBlockDownload();
+            const auto exchanges = observe ? node->peerman->ActiveAdvertisingExchangeNodes() : std::set<uint256>{};
+            const auto deliveries = observe ? node->peerman->ActiveAdvertisingDeliveryNodes() : std::set<uint256>{};
             UniValue rows{UniValue::VARR};
             LOCK(cs_main);
             const auto* tip = node && node->chainman ? node->chainman->ActiveChain().Tip() : nullptr;
@@ -362,6 +378,13 @@ RPCHelpMan listadvertisingrequests()
                 row.pushKV("exchange", r.exchange_id.GetHex());
                 row.pushKV("delivery", r.delivery_id.GetHex());
                 row.pushKV("status", status);
+                const auto exchange_health = PublisherAssignmentHealth(status, exchanges.count(r.exchange_id), observe, !exchanges.empty());
+                const auto delivery_health = PublisherAssignmentHealth(status, deliveries.count(r.delivery_id), observe, !deliveries.empty());
+                row.pushKV("exchange_health", exchange_health);
+                row.pushKV("delivery_health", delivery_health);
+                row.pushKV("reassignment_candidate", status == "recoverable" &&
+                    (exchange_health == "heartbeat_missing_alternative_seen" ||
+                     delivery_health == "heartbeat_missing_alternative_seen"));
                 rows.push_back(row);
             }
             UniValue result{UniValue::VOBJ};
@@ -388,6 +411,9 @@ RPCHelpMan getadvertisingrequest()
             {RPCResult::Type::NUM, "closes_ms", "Auction closing time"},
             {RPCResult::Type::NUM, "delivery_end_ms", "Delivery deadline"},
             {RPCResult::Type::STR, "status", "confirmed, open, awaiting_expiry, recoverable or chain_unavailable"},
+            {RPCResult::Type::STR, "exchange_health", "Local authenticated heartbeat observation"},
+            {RPCResult::Type::STR, "delivery_health", "Local authenticated heartbeat observation"},
+            {RPCResult::Type::BOOL, "reassignment_candidate", "Expired unconfirmed request with a missing heartbeat and observed alternative"},
             {RPCResult::Type::BOOL, "relayed", "Local admission accepted the stored request"},
             {RPCResult::Type::STR, "error", "Relay diagnostic"},
         }},
@@ -413,6 +439,10 @@ RPCHelpMan getadvertisingrequest()
                 throw JSONRPCError(RPC_WALLET_ERROR, "Invalid publisher request journal");
             const auto& r = previous->opportunity;
             auto* node = EnsureWalletContext(request.context).node_context;
+            const bool observe = node && node->peerman && node->chainman &&
+                !node->chainman->IsInitialBlockDownload();
+            const auto exchanges = observe ? node->peerman->ActiveAdvertisingExchangeNodes() : std::set<uint256>{};
+            const auto deliveries = observe ? node->peerman->ActiveAdvertisingDeliveryNodes() : std::set<uint256>{};
             std::string status{"chain_unavailable"}, error;
             bool relayed{false};
             if (node && node->chainman) {
@@ -456,6 +486,13 @@ RPCHelpMan getadvertisingrequest()
             result.pushKV("closes_ms", static_cast<int64_t>(r.closes_ms));
             result.pushKV("delivery_end_ms", static_cast<int64_t>(r.delivery_end_ms));
             result.pushKV("status", status);
+            const auto exchange_health = PublisherAssignmentHealth(status, exchanges.count(r.exchange_id), observe, !exchanges.empty());
+            const auto delivery_health = PublisherAssignmentHealth(status, deliveries.count(r.delivery_id), observe, !deliveries.empty());
+            result.pushKV("exchange_health", exchange_health);
+            result.pushKV("delivery_health", delivery_health);
+            result.pushKV("reassignment_candidate", status == "recoverable" &&
+                (exchange_health == "heartbeat_missing_alternative_seen" ||
+                 delivery_health == "heartbeat_missing_alternative_seen"));
             result.pushKV("relayed", relayed);
             result.pushKV("error", error);
             return result;
