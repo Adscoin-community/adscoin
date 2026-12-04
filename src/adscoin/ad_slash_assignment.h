@@ -8,17 +8,6 @@
 namespace adscoin {
 // The proof supplies an assignment preimage, never an operator key or
 // a purported membership list. Both are reconstructed from chain state.
-struct AdSlashAssignment {
-    uint8_t kind{0}; // 1: campaign/epoch; 2: dispute award
-    uint256 subject;
-    uint32_t epoch{0};
-    SERIALIZE_METHODS(AdSlashAssignment, obj) {
-        READWRITE(obj.kind, obj.subject, obj.epoch);
-    }
-    [[nodiscard]] bool ValidShape() const {
-        return !subject.IsNull() && (kind == 1 || (kind == 2 && epoch == 0));
-    }
-};
 inline std::optional<AdNodeState> ResolveAdSlashAssignment(
     AdChainState::Candidate& candidate, const uint256& genesis,
     const AdEpochRules& rules, uint32_t min_age,
