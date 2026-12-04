@@ -45,8 +45,20 @@ struct AdBudgetReservation {
 class AdReservedBudget {
     const uint256 genesis;
     AdCowMap<AdBudgetReservation> records;
-    AdCowMap<CAmount> totals;
-    AdCowMap<std::set<uint256>> by_campaign;
+    mutable AdCowMap<CAmount> totals;
+    mutable AdCowMap<std::set<uint256>> by_campaign;
+    using BudgetReader = std::function<std::pair<CAmount, std::set<uint256>>(const uint256&)>;
+    BudgetReader read_budget;
+    void EnsureBudget(const uint256& campaign) const {
+        if (!read_budget || totals.Contains(campaign)) return;
+        auto [amount, ids] = read_budget(campaign);
+        if (!MoneyRange(amount) || (amount == 0) != ids.empty())
+            throw EvoDbInconsistencyError("Invalid lazy reservation aggregate");
+        // Zero is cached explicitly so a consumed campaign never reloads
+        // its previous confirmed budget.
+        totals.Set(campaign, amount);
+        if (!ids.empty()) by_campaign.Set(campaign, std::move(ids));
+    }
     bool valid{true};
     void RemoveOutstanding(const uint256& campaign, const uint256& id) {
         auto ids = OutstandingAwards(campaign);
@@ -56,6 +68,7 @@ class AdReservedBudget {
     }
 public:
     [[nodiscard]] std::set<uint256> OutstandingAwards(const uint256& campaign) const {
+        EnsureBudget(campaign);
         const auto* ids = by_campaign.Find(campaign);
         return ids ? *ids : std::set<uint256>{};
     }
@@ -76,6 +89,12 @@ public:
         totals = AdCowMap<CAmount>(std::move(amounts));
         by_campaign = AdCowMap<std::set<uint256>>(std::move(index));
     }
+    // The caller supplies a parent-bound authenticated record map and
+    // matching campaign aggregates from the same EvoDB snapshot.
+    AdReservedBudget(const uint256& chain_genesis,
+                     AdCowMap<AdBudgetReservation> parent, BudgetReader reader)
+        : genesis(chain_genesis), records(std::move(parent)), read_budget(std::move(reader)),
+          valid(!genesis.IsNull() && bool(read_budget)) {}
     [[nodiscard]] bool Valid() const { return valid; }
     // Only replace with a validated trial derived from the same chain.
     void ReplaceWith(AdReservedBudget&& trial) {
@@ -84,9 +103,11 @@ public:
         records = std::move(trial.records);
         totals = std::move(trial.totals);
         by_campaign = std::move(trial.by_campaign);
+        read_budget = std::move(trial.read_budget);
         valid = true;
     }
     [[nodiscard]] CAmount Reserved(const uint256& campaign) const {
+        EnsureBudget(campaign);
         const auto* total = totals.Find(campaign);
         return total ? *total : 0;
     }
