@@ -6,6 +6,7 @@
 #include <adscoin/ad_award_payload.h>
 #include <adscoin/ad_epoch.h>
 #include <adscoin/ad_liability.h>
+#include <adscoin/ad_slash_assignment.h>
 
 namespace adscoin {
 // Consensus-derived policy inputs. No default authorizations are provided.
@@ -19,7 +20,6 @@ struct AdDispatchPolicy {
     std::function<bool(const AdAuctionAward&, const AdCampaign&)> valid_award;
     CScript fee_destination;
     AdLiabilityRules liability;
-    std::function<std::optional<AdNodeState>(const AdVerifierSlot&)> slash_assignment;
     std::function<bool(const AdDeliveryKey&, const uint256&, const AdDeliverySignature&)> verify_delivery;
 };
 
@@ -68,9 +68,13 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     }
     case TRANSACTION_ADSCOIN_AD_NODE_SLASH: {
         const auto p = DecodeAdNodeSlash(tx);
-        return p && policy.slash_assignment &&
-            candidate.Nodes().Slash(tx, height, DeriveAdSlashPolicy(policy.epochs, policy.liability, *p), view,
-                                    policy.slash_assignment);
+        if (!p) return false;
+        const auto resolve = [&](const AdVerifierSlot& slot) {
+            return ResolveAdSlashAssignment(candidate, genesis, policy.epochs,
+                policy.min_verifier_age, slot, p->context);
+        };
+        return candidate.Nodes().Slash(tx, height,
+            DeriveAdSlashPolicy(policy.epochs, policy.liability, *p), view, resolve);
     }
     case TRANSACTION_ADSCOIN_AD_REFUND:
         return candidate.Market().Refund(tx, view);
