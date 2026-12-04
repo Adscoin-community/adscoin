@@ -1284,12 +1284,45 @@ static RPCHelpMan submitadvertising()
     };
 }
 
+static RPCHelpMan getadvertisingproposal()
+{
+    return RPCHelpMan{
+        "getadvertisingproposal",
+        "Return the unsigned award proposal for a closed locally observed auction. "
+        "The bid book may not include every bid on the network. No funds are reserved by this call.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Opportunity identifier"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned serialized award payload"},
+            {RPCResult::Type::STR_HEX, "digest", "Award signature commitment"},
+            {RPCResult::Type::STR_HEX, "campaign", "Winning campaign identifier"},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingproposal", "\"<opportunity-id>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto id = ParseHashV(request.params[0], "opportunity");
+            NodeContext& node = EnsureAnyNodeContext(request.context);
+            const auto bytes = EnsurePeerman(node).GetAdvertisingProposal(id);
+            if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "No currently valid closed auction proposal");
+            DataStream stream{Span<const uint8_t>{*bytes}};
+            const auto proposal = adscoin::DecodeAdPeerAward(stream);
+            if (!proposal) throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid local award proposal");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(*bytes));
+            result.pushKV("digest", proposal->award.Commitment(Params().GetConsensus().hashGenesisBlock).GetHex());
+            result.pushKV("campaign", proposal->award.campaign_id.GetHex());
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
         {"network", &getconnectioncount},
         {"network", &ping},
         {"network", &submitadvertising},
+        {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
         {"network", &disconnectnode},
