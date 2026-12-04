@@ -11,6 +11,8 @@
 #include <limits>
 #include <random.h>
 #include <hash.h>
+#include <util/fs_helpers.h>
+#include <streams.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <wallet/walletdb.h>
@@ -166,10 +168,98 @@ struct AdDeliverySession {
     uint64_t expires{0};
     bool submitting{false};
     bool accepted{false};
+    SERIALIZE_METHODS(AdDeliverySession, obj) {
+        // submitting is process-local; never persist a busy latch.
+        READWRITE(obj.event, obj.publisher_key, obj.delivery_key, obj.expires, obj.accepted);
+    }
 };
 Mutex g_ad_session_mutex;
 std::map<uint256, AdDeliverySession> g_ad_sessions GUARDED_BY(g_ad_session_mutex);
 std::map<uint256, uint256> g_ad_session_claims GUARDED_BY(g_ad_session_mutex);
+
+// A bounded, checksummed, network-specific snapshot. All callers own the
+// session mutex; failure leaves the service closed rather than resetting it.
+bool g_ad_sessions_loaded GUARDED_BY(g_ad_session_mutex){false};
+bool g_ad_sessions_healthy GUARDED_BY(g_ad_session_mutex){false};
+
+bool SaveAdSessions(const uint256& genesis) EXCLUSIVE_LOCKS_REQUIRED(g_ad_session_mutex)
+{
+    const auto dir = gArgs.GetDataDirNet();
+    const auto path = dir / "adsessions.dat";
+    const auto temp = dir / fs::u8path(strprintf("adsessions.%016x.tmp", GetRand<uint64_t>()));
+    AutoFile file{fsbridge::fopen(temp, "wb")};
+    if (file.IsNull()) return false;
+    bool written{false};
+    try {
+        HashedSourceWriter writer{file};
+        writer << uint8_t{1} << genesis << static_cast<uint32_t>(g_ad_sessions.size());
+        for (const auto& [token, session] : g_ad_sessions) writer << token << session;
+        file << writer.GetHash();
+        written = FileCommit(file.Get());
+    } catch (const std::exception&) {}
+    const bool closed = file.fclose() == 0;
+    if (written && closed && RenameOver(temp, path)) return true;
+    std::error_code ec;
+    fs::remove(temp, ec);
+    return false;
+}
+
+bool LoadAdSessions(const uint256& genesis) EXCLUSIVE_LOCKS_REQUIRED(g_ad_session_mutex)
+{
+    if (g_ad_sessions_loaded) return g_ad_sessions_healthy;
+    g_ad_sessions_loaded = true;
+    const auto path = gArgs.GetDataDirNet() / "adsessions.dat";
+    AutoFile file{fsbridge::fopen(path, "rb")};
+    if (file.IsNull()) {
+        std::error_code ec;
+        g_ad_sessions_healthy = !fs::exists(path, ec) && !ec;
+        return g_ad_sessions_healthy;
+    }
+    try {
+        HashVerifier reader{file};
+        uint8_t version{0};
+        uint256 network;
+        uint32_t count{0};
+        reader >> version >> network >> count;
+        if (version != 1 || network != genesis || count > 4096) return false;
+        std::map<uint256, AdDeliverySession> sessions;
+        std::map<uint256, uint256> claims;
+        for (uint32_t n = 0; n < count; ++n) {
+            uint256 token;
+            AdDeliverySession session;
+            reader >> token >> session;
+            const auto& event = session.event;
+            if (token.IsNull() || token != event.nonce || event.auction_id.IsNull() ||
+                event.campaign_id.IsNull() || event.publisher_id.IsNull() ||
+                event.placement_id.IsNull() || event.creative_hash.IsNull() ||
+                event.delivery_node_id.IsNull() || event.event_type < 1 || event.event_type > 3 ||
+                session.publisher_key.IsNull() || !session.expires ||
+                (event.evidence_hash.IsNull() != (event.timestamp_ms == 0)) ||
+                event.timestamp_ms > session.expires) return false;
+            const bool signed_event = std::any_of(event.delivery_signature.begin(),
+                event.delivery_signature.end(), [](uint8_t b) { return b != 0; });
+            if (signed_event || session.accepted) {
+                const auto digest = event.Id(genesis);
+                if (!event.ValidShape() || !adscoin::VerifyEd25519Strict(session.delivery_key,
+                    std::span<const uint8_t>{digest.begin(), digest.size()}, event.delivery_signature))
+                    return false;
+            }
+            // A receipt may have been accepted just before a crash, but the
+            // collector snapshot may not have reached disk yet. Replay it.
+            session.accepted = false;
+            if (!sessions.emplace(token, session).second ||
+                !claims.emplace(event.ClaimKey(genesis), token).second) return false;
+        }
+        uint256 checksum;
+        file >> checksum;
+        if (checksum != reader.GetHash() || std::fgetc(file.Get()) != EOF ||
+            std::ferror(file.Get())) return false;
+        g_ad_sessions.swap(sessions);
+        g_ad_session_claims.swap(claims);
+        g_ad_sessions_healthy = true;
+    } catch (const std::exception&) {}
+    return g_ad_sessions_healthy;
+}
 
 uint256 AdSessionEvidenceDigest(const uint256& genesis, const uint256& token,
     const uint256& claim, const uint256& evidence)
@@ -183,6 +273,7 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
     uint8_t type, uint64_t now)
 {
     LOCK(g_ad_session_mutex);
+    if (!LoadAdSessions(genesis)) return std::nullopt;
     for (auto it = g_ad_sessions.begin(); it != g_ad_sessions.end();) {
         if (it->second.expires < now && !it->second.submitting) {
             g_ad_session_claims.erase(it->second.event.ClaimKey(genesis));
@@ -207,6 +298,11 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
     g_ad_sessions.emplace(token, AdDeliverySession{event, award.publisher_key,
         award.delivery_key, award.latest_ms});
     g_ad_session_claims.emplace(claim, token);
+    if (!SaveAdSessions(genesis)) {
+        g_ad_session_claims.erase(claim);
+        g_ad_sessions.erase(token);
+        return std::nullopt;
+    }
     return token;
 }
 } // namespace
@@ -347,6 +443,8 @@ RPCHelpMan prepareadvertisingevent()
             const auto genesis = Params().GetConsensus().hashGenesisBlock;
             const auto now = GetTime<std::chrono::milliseconds>().count();
             LOCK(g_ad_session_mutex);
+            if (!LoadAdSessions(genesis))
+                throw JSONRPCError(RPC_MISC_ERROR, "Delivery session journal unavailable");
             const auto it = g_ad_sessions.find(token);
             if (it == g_ad_sessions.end() || now <= 0 || static_cast<uint64_t>(now) > it->second.expires)
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown or expired delivery session");
@@ -360,6 +458,11 @@ RPCHelpMan prepareadvertisingevent()
             if (session.event.evidence_hash.IsNull()) {
                 session.event.evidence_hash = evidence;
                 session.event.timestamp_ms = static_cast<uint64_t>(now);
+                if (!SaveAdSessions(genesis)) {
+                    session.event.evidence_hash.SetNull();
+                    session.event.timestamp_ms = 0;
+                    throw JSONRPCError(RPC_MISC_ERROR, "Cannot persist delivery evidence");
+                }
             }
             auto unsigned_event = session.event;
             unsigned_event.delivery_signature = {};
@@ -398,6 +501,8 @@ RPCHelpMan submitadvertisingevent()
             adscoin::AdDeliveryEvent event;
             {
                 LOCK(g_ad_session_mutex);
+                if (!LoadAdSessions(genesis))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Delivery session journal unavailable");
                 const auto it = g_ad_sessions.find(token);
                 if (it == g_ad_sessions.end() || !it->second.event.ValidShape() || it->second.submitting)
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Session not prepared or busy");
@@ -416,6 +521,16 @@ RPCHelpMan submitadvertisingevent()
                 if (!adscoin::VerifyEd25519Strict(session.delivery_key,
                     std::span<const uint8_t>{digest.begin(), digest.size()}, event.delivery_signature))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery signature rejected");
+                const auto previous = session.event;
+                if (std::any_of(previous.delivery_signature.begin(), previous.delivery_signature.end(),
+                        [](uint8_t b) { return b != 0; }) &&
+                    previous.delivery_signature != event.delivery_signature)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting durable delivery signature");
+                session.event = event;
+                if (!SaveAdSessions(genesis)) {
+                    session.event = previous;
+                    throw JSONRPCError(RPC_MISC_ERROR, "Cannot persist signed delivery receipt");
+                }
                 session.submitting = true;
             }
             bool accepted{false};
@@ -432,7 +547,10 @@ RPCHelpMan submitadvertisingevent()
                 LOCK(g_ad_session_mutex);
                 auto& session = g_ad_sessions.at(token);
                 session.submitting = false;
-                if (accepted) { session.event = event; session.accepted = true; }
+                if (accepted) {
+                    session.accepted = true;
+                    if (!SaveAdSessions(genesis)) session.accepted = false;
+                }
             }
             UniValue result{UniValue::VOBJ};
             result.pushKV("accepted", accepted);

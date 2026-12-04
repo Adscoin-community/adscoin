@@ -7677,7 +7677,10 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(vRecv, 330);
                 if (!event || !event->ValidShape() || m_ad_receipts.size() >= 4096) return false;
                 const auto claim = event->ClaimKey(params.hashGenesisBlock);
-                if (m_ad_receipts.count(claim)) return false;
+                const auto existing = m_ad_receipts.find(claim);
+                if (existing != m_ad_receipts.end())
+                    return existing->second.Id(params.hashGenesisBlock) == event->Id(params.hashGenesisBlock) &&
+                        existing->second.delivery_signature == event->delivery_signature;
                 adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
                 if (!state.IsAtTip(tip->GetBlockHash())) return false;
                 auto candidate = state.Begin(*tip);
