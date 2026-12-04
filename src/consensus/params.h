@@ -100,6 +100,7 @@ struct Params {
     uint256 hashGenesisBlock;
     // Reserved activation height; no network schedules treasury yet.
     int adscoinTreasuryHeight{std::numeric_limits<int>::max()};
+    int adscoinTreasurySpendHeight{std::numeric_limits<int>::max()};
     uint256 hashDevnetGenesisBlock;
     int nSubsidyHalvingInterval;
     /** Block height at which BIP16 becomes active */
