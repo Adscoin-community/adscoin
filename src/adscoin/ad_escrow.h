@@ -7,6 +7,7 @@
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <serialize.h>
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string_view>
