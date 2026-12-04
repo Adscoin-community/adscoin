@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <key_io.h>
+#include <adscoin/ad_creative_store.h>
+#include <common/args.h>
 #include <wallet/ad_transaction.h>
 #include <limits>
 #include <adscoin/ad_award_signing.h>
@@ -87,6 +89,45 @@ RPCHelpMan signmessage()
 // This creates an authorization, not a reservation or an on-chain transaction.
 // Entry point for a real publisher placement request. The application supplies
 // a unique request nonce so retries refer to the same opportunity identity.
+RPCHelpMan putadvertisingcreative()
+{
+    return RPCHelpMan{"putadvertisingcreative",
+        "Store raw advertising creative bytes locally and return their content commitment.",
+        {{"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Raw creative bytes, at most 1 MiB"}},
+        RPCResult{RPCResult::Type::STR_HEX, "", "Creative hash for campaign registration"},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto hex = request.params[0].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AdCreativeStore::MAX_BYTES || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid creative length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid creative hex");
+            adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+            const auto hash = adscoin::AdCreativeStore::Digest(*bytes);
+            if (!store.Read(hash) && !store.Put(hash, *bytes))
+                throw JSONRPCError(RPC_MISC_ERROR, "Creative storage unavailable or full");
+            return hash.GetHex();
+        },
+    };
+}
+
+RPCHelpMan getadvertisingcreative()
+{
+    return RPCHelpMan{"getadvertisingcreative",
+        "Retrieve a locally stored creative by its content hash, verifying the bytes before returning them.",
+        {{"creative", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Creative hash"}},
+        RPCResult{RPCResult::Type::STR_HEX, "", "Verified creative bytes"},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto hash = ParseHashV(request.params[0], "creative");
+            const adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+            const auto bytes = store.Read(hash);
+            if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "Creative missing or corrupt");
+            return HexStr(*bytes);
+        },
+    };
+}
+
 RPCHelpMan requestadvertising()
 {
     return RPCHelpMan{"requestadvertising",
