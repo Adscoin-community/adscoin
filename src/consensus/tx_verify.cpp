@@ -163,8 +163,14 @@ unsigned int GetTransactionSigOpCount(const CTransaction& tx, const CCoinsViewCa
     return nSigOps;
 }
 
-bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, bool treasury_authorized)
+bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, bool treasury_authorized, bool advertising_authorized)
 {
+    if (advertising_authorized && (treasury_authorized || !tx.IsSpecialTxVersion() ||
+        (tx.nType != TRANSACTION_ADSCOIN_AD_SETTLEMENT &&
+         tx.nType != TRANSACTION_ADSCOIN_AD_REFUND &&
+         tx.nType != TRANSACTION_ADSCOIN_AD_NODE_EXIT &&
+         tx.nType != TRANSACTION_ADSCOIN_AD_NODE_SLASH)))
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-authorization-context");
     if (treasury_authorized && (!tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_ADSCOIN_TREASURY_SPEND))
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-treasury-authorization-context");
     if (bool isAssetUnlockTx = (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_ASSET_UNLOCK); isAssetUnlockTx) {
@@ -183,9 +189,18 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
 
-        // Reserved advertising funds have no authorized spending path yet.
-        if (adscoin::AdEscrowCampaign(coin.out.scriptPubKey) || adscoin::AdNodeBondId(coin.out.scriptPubKey))
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-escrow-spend-disabled");
+        // Authorization is granted only after the advertising state transition
+        // has checked the exact protected input and its permitted outputs.
+        const bool escrow = adscoin::AdEscrowCampaign(coin.out.scriptPubKey).has_value();
+        const bool bond = adscoin::AdNodeBondId(coin.out.scriptPubKey).has_value();
+        if (escrow || bond) {
+            const bool escrow_type = tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                tx.nType == TRANSACTION_ADSCOIN_AD_REFUND;
+            const bool bond_type = tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+            if (!advertising_authorized || (escrow && !escrow_type) || (bond && !bond_type))
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-escrow-spend-disabled");
+        }
         if (adscoin::IsTreasuryScript(coin.out.scriptPubKey) != treasury_authorized) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-spend-disabled");
         }
