@@ -195,6 +195,17 @@ public:
         }
         records = AdCowMap<AdDisputeState>(std::move(parent));
     }
+    // The pending indexes come from the same confirmed snapshot as the
+    // authenticated lazy record map. Historical resolved records stay unloaded.
+    AdDisputeLedger(const uint256& chain_genesis, AdCowMap<AdDisputeState> parent,
+        std::map<uint256, std::set<uint256>> campaigns,
+        const std::map<uint32_t, std::set<uint256>>& pending_deadlines)
+        : genesis(chain_genesis), records(std::move(parent)),
+          pending_by_campaign(std::move(campaigns)) {
+        if (genesis.IsNull()) throw EvoDbInconsistencyError("Invalid dispute chain");
+        for (const auto& [height, ids] : pending_deadlines)
+            for (const auto& id : ids) deadlines->emplace(height, id);
+    }
     // Timeout does not establish fraud or authorize payment. The expired
     // award remains blocked; ordinary reservation expiry releases its funds.
     void Expire(uint32_t height) {
