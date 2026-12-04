@@ -102,9 +102,9 @@ RPCHelpMan requestadvertising()
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Publisher P2PKH wallet address"},
             {"placement_nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Registered placement nonce"},
             {"nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unique application request nonce"},
-            {"exchange", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Exchange node ID"},
-            {"delivery", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery node ID"},
-            {"delivery_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery Ed25519 public key"},
+            {"exchange", RPCArg::Type::STR, RPCArg::Optional::NO, "Exchange node ID or auto"},
+            {"delivery", RPCArg::Type::STR, RPCArg::Optional::NO, "Delivery node ID or auto"},
+            {"delivery_key", RPCArg::Type::STR, RPCArg::Optional::NO, "Delivery Ed25519 public key or auto (configured public key directory)"},
             {"event", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 impression, 2 click, 3 conversion"},
             {"reserve", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Minimum bid"},
             {"auction_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Auction duration in milliseconds"},
@@ -113,6 +113,8 @@ RPCHelpMan requestadvertising()
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "opportunity", "Stable opportunity identifier"},
             {RPCResult::Type::STR_HEX, "payload", "Signed request for recovery or inspection"},
+            {RPCResult::Type::STR_HEX, "exchange", "Selected exchange node"},
+            {RPCResult::Type::STR_HEX, "delivery", "Selected delivery node"},
             {RPCResult::Type::NUM, "closes_ms", "Auction closing time"},
             {RPCResult::Type::NUM, "delivery_end_ms", "Delivery deadline"},
             {RPCResult::Type::BOOL, "accepted", "Accepted by local advertising admission"},
@@ -133,12 +135,30 @@ RPCHelpMan requestadvertising()
             message.placement_nonce = ParseHashV(request.params[1], "placement_nonce");
             auto& r = message.opportunity;
             r.nonce = ParseHashV(request.params[2], "nonce");
-            r.exchange_id = ParseHashV(request.params[3], "exchange");
-            r.delivery_id = ParseHashV(request.params[4], "delivery");
-            const auto delivery_key = TryParseHex<unsigned char>(request.params[5].get_str());
-            if (!delivery_key || delivery_key->size() != r.delivery_key.size())
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery public key");
-            std::copy(delivery_key->begin(), delivery_key->end(), r.delivery_key.begin());
+            const bool auto_exchange = request.params[3].get_str() == "auto";
+            const bool auto_delivery = request.params[4].get_str() == "auto";
+            const bool auto_key = request.params[5].get_str() == "auto";
+            if (!auto_exchange) r.exchange_id = ParseHashV(request.params[3], "exchange");
+            if (!auto_delivery) r.delivery_id = ParseHashV(request.params[4], "delivery");
+            if ((!auto_exchange && r.exchange_id.IsNull()) || (!auto_delivery && r.delivery_id.IsNull()))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid node ID");
+            std::vector<adscoin::AdDeliveryKey> keys;
+            const auto add_key = [&](const std::string& hex) {
+                if (hex.size() != 64 || keys.size() >= 256)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid or excessive delivery public keys");
+                const auto bytes = TryParseHex<unsigned char>(hex);
+                if (!bytes || bytes->size() != 32)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery public key");
+                adscoin::AdDeliveryKey key{};
+                std::copy(bytes->begin(), bytes->end(), key.begin());
+                keys.push_back(key);
+            };
+            if (auto_key) {
+                for (const auto& hex : gArgs.GetArgs("-addeliverypublickey")) add_key(hex);
+            } else {
+                add_key(request.params[5].get_str());
+                r.delivery_key = keys.front();
+            }
             const auto event = request.params[6].getInt<int>();
             if (event < 1 || event > 3) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid event type");
             r.event_type = static_cast<uint8_t>(event);
@@ -178,6 +198,8 @@ RPCHelpMan requestadvertising()
                 r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
                 r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
                 const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, r.opens_ms);
+                if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys))
+                    throw JSONRPCError(RPC_MISC_ERROR, "No eligible assignment with known delivery public key");
                 if (!validator.Ready() || !validator.CanSign(message, key))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Placement or delivery assignment rejected");
                 LOCK(wallet->cs_wallet);
@@ -192,6 +214,8 @@ RPCHelpMan requestadvertising()
             UniValue result{UniValue::VOBJ};
             result.pushKV("opportunity", r.Id(params.hashGenesisBlock).GetHex());
             result.pushKV("payload", payload_hex);
+            result.pushKV("exchange", r.exchange_id.GetHex());
+            result.pushKV("delivery", r.delivery_id.GetHex());
             result.pushKV("closes_ms", static_cast<int64_t>(r.closes_ms));
             result.pushKV("delivery_end_ms", static_cast<int64_t>(r.delivery_end_ms));
             result.pushKV("accepted", !error);

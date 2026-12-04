@@ -80,6 +80,53 @@ public:
     [[nodiscard]] bool Verify(const AdPeerBid& p) const {
         return now < p.request.opportunity.closes_ms && Revalidate(p);
     }
+    // Rendezvous selection is local policy, not a consensus change. Public
+    // delivery keys are preimages of the registered service commitments;
+    // never infer a public key from a hash or select an unknown preimage.
+    [[nodiscard]] bool SelectAssignment(AdOpportunity& r,
+        const std::vector<AdDeliveryKey>& keys) const {
+        if (!Ready() || keys.empty() || keys.size() > 256) return false;
+        const auto snapshot = nodes.ReadAt(parent, r.anchor_height, policy.epochs.max_history_depth);
+        if (!snapshot) return false;
+        std::map<uint256, AdDeliveryKey> known;
+        for (const auto& key : keys) {
+            if (std::all_of(key.begin(), key.end(), [](uint8_t b) { return b == 0; })) continue;
+            known.emplace(AdDeliveryKeyCommitment(key), key);
+        }
+        const auto score = [&](const uint256& id, uint8_t role) {
+            HashWriter hash;
+            hash << std::string_view{"AdsCoin/RTB/Assignment/v1"} << genesis
+                 << r.anchor << r.Id(genesis) << role << id;
+            return std::make_pair(hash.GetHash(), id);
+        };
+        std::optional<std::pair<uint256, uint256>> exchange, delivery;
+        AdDeliveryKey chosen{};
+        for (const auto& [id, state] : *snapshot) {
+            if (!state.ValidShape() || !state.IsActive() || state.registration.Id(genesis) != id ||
+                state.registered_height > r.anchor_height || state.updated_height > r.anchor_height) continue;
+            // Avoid nodes retired or rotated since the anchor for new work.
+            const auto current = nodes.Read(id);
+            if (!current || !current->IsActive() ||
+                current->current_operator_key != state.current_operator_key ||
+                current->current_service_hash != state.current_service_hash) continue;
+            if (state.registration.role == static_cast<uint8_t>(AdNodeRole::EXCHANGE) &&
+                (r.exchange_id.IsNull() || r.exchange_id == id)) {
+                const auto rank = score(id, state.registration.role);
+                if (!exchange || rank < *exchange) exchange = rank;
+            } else if (state.registration.role == static_cast<uint8_t>(AdNodeRole::DELIVERY) &&
+                (r.delivery_id.IsNull() || r.delivery_id == id)) {
+                const auto key = known.find(state.current_service_hash);
+                if (key == known.end()) continue;
+                const auto rank = score(id, state.registration.role);
+                if (!delivery || rank < *delivery) { delivery = rank; chosen = key->second; }
+            }
+        }
+        if (!exchange || !delivery || exchange->second == delivery->second) return false;
+        r.exchange_id = exchange->second;
+        r.delivery_id = delivery->second;
+        r.delivery_key = chosen;
+        return Eligible(r, *snapshot);
+    }
     [[nodiscard]] bool CanSign(const AdPeerRequest& p, const uint160& key) const {
         if (p.opportunity.publisher_key != key || !Request(p, false, false)) return false;
         const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
