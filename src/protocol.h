@@ -302,6 +302,9 @@ inline constexpr const char* PLATFORMBAN{"platformban"};
 inline constexpr const char* ADHELLO{"adhello"};
 inline constexpr const char* ADGETCREATIVE{"adgetcreativ"};
 inline constexpr const char* ADCREATIVE{"adcreative"};
+inline constexpr const char* ADCHUNKCAP{"adchunkcap"};
+inline constexpr const char* ADGETCHUNK{"adgetchunk"};
+inline constexpr const char* ADCHUNK{"adchunk"};
 inline constexpr const char* ADDELIVERYKEY{"addelivkey"};
 inline constexpr const char* ADDELIVERYBEAT{"addelivbeat"};
 inline constexpr const char* ADEXCHANGEBEAT{"adexchbeat"};
@@ -399,6 +402,9 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADHELLO,
     NetMsgType::ADGETCREATIVE,
     NetMsgType::ADCREATIVE,
+    NetMsgType::ADCHUNKCAP,
+    NetMsgType::ADGETCHUNK,
+    NetMsgType::ADCHUNK,
     NetMsgType::ADDELIVERYKEY,
     NetMsgType::ADDELIVERYBEAT,
     NetMsgType::ADEXCHANGEBEAT,

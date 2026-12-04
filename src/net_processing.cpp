@@ -422,6 +422,7 @@ struct Peer {
     std::optional<uint256> m_ad_delivery_key_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_delivery_key_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
+    bool m_ad_chunk_support GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     std::optional<adscoin::AdPoADViewPool::RelayCursor> m_ad_view_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_view_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<adscoin::AdPoADPreparePool::RelayCursor> m_ad_prepare_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -4626,7 +4627,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             m_opts.ignore_incoming_txs || vRecv.size() != sizeof(uint16_t)) return;
         uint16_t version{0};
         vRecv >> version;
-        if (version == adscoin::AD_PEER_PROTOCOL_VERSION) peer->m_ad_protocol = version;
+        if (version == adscoin::AD_PEER_PROTOCOL_VERSION) {
+            peer->m_ad_protocol = version;
+            MakeAndPushMessage(pfrom, NetMsgType::ADCHUNKCAP, uint8_t{1});
+        }
         return;
     }
 
@@ -4686,6 +4690,41 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LOCK(cs_main);
         try { (void)AcceptAdvertisingDeliveryKey(id, key); }
         catch (const std::exception&) {}
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADCHUNKCAP) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            vRecv.size() != 1 || peer->m_ad_chunk_support) return;
+        uint8_t version{0};
+        vRecv >> version;
+        peer->m_ad_chunk_support = version == 1;
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADGETCHUNK) {
+        if (!peer->m_ad_chunk_support ||
+            peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() || vRecv.size() != 36 ||
+            pfrom.fPauseSend || pfrom.fDisconnect ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < m_ad_creative_send_next) return;
+        uint256 hash;
+        uint32_t offset{0};
+        vRecv >> hash >> offset;
+        constexpr uint32_t CHUNK_BYTES = 64 * 1024;
+        if (hash.IsNull() || offset % CHUNK_BYTES ||
+            offset >= adscoin::AdCreativeStore::MAX_BYTES) return;
+        m_ad_creative_send_next = now + std::chrono::milliseconds{500};
+        const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash);
+        if (!bytes || offset >= bytes->size()) return;
+        const auto count = std::min<size_t>(CHUNK_BYTES, bytes->size() - offset);
+        const std::vector<uint8_t> chunk(bytes->begin() + offset, bytes->begin() + offset + count);
+        if (!m_ad_peer_cache.AdmitOutbound(40 + GetSerializeSize(chunk))) return;
+        MakeAndPushMessage(pfrom, NetMsgType::ADCHUNK, hash, static_cast<uint32_t>(bytes->size()), offset, chunk);
         return;
     }
 
