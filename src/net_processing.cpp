@@ -591,15 +591,17 @@ struct PoADSnapshot {
     adscoin::AdPoADSigningPool::Snapshot signing;
     std::vector<adscoin::AdPoADProposal> proposals;
     std::vector<adscoin::AdDeliveryEvent> receipts;
+    std::vector<adscoin::AdEquivocationProof> evidence;
 
     // Version 1 is the original signing-only snapshot. Version 2 appends
     // bounded proposal and receipt vectors after the original wire fields.
     SERIALIZE_METHODS(PoADSnapshot, obj) {
         READWRITE(obj.signing);
-        if (obj.signing.version == 2) {
+        if (obj.signing.version >= 2) {
             READWRITE(LIMITED_VECTOR(obj.proposals, 256),
                       LIMITED_VECTOR(obj.receipts, 4096));
         }
+        if (obj.signing.version == 3) READWRITE(LIMITED_VECTOR(obj.evidence, 4096));
     }
 };
 std::optional<PoADSnapshot> ReadPoADSnapshot();
@@ -927,6 +929,7 @@ private:
     // permit a verifier to replace a durable decision.
     std::map<uint256, std::chrono::steady_clock::time_point> m_ad_poad_first_seen GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdEquivocationProof> m_ad_equivocation GUARDED_BY(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
     std::optional<PoADSnapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
@@ -6527,7 +6530,7 @@ std::optional<PoADSnapshot> ReadPoADSnapshot()
         HashVerifier verifier{file};
         PoADSnapshot saved;
         verifier >> saved;
-        if (saved.signing.version != 1 && saved.signing.version != 2)
+        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3)
             throw std::runtime_error{"Unsupported PoAD snapshot version"};
         uint256 checksum;
         file >> checksum;
@@ -6580,7 +6583,8 @@ void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
             m_ad_poad_signing.IsAtTip(uint256{})) return;
         saved.emplace();
         saved->signing = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
-        saved->signing.version = 2;
+        saved->signing.version = 3;
+        for (const auto& [id, proof] : m_ad_equivocation) saved->evidence.push_back(proof);
         for (const auto& [id, proposal] : m_ad_poad_proposals)
             saved->proposals.push_back(proposal);
         for (const auto& [id, receipt] : m_ad_receipts)
@@ -6606,6 +6610,14 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
     adscoin::AdChainState state(db, genesis);
     if (!state.IsAtTip(tip.GetBlockHash())) return false;
     auto candidate = state.Begin(tip);
+    const auto valid_evidence = [&](const adscoin::AdEquivocationProof& proof) {
+        const auto end = adscoin::AdChallengeEnd(policy.epochs, policy.liability, proof.slot.anchor_height);
+        return adscoin::VerifyAdEquivocation(genesis, proof, candidate->Height(), end,
+            [&](const adscoin::AdVerifierSlot& slot) {
+                return adscoin::ResolveAdSlashAssignment(*candidate, genesis, policy.epochs,
+                    policy.min_verifier_age, slot, proof.context);
+            });
+    };
     const auto validate =
         [&](const adscoin::AdPoADBatch& batch, const std::vector<adscoin::AdDeliveryEvent>& events)
             -> std::optional<adscoin::AdQuorum> {
@@ -6636,6 +6648,9 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
                     proposal.events = batch.events;
                     m_ad_poad_proposals.try_emplace(id, std::move(proposal));
                 }
+                for (const auto& proof : saved.evidence) {
+                    if (valid_evidence(proof)) m_ad_equivocation.try_emplace(proof.Id(genesis), proof);
+                }
                 for (const auto& receipt : saved.receipts) {
                     if (BuildValidatedAdPoADProposal(genesis, *candidate, policy, {receipt}))
                         m_ad_receipts.try_emplace(receipt.ClaimKey(genesis), receipt);
@@ -6647,6 +6662,10 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
         m_ad_poad_loaded = true;
     }
     m_ad_poad_signing.RevalidateTip(tip.GetBlockHash(), validate);
+    for (auto it = m_ad_equivocation.begin(); it != m_ad_equivocation.end();) {
+        if (!valid_evidence(it->second)) it = m_ad_equivocation.erase(it);
+        else ++it;
+    }
     for (auto it = m_ad_poad_proposals.begin(); it != m_ad_poad_proposals.end();) {
         if (!validate(it->second.batch, it->second.events)) it = m_ad_poad_proposals.erase(it);
         else ++it;
@@ -6821,6 +6840,19 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         auto* evo = m_chainman.ActiveEvoIfLoaded();
         if (!policy || !evo || !evo->evodb) return false;
         try {
+            // Capture independently verifiable evidence before the signing
+            // pool rejects a duplicate or runs out of space.
+            const auto capture_conflicts = [&](const adscoin::AdPoADBatch& batch,
+                    const adscoin::AdQuorum& quorum, const adscoin::AdQuorumSignature& vote) {
+                for (const auto& proof : m_ad_poad_signing.Conflicts(params.hashGenesisBlock, batch, quorum, vote)) {
+                    if (m_ad_equivocation.size() >= 4096) break;
+                    const auto id = proof.Id(params.hashGenesisBlock);
+                    if (m_ad_equivocation.try_emplace(id, proof).second) {
+                        m_ad_poad_dirty = true;
+                        LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
+                    }
+                }
+            };
             if (msg_type == "adreceipt") {
                 const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(vRecv, 330);
                 if (!event || !event->ValidShape() || m_ad_receipts.size() >= 4096) return false;
@@ -6867,6 +6899,10 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 proposal.events = message->events;
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, proposal);
+                if (validated && adscoin::VerifyAdQuorumCertificate(params.hashGenesisBlock, validated->quorum, message->certificate)) {
+                    for (const auto& vote : message->certificate.signatures)
+                        capture_conflicts(message->batch, validated->quorum, vote);
+                }
                 if (!validated || !m_ad_poad_signing.AcceptCertificate(params.hashGenesisBlock,
                         message->batch, validated->quorum, message->certificate, message->events))
                     return false;
@@ -6889,6 +6925,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
                 const bool was_complete = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment).has_value();
+                if (validated) capture_conflicts(message->proposal.batch, validated->quorum, message->vote);
                 if (!validated || !m_ad_poad_signing.Accept(params.hashGenesisBlock,
                         message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) return false;
                 // The pool also deduplicates votes; cache saturation does not
