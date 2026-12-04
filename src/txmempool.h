@@ -405,6 +405,7 @@ private:
     std::map<uint256, uint256> mapProTxBlsPubKeyHashes;
     std::map<uint160, uint256> mapProTxPlatformNodeIDs;
     std::map<COutPoint, uint256> mapProTxCollaterals;
+    std::set<uint256> m_advertising_txids GUARDED_BY(cs);
     std::map<uint256, int /* expiry height */> mapAssetUnlockExpiry; // tx hash -> height (version 1 only)
     /** Instance hash (see CTransaction::GetInstanceHash) -> txid of version 2+ asset unlocks.
      *  Relay identifies the re-signed instances of one withdrawal by instance hash. */
@@ -742,6 +743,11 @@ public:
     CTransactionRef GetAssetUnlockByInstanceHash(const uint256& instance_hash) const;
     /** Txids of the asset unlocks in the pool claiming this withdrawal index. */
     std::vector<uint256> GetAssetUnlockTxidsByIndex(uint64_t index) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    const std::set<uint256>& GetAdvertisingTxids() const EXCLUSIVE_LOCKS_REQUIRED(cs)
+    {
+        AssertLockHeld(cs);
+        return m_advertising_txids;
+    }
     /** Sum of the withdrawal amounts of every asset unlock in the pool. When it does not exceed
      *  the credit pool's current limit, every pending withdrawal can be mined in the next block.
      *  Totals beyond CAmount's range are capped, remaining above any valid credit-pool limit. */
