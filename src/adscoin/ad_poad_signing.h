@@ -188,6 +188,19 @@ public:
         }
         return result;
     }
+    // Retrieve one incomplete batch's next authenticated vote without
+    // copying its receipt vector until the relay selects this commitment.
+    [[nodiscard]] std::optional<AdQuorumSignature> NextVote(
+        const uint256& commitment, const std::optional<uint8_t>& after) const {
+        const auto it = pending.find(commitment);
+        if (it == pending.end() || it->second.votes.size() >= AD_QUORUM_THRESHOLD)
+            return std::nullopt;
+        const auto& votes = it->second.votes;
+        const auto vote = after ? votes.upper_bound(*after) : votes.begin();
+        if (vote == votes.end()) return std::nullopt;
+        return vote->second;
+    }
+
     [[nodiscard]] const AdPoADBatch* Batch(const uint256& commitment) const {
         const auto it = pending.find(commitment);
         return it == pending.end() ? nullptr : &it->second.batch;
