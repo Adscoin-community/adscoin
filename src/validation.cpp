@@ -2401,9 +2401,10 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
     }
 
     const auto& treasury_params = m_chainman.GetConsensus();
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, treasury_params);
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, treasury_params);
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)) {
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))) {
             LogError("DisconnectBlock(): unexpected advertising escrow state\n");
             return DISCONNECT_FAILED;
         }
@@ -2417,6 +2418,20 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
         if (!treasury_db.Disconnect(pindex->GetBlockHash(), pindex->pprev->GetBlockHash(),
                 pindex->nHeight == treasury_params.adscoinTreasuryHeight)) {
             LogError("DisconnectBlock(): treasury undo unavailable\n");
+            return DISCONNECT_FAILED;
+        }
+    }
+
+    if (advertising_active) {
+        adscoin::AdChainState advertising_db{m_evoDb, treasury_params.hashGenesisBlock};
+        try {
+            if (!advertising_db.Disconnect(*pindex,
+                    pindex->nHeight == treasury_params.adscoinAdvertisingHeight)) {
+                LogError("DisconnectBlock(): advertising undo unavailable\n");
+                return DISCONNECT_FAILED;
+            }
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("DisconnectBlock(): advertising undo failed: %s\n", e.what());
             return DISCONNECT_FAILED;
         }
     }
