@@ -356,6 +356,183 @@ bool TryAutomaticAdvertisingPrepare(CWallet& wallet, node::NodeContext& node,
     }
 }
 
+// Validate the assignment under cs_main and keep wallet state transitions
+// under cs_wallet. Network submission is deliberately outside both locks.
+static adscoin::AdPoADViewMessage SignAdvertisingView(CWallet& wallet,
+    const node::NodeContext* node, const uint256& id,
+    const adscoin::AdPoADProposal& proposal, uint32_t next,
+    const std::optional<adscoin::AdPoADPrepareCertificate>& lock)
+{
+    if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+    LOCK(cs_main);
+    auto& chainman = *node->chainman;
+    const auto* tip = chainman.ActiveChain().Tip();
+    const auto& params = Params().GetConsensus();
+    auto* evo = chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+    if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    auto candidate = state.Begin(*tip);
+    const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, proposal);
+    if (!checked) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal");
+    const auto& quorum = checked->quorum;
+    const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+        [&](const auto& m) { return m.id == id; });
+    if (member == quorum.members.end())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned verifier");
+    const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
+        quorum.anchor_height, member->sequence};
+    const auto key = adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot);
+    LOCK(wallet.cs_wallet);
+    EnsureWalletIsUnlocked(wallet);
+    WalletBatch journal(wallet.GetDatabase());
+    uint256 decision;
+    if (!journal.ReadAdVerifierDecision(key, decision) || !decision.IsNull())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Irreversible final decision exists or journal unreadable");
+    adscoin::AdPoADViewMessage message;
+    message.proposal = proposal;
+    message.change.next_round = next;
+    message.change.vote.member_index = static_cast<uint8_t>(member - quorum.members.begin());
+    if (!journal.UpdateAdPoADRound<adscoin::AdPoADRoundState>(key, [&](auto& durable) {
+            if (!durable.ReserveView(next)) return false;
+            message.change.locked = durable.view_lock;
+            message.change.locked_round = durable.view_lock_round;
+            if (durable.view_lock.IsNull()) return !lock;
+            if (!lock || lock->commitment != durable.view_lock ||
+                lock->round != durable.view_lock_round ||
+                !adscoin::VerifyAdPoADPrepareCertificate(params.hashGenesisBlock, quorum, *lock))
+                return false;
+            message.locks.push_back(*lock);
+            return true;
+        }))
+        throw JSONRPCError(RPC_WALLET_ERROR, "View reservation or lock proof rejected");
+    std::vector<unsigned char> signature;
+    if (!wallet.SignSpecialTxPayload(adscoin::AdPoADViewChangeHash(params.hashGenesisBlock, slot,
+            message.change), CKeyID{member->operator_key}, signature) || signature.size() != 65)
+        throw JSONRPCError(RPC_WALLET_ERROR, "Operator key unavailable");
+    std::copy(signature.begin(), signature.end(), message.change.vote.signature.begin());
+    if (!adscoin::VerifyAdPoADViewChange(params.hashGenesisBlock, quorum, message.change))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Invalid view signature");
+    return message;
+}
+
+static void ApplyAdvertisingView(CWallet& wallet, const node::NodeContext* node,
+    const uint256& id, const adscoin::AdPoADProposal& proposal,
+    const adscoin::AdPoADViewCertificate& certificate)
+{
+    if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+    LOCK(cs_main);
+    auto& chainman = *node->chainman;
+    const auto* tip = chainman.ActiveChain().Tip();
+    const auto& params = Params().GetConsensus();
+    auto* evo = chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+    if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    auto candidate = state.Begin(*tip);
+    const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, proposal);
+    if (!checked) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal");
+    const auto& quorum = checked->quorum;
+    const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+        [&](const auto& m) { return m.id == id; });
+    if (member == quorum.members.end())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned verifier");
+    const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
+        quorum.anchor_height, member->sequence};
+    const auto key = adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot);
+    LOCK(wallet.cs_wallet);
+    EnsureWalletIsUnlocked(wallet);
+    WalletBatch journal(wallet.GetDatabase());
+    uint256 decision;
+    if (!journal.ReadAdVerifierDecision(key, decision) || !decision.IsNull())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Irreversible final decision exists or journal unreadable");
+    if (!journal.UpdateAdPoADRound<adscoin::AdPoADRoundState>(key, [&](auto& durable) {
+            return durable.AdvanceCertified(params.hashGenesisBlock, quorum, certificate);
+        }))
+        throw JSONRPCError(RPC_WALLET_ERROR, "View certificate or durable transition rejected");
+}
+
+RPCHelpMan changeadvertisingpoadview()
+{
+    return RPCHelpMan{"changeadvertisingpoadview",
+        "Reserve and sign a view-change vote, or apply a locally collected view certificate. "
+        "Does not clear an irreversible final decision.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node ID"},
+            {"proposal", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized PoAD proposal"},
+            {"round", RPCArg::Type::NUM, RPCArg::Optional::NO, "Target round"},
+            {"apply", RPCArg::Type::BOOL, RPCArg::Default{false}, "Apply collected certificate instead of voting"},
+            {"lock", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Prepare certificate matching the saved lock"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::NUM, "round", "Target round"},
+            {RPCResult::Type::BOOL, "applied", "Certificate applied"},
+            {RPCResult::Type::STR_HEX, "payload", "Signed vote or applied certificate"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto id = ParseHashV(request.params[0], "node");
+            const auto& hex = request.params[1].get_str();
+            if (hex.size() > 2 * adscoin::AdPoADProposal::MAX_WIRE_BYTES)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Proposal too large");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+                input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+            if (!proposal || !proposal->ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal");
+            const auto round = request.params[2].getInt<int64_t>();
+            if (round <= 0 || round > std::numeric_limits<uint32_t>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid round");
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Peer manager unavailable");
+            const bool apply = !request.params[3].isNull() && request.params[3].get_bool();
+            DataStream output{};
+            if (apply) {
+                if (!request.params[4].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Lock argument is for voting");
+                const auto cert_bytes = node->peerman->GetAdvertisingViewCertificate(*bytes, static_cast<uint32_t>(round));
+                if (!cert_bytes) throw JSONRPCError(RPC_MISC_ERROR, "View certificate unavailable");
+                DataStream cert_input{Span<const uint8_t>{*cert_bytes}};
+                const auto cert = adscoin::DecodeAdPeerPayload<adscoin::AdPoADViewCertificate>(cert_input, 4096);
+                if (!cert || cert->next_round != round) throw JSONRPCError(RPC_MISC_ERROR, "Invalid view certificate");
+                ApplyAdvertisingView(*wallet, node, id, *proposal, *cert);
+                output << *cert;
+            } else {
+                std::optional<adscoin::AdPoADPrepareCertificate> lock;
+                if (!request.params[4].isNull()) {
+                    const auto& lock_hex = request.params[4].get_str();
+                    if (lock_hex.size() > 1024) throw JSONRPCError(RPC_INVALID_PARAMETER, "Lock proof too large");
+                    const auto lock_bytes = TryParseHex<unsigned char>(lock_hex);
+                    if (!lock_bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid lock hex");
+                    DataStream lock_input{Span<const uint8_t>{*lock_bytes}};
+                    lock = adscoin::DecodeAdPeerPayload<adscoin::AdPoADPrepareCertificate>(lock_input, 512);
+                    if (!lock) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid lock proof");
+                }
+                const auto message = SignAdvertisingView(*wallet, node, id, *proposal, static_cast<uint32_t>(round), lock);
+                output << message;
+                DataStream relay{output};
+                if (const auto error = node->peerman->SubmitAdvertising(NetMsgType::ADPOADVIEW, relay))
+                    throw JSONRPCError(RPC_MISC_ERROR, *error);
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("round", round);
+            result.pushKV("applied", apply);
+            result.pushKV("payload", HexStr(output));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan prepareadvertisingpoad()
 {
     return RPCHelpMan{"prepareadvertisingpoad",
