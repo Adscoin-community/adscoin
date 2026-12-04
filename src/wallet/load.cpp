@@ -1218,31 +1218,71 @@ void StartWallets(WalletContext& context)
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
     if (context.args->IsArgSet("-adawardwallet") &&
         context.args->GetArg("-adawardrole", "") == "advertiser" &&
-        context.args->IsArgSet("-adbidcampaign") && context.args->IsArgSet("-adbidterms") &&
-        context.args->IsArgSet("-adbidmaxprice") && context.args->IsArgSet("-adbidbudget")) {
+        (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign"))) {
         const auto name = context.args->GetArg("-adawardwallet", "");
         const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
         const auto* pk = std::get_if<PKHash>(&dest);
-        const auto campaign_hex = context.args->GetArg("-adbidcampaign", "");
-        const auto terms_hex = context.args->GetArg("-adbidterms", "");
-        const auto price = ParseMoney(context.args->GetArg("-adbidmaxprice", ""));
-        const auto budget = ParseMoney(context.args->GetArg("-adbidbudget", ""));
-        if (pk && campaign_hex.size() == 64 && IsHex(campaign_hex) &&
-            !terms_hex.empty() && terms_hex.size() <= 512 && terms_hex.size() % 2 == 0 &&
-            IsHex(terms_hex) && price && budget && MoneyRange(*price) && MoneyRange(*budget) &&
-            *price > 0 && *budget > 0) {
+        struct BidProfile {
+            uint256 campaign;
+            std::vector<uint8_t> terms;
+            CAmount price;
+            CAmount budget;
+        };
+        std::vector<BidProfile> profiles;
+        std::set<uint256> unique;
+        bool valid = pk != nullptr;
+        const auto add = [&](const std::string& campaign_hex, const std::string& terms_hex,
+                             const std::string& price_text, const std::string& budget_text) {
+            const auto price = ParseMoney(price_text);
+            const auto budget = ParseMoney(budget_text);
+            if (campaign_hex.size() != 64 || !IsHex(campaign_hex) ||
+                terms_hex.empty() || terms_hex.size() > 512 || terms_hex.size() % 2 ||
+                !IsHex(terms_hex) || !price || !budget || !MoneyRange(*price) ||
+                !MoneyRange(*budget) || *price <= 0 || *budget <= 0) return false;
             const auto campaign = uint256S(campaign_hex);
+            auto terms = ParseHex(terms_hex);
+            DataStream input{Span<const uint8_t>{terms}};
+            if (campaign.IsNull() || !adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256) ||
+                !unique.insert(campaign).second || profiles.size() >= 64) return false;
+            profiles.push_back({campaign, std::move(terms), *price, *budget});
+            return true;
+        };
+        if (context.args->IsArgSet("-adbidcampaign"))
+            valid = add(context.args->GetArg("-adbidcampaign", ""),
+                context.args->GetArg("-adbidterms", ""), context.args->GetArg("-adbidmaxprice", ""),
+                context.args->GetArg("-adbidbudget", "")) && valid;
+        for (const auto& profile : context.args->GetArgs("-adbidprofile")) {
+            const auto first = profile.find(':');
+            const auto second = first == std::string::npos ? first : profile.find(':', first + 1);
+            const auto third = second == std::string::npos ? second : profile.find(':', second + 1);
+            if (third == std::string::npos || profile.find(':', third + 1) != std::string::npos) {
+                valid = false;
+                break;
+            }
+            if (!add(profile.substr(0, first), profile.substr(first + 1, second - first - 1),
+                profile.substr(second + 1, third - second - 1), profile.substr(third + 1))) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && !profiles.empty()) {
             const CKeyID key = ToKeyID(*pk);
-            const auto terms = ParseHex(terms_hex);
-            context.scheduler->scheduleEvery([&context, name, key, campaign, terms,
-                price = *price, budget = *budget] {
+            auto next_profile = std::make_shared<size_t>(0);
+            context.scheduler->scheduleEvery([&context, name, key, profiles = std::move(profiles), next_profile] {
                 auto* node = context.node_context;
                 if (!node || !node->peerman || !node->chainman) return;
                 for (const auto& wallet : GetWallets(context)) {
                     if (wallet->GetName() != name || wallet->IsLocked() ||
                         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
-                    const auto work = node->peerman->ListAdvertisingBidWork(campaign, key, terms, price, 16);
-                    if (!work) return;
+                    // Bound total work per tick, independently of profile count.
+                    // Round-robin selection prevents one busy campaign from
+                    // monopolizing the scheduler or the outbound queue.
+                    const size_t count = std::min<size_t>(profiles.size(), 4);
+                    for (size_t slot = 0; slot < count; ++slot) {
+                    const auto& [campaign, terms, price, budget] = profiles[*next_profile];
+                    *next_profile = (*next_profile + 1) % profiles.size();
+                    const auto work = node->peerman->ListAdvertisingBidWork(campaign, key, terms, price, 16 / count);
+                    if (!work) continue;
                     for (const auto& bytes : *work) {
                         try {
                             DataStream input{Span<const uint8_t>{bytes}};
@@ -1277,6 +1317,7 @@ void StartWallets(WalletContext& context)
                         } catch (const std::exception& e) {
                             LogPrint(BCLog::NET, "Automatic advertising bid deferred: %s\n", e.what());
                         }
+                    }
                     }
                     return;
                 }
