@@ -90,6 +90,7 @@ static_assert(std::ranges::all_of(std::array{
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::ADHELLO,
     NetMsgType::ADREQUEST,
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
