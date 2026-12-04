@@ -239,6 +239,7 @@ public:
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) { return std::nullopt; }
     // Retrieve a currently valid certified PoAD settlement payload.
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) { return std::nullopt; }
+    virtual std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
 
     /** Relay recovered sigs to all interested peers */
     virtual void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
