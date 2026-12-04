@@ -2162,10 +2162,10 @@ bool InitScriptExecutionCache(size_t max_size_bytes)
  *
  * Non-static (and re-declared) in src/test/txvalidationcache_tests.cpp
  */
-bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
+static bool CheckInputScriptsInternal(const CTransaction& tx, TxValidationState& state,
                        const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
-                       std::vector<CScriptCheck>* pvChecks)
+                       std::vector<CScriptCheck>* pvChecks, bool advertising_authorized)
 {
     auto start = Now<SteadyMilliseconds>();
     if (tx.IsCoinBase()) return true;
@@ -2183,7 +2183,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     CSHA256 hasher = g_scriptExecutionCacheHasher;
     hasher.Write(UCharCast(tx.GetHash().begin()), 32).Write((unsigned char*)&flags, sizeof(flags)).Finalize(hashCacheEntry.begin());
     AssertLockHeld(cs_main); //TODO: Remove this requirement by making CuckooCache not require external locks
-    if (g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
+    if (!advertising_authorized && g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
         return true;
     }
 
@@ -2195,6 +2195,23 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         const COutPoint &prevout = tx.vin[i].prevout;
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
+
+        // Only the protected input may use the already-validated advertising
+        // state transition. Ordinary fee inputs still execute their scripts.
+        if (advertising_authorized) {
+            const bool escrow = adscoin::AdEscrowCampaign(coin.out.scriptPubKey).has_value();
+            const bool bond = adscoin::AdNodeBondId(coin.out.scriptPubKey).has_value();
+            if (escrow || bond) {
+                const bool escrow_type = tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_REFUND;
+                const bool bond_type = tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+                if (!tx.IsSpecialTxVersion() || !tx.vin[i].scriptSig.empty() ||
+                    (escrow && !escrow_type) || (bond && !bond_type))
+                    return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-script-authorization");
+                continue;
+            }
+        }
 
         // We very carefully only pass in things to CScriptCheck which
         // are clearly committed to by tx' witness hash. This provides
@@ -2236,7 +2253,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         }
     }
 
-    if (cacheFullScriptStore && !pvChecks) {
+    if (!advertising_authorized && cacheFullScriptStore && !pvChecks) {
         // We executed all of the provided scripts, and were told to
         // cache the result. Do so now.
         g_scriptExecutionCache.insert(hashCacheEntry);
@@ -2246,6 +2263,17 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     auto diff = finish - start;
     ::g_stats_client->timing("CheckInputScripts_ms", count_milliseconds(diff), 1.0f);
     return true;
+}
+
+// Preserve the public/test ABI. Only block validation may call the internal
+// variant with an advertising authorization after checking the state.
+bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
+                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                       std::vector<CScriptCheck>* pvChecks)
+{
+    return CheckInputScriptsInternal(tx, state, inputs, flags, cacheSigStore,
+        cacheFullScriptStore, txdata, pvChecks, false);
 }
 
 bool FatalError(Notifications& notifications, BlockValidationState& state, const std::string& strMessage, const bilingual_str& userMessage)
