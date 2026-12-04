@@ -30,15 +30,15 @@ class AdNodeDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_node_v4"}, id);
+        return std::make_pair(std::string{"ads_ad_node_v5"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_node_undo_v4"}, block);
+        return std::make_pair(std::string{"ads_ad_node_undo_v5"}, block);
     }
     static auto BondKey(const COutPoint& bond) {
-        return std::make_pair(std::string{"ads_ad_node_bond_v4"}, bond);
+        return std::make_pair(std::string{"ads_ad_node_bond_v5"}, bond);
     }
-    static std::string RegistryKey() { return "ads_ad_node_registry_v4"; }
+    static std::string RegistryKey() { return "ads_ad_node_registry_v5"; }
     // Compare the immutable registration bytes, including the original signature.
     static bool SameRegistration(const AdNodeState& a, const AdNodeState& b) {
         DataStream left{}, right{};
@@ -48,17 +48,23 @@ class AdNodeDb {
             a.bond == b.bond && a.registered_height == b.registered_height;
     }
     static bool ValidUpdate(const AdNodeState& previous, const AdNodeState& next) {
-        if (!SameRegistration(previous, next) || !previous.IsActive() ||
+        if (!SameRegistration(previous, next) || !previous.HasLockedBond() ||
             next.update_sequence < previous.update_sequence ||
             next.updated_height < previous.updated_height) return false;
-        if (next.update_sequence == previous.update_sequence) {
-            return !next.IsActive() && next.updated_height == previous.updated_height &&
-                next.current_operator_key == previous.current_operator_key &&
-                next.current_service_hash == previous.current_service_hash;
+        const bool same_revision = next.update_sequence == previous.update_sequence;
+        if (same_revision && (next.updated_height != previous.updated_height ||
+            next.current_operator_key != previous.current_operator_key ||
+            next.current_service_hash != previous.current_service_hash)) return false;
+        if (previous.IsRetiring()) {
+            return same_revision && next.IsRetiring() &&
+                next.retire_txid == previous.retire_txid &&
+                next.retired_height == previous.retired_height && !next.HasLockedBond();
         }
-        return true;
+        if (next.IsRetiring() && next.retired_height < previous.updated_height) return false;
+        if (next.IsExited()) return false; // retirement must precede the exit block
+        return !same_revision || next.IsRetiring() || next.IsSlashed();
     }
-    static std::string TipKey() { return "ads_ad_node_tip_v4"; }
+    static std::string TipKey() { return "ads_ad_node_tip_v5"; }
 
 public:
     AdNodeDb(CEvoDB& database, const uint256& genesis_hash)
