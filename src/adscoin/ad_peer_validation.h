@@ -1,0 +1,103 @@
+// Copyright (c) 2026 The AdsCoin developers
+// Distributed under the MIT software license, see COPYING.
+#ifndef ADSCOIN_AD_PEER_VALIDATION_H
+#define ADSCOIN_AD_PEER_VALIDATION_H
+
+#include <adscoin/ad_p2p.h>
+#include <adscoin/ad_consensus_policy.h>
+
+namespace adscoin {
+// Local arrival time is relay policy only, never a block validity rule.
+inline bool ValidAdPeerTime(const AdOpportunity& r, const AdDispatchPolicy& policy,
+                            uint64_t now, bool closed) {
+    if (!r.ValidShape() || r.closes_ms - r.opens_ms > policy.max_auction_ms ||
+        r.delivery_end_ms - r.closes_ms > policy.max_delivery_ms) return false;
+    if (closed)
+        return now >= r.closes_ms && now <= r.delivery_end_ms &&
+            now - r.closes_ms <= policy.max_clock_skew_ms;
+    return now >= r.opens_ms && now < r.closes_ms;
+}
+
+class AdPeerValidation {
+    const uint256 genesis;
+    const CBlockIndex& parent;
+    const AdDispatchPolicy& policy;
+    AdCampaignDb campaigns;
+    AdNodeDb nodes;
+    AdReservationDb reservations;
+    uint64_t now;
+    [[nodiscard]] bool Request(const AdPeerRequest& p, bool closed) const {
+        const auto& r = p.opportunity;
+        const auto epoch = AdEpochAt(policy.epochs, static_cast<uint32_t>(parent.nHeight) + 1);
+        return epoch && *epoch == r.epoch && ValidAdPeerTime(r, policy, now, closed) &&
+            ValidAdEpochAnchor(policy.epochs, parent, r.epoch, r.anchor_height, r.anchor) &&
+            p.Verify(genesis);
+    }
+    [[nodiscard]] bool Eligible(const AdOpportunity& r,
+                                 const std::map<uint256, AdNodeState>& snapshot) const {
+        const auto eligible = [&](const uint256& id, AdNodeRole role) {
+            const auto it = snapshot.find(id);
+            return it != snapshot.end() && it->second.ValidShape() && it->second.IsActive() &&
+                it->second.registration.Id(genesis) == id &&
+                it->second.registration.role == static_cast<uint8_t>(role) &&
+                it->second.registered_height <= r.anchor_height &&
+                it->second.updated_height <= r.anchor_height;
+        };
+        return eligible(r.exchange_id, AdNodeRole::EXCHANGE) &&
+            eligible(r.delivery_id, AdNodeRole::DELIVERY) &&
+            snapshot.at(r.delivery_id).current_service_hash == AdDeliveryKeyCommitment(r.delivery_key);
+    }
+    [[nodiscard]] bool Budget(const AdCampaignState& c, const AdBid& b) const {
+        const auto [reserved, ids] = reservations.ReadCampaignBudget(parent.GetBlockHash(), b.campaign_id);
+        return reserved <= c.remaining && b.price <= c.remaining - reserved &&
+            AdAwardExpiry(policy.epochs, static_cast<uint32_t>(parent.nHeight) + 1,
+                          c.campaign.expiry_height).has_value();
+    }
+public:
+    AdPeerValidation(CEvoDB& db, const uint256& chain_genesis, const CBlockIndex& tip,
+                     const AdDispatchPolicy& rules, uint64_t now_ms)
+        : genesis(chain_genesis), parent(tip), policy(rules), campaigns(db, genesis),
+          nodes(db, genesis), reservations(db, genesis), now(now_ms) {}
+    [[nodiscard]] bool Ready() const {
+        const auto tip = parent.GetBlockHash();
+        return campaigns.IsAtTip(tip) && nodes.IsAtTip(tip) && reservations.IsAtTip(tip);
+    }
+    [[nodiscard]] bool Verify(const AdPeerRequest& p) const {
+        if (!Request(p, false)) return false;
+        const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
+        return snapshot && Eligible(p.opportunity, *snapshot);
+    }
+    [[nodiscard]] bool Verify(const AdPeerBid& p) const {
+        if (!Verify(p.request)) return false;
+        const auto campaign = campaigns.Read(p.bid.campaign_id);
+        return campaign && p.Verify(genesis, *campaign) && Budget(*campaign, p.bid);
+    }
+    [[nodiscard]] bool Verify(const AdAwardPayload& p) const {
+        if (!p.ValidShape() || p.bids.size() > policy.max_bids ||
+            !Request(AdPeerRequest{1, p.request, p.placement_nonce}, true)) return false;
+        const auto snapshot = nodes.ReadAt(parent, p.request.anchor_height, policy.epochs.max_history_depth);
+        if (!snapshot || !Eligible(p.request, *snapshot)) return false;
+        std::map<uint256, const AdCampaignTerms*> terms;
+        for (size_t i = 0; i < p.bids.size(); ++i) terms.emplace(p.bids[i].campaign_id, &p.terms[i]);
+        const auto winner = SelectAdWinningBid(genesis, p.request, p.bids, policy.max_bids,
+            [&](const uint256& id) { return campaigns.Read(id); },
+            [](const AdOpportunity&) { return true; },
+            [&](const AdOpportunity& r, const AdBid& b, const AdCampaignState& c) {
+                const auto it = terms.find(b.campaign_id);
+                return it != terms.end() && it->second->Authenticates(genesis, c.campaign) &&
+                    it->second->Allows(r, b) && Budget(c, b);
+            });
+        if (!winner || !MatchAdWinningAward(genesis, p.request, *winner, p.award)) return false;
+        const auto campaign = campaigns.Read(winner->campaign_id);
+        if (!campaign) return false;
+        const AdAwardContext context{p.award.campaign_id, p.request.anchor,
+                                     p.request.anchor_height, p.request.epoch};
+        return VerifyAdAuctionAward(genesis, p.award, *campaign, context, *snapshot,
+            [&](const AdAuctionAward& award, const AdCampaign& c) {
+                const auto it = terms.find(award.campaign_id);
+                return it != terms.end() && it->second->Authenticates(genesis, c) && it->second->Allows(award);
+            });
+    }
+};
+}
+#endif
