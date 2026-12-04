@@ -257,6 +257,33 @@ public:
         return TxnCommit();
     }
 
+    // Call under cs_wallet. The lifetime reservation is keyed by genesis,
+    // not the wallet filename, and moves with the wallet database.
+    bool HasAdSettlementBudget(const uint256& genesis)
+    {
+        return m_batch->Exists(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis));
+    }
+
+    bool ReadAdSettlementBudget(const uint256& genesis, int64_t& total)
+    {
+        return m_batch->Read(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis), total);
+    }
+
+    bool WriteAdSettlementBudget(const uint256& genesis, int64_t total)
+    {
+        if (genesis.IsNull() || total < 0 || HasActiveTxn()) return false;
+        int64_t previous{0};
+        const bool exists = HasAdSettlementBudget(genesis);
+        if (exists && (!ReadAdSettlementBudget(genesis, previous) || previous < 0 ||
+            total < previous)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adsettlementbudgetv1"}, genesis), total, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
 
