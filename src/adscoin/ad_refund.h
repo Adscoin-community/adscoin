@@ -45,22 +45,22 @@ inline uint256 AdRefundSigningHash(const uint256& genesis, const CTransaction& t
     return h.GetHash();
 }
 
-// Initial-budget refund only: no partial settlements or outstanding dispute
-// state may exist when using this helper. It does not activate consensus.
+// Refund the current escrow. The consensus caller must independently
+// exclude outstanding disputes and claims before applying this transition.
 inline bool CheckAdRefund(const uint256& genesis, const CTransaction& tx,
                           const AdCampaignState& state, uint32_t height,
                           const CCoinsViewCache& view)
 {
     const auto refund = DecodeAdRefund(tx);
-    if (!refund || genesis.IsNull() || !state.ValidShape() || state.IsRefunded() ||
+    if (!refund || genesis.IsNull() || !state.ValidShape() || !state.IsOpen() ||
         refund->campaign_id != state.campaign.Id(genesis) ||
         height < state.campaign.expiry_height || tx.IsCoinBase() ||
         tx.vin.size() != 1 || tx.vout.size() != 1 ||
         tx.vin[0].prevout != state.escrow || !tx.vin[0].scriptSig.empty())
         return false;
     const auto& coin = view.AccessCoin(state.escrow);
-    if (coin.IsSpent() || coin.IsCoinBase() || coin.nHeight != state.registered_height ||
-        coin.out.nValue != state.campaign.budget ||
+    if (coin.IsSpent() || coin.IsCoinBase() || coin.nHeight != state.escrow_height ||
+        coin.out.nValue != state.remaining ||
         coin.out.scriptPubKey != AdEscrowScript(refund->campaign_id))
         return false;
     // The only output is a P2PKH payment to the registered advertiser.
@@ -84,6 +84,10 @@ inline bool AdCampaignOverlay::Refund(const uint256& genesis, const CTransaction
     if (!refund) return false;
     auto state = Read(refund->campaign_id);
     if (!state || !CheckAdRefund(genesis, tx, *state, height, view)) return false;
+    state->refunded = state->remaining;
+    state->remaining = 0;
+    state->escrow.SetNull();
+    state->escrow_height = 0;
     state->refund_txid = tx.GetHash().ToUint256();
     state->refunded_height = height;
     if (!state->ValidShape() || !state->IsRefunded()) return false;
