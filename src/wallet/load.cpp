@@ -46,7 +46,7 @@
 #include <system_error>
 
 namespace wallet {
-bool TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
+std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(CAmount)>& reserve_fee);
 bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
@@ -59,11 +59,17 @@ namespace {
 struct AdvertisingPenaltyWorker {
     using Clock = std::chrono::steady_clock;
     std::optional<uint256> cursor;
-    struct Retry {
-        Clock::time_point next;
-        unsigned failures{0};
-    };
-    std::map<uint256, Retry> retry;
+    std::map<uint256, Clock::time_point> deadlines;
+    using History = WalletBatch::AdPenaltyHistory;
+    using Record = WalletBatch::AdPenaltyHistoryRecord;
+    bool loaded{false};
+
+    static bool Save(CWallet& wallet, const uint256& genesis, const History& history)
+    {
+        LOCK(wallet.cs_wallet);
+        WalletBatch batch(wallet.GetDatabase());
+        return batch.WriteAdPenaltyHistory(genesis, history);
+    }
 
     void Tick(WalletContext& context, const std::string& name, CAmount max_fee, CAmount budget)
     {
@@ -77,22 +83,68 @@ struct AdvertisingPenaltyWorker {
             selected->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return;
         const auto genesis = Params().GetConsensus().hashGenesisBlock;
         int64_t total{0};
+        History history;
         {
             LOCK(selected->cs_wallet);
             WalletBatch batch(selected->GetDatabase());
             if (batch.HasAdPenaltyBudget(genesis)) {
                 if (!batch.ReadAdPenaltyBudget(genesis, total) || !MoneyRange(total)) return;
             } else if (!batch.WriteAdPenaltyBudget(genesis, 0)) return;
+            if (!batch.ReadAdPenaltyHistory(genesis, history)) return;
         }
+        const auto now = Clock::now();
+        if (!loaded) {
+            for (const auto& record : history.records)
+                deadlines[record.node] = now + std::chrono::seconds{std::min(record.delay, 1920U)};
+            loaded = true;
+        }
+        uint32_t height{0};
+        bool dirty{false};
+        {
+            LOCK(cs_main);
+            const auto* tip = node->chainman->ActiveChain().Tip();
+            auto* evo = node->chainman->ActiveEvoIfLoaded();
+            if (!tip || tip->nHeight < 0 || !evo || !evo->evodb) return;
+            height = static_cast<uint32_t>(tip->nHeight);
+            adscoin::AdChainState chain(*evo->evodb, genesis);
+            if (!chain.IsAtTip(tip->GetBlockHash())) return;
+            auto candidate = chain.Begin(*tip);
+            for (auto& record : history.records) {
+                const auto current = candidate->Nodes().Read(record.node);
+                const auto confirmed = current && current->IsSlashed() ? current->slashed_height : 0;
+                if (confirmed != record.confirmed_height ||
+                    (confirmed && record.txid != current->slash_txid)) {
+                    record.confirmed_height = confirmed;
+                    if (confirmed) {
+                        record.txid = current->slash_txid;
+                        record.evidence = current->slash_evidence;
+                    } else {
+                        deadlines[record.node] = now;
+                        record.delay = 0;
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        // Retain recently confirmed history for reorg reconciliation; prune
+        // only old confirmed records when the bounded ledger is full.
+        if (history.records.size() >= 4096) {
+            const auto depth = Params().GetConsensus().adscoinAdHistoryDepth;
+            auto it = std::remove_if(history.records.begin(), history.records.end(), [&](const Record& record) {
+                if (record.confirmed_height && height > record.confirmed_height &&
+                    height - record.confirmed_height > depth) {
+                    deadlines.erase(record.node);
+                    return true;
+                }
+                return false;
+            });
+            if (it != history.records.end()) { history.records.erase(it, history.records.end()); dirty = true; }
+        }
+        if (dirty && !Save(*selected, genesis, history)) return;
         if (total >= budget) return;
         const auto evidence = node->peerman->ListAdvertisingEquivocation(cursor, 32);
         if (!evidence) return;
         if (evidence->empty()) { cursor.reset(); return; }
-        const auto now = Clock::now();
-        for (auto it = retry.begin(); it != retry.end();) {
-            if (it->second.next + std::chrono::hours{1} < now) it = retry.erase(it);
-            else ++it;
-        }
         for (const auto& payload : *evidence) {
             adscoin::AdEquivocationProof proof;
             try {
@@ -104,9 +156,21 @@ struct AdvertisingPenaltyWorker {
             cursor = id;
             // Back off by accused node, not evidence pair: several proofs
             // can target the same locked bond.
-            if (!retry.count(proof.slot.node_id) && retry.size() >= 4096) continue;
-            auto& state = retry[proof.slot.node_id];
-            if (now < state.next) continue;
+            auto it = std::find_if(history.records.begin(), history.records.end(),
+                [&](const Record& record) { return record.node == proof.slot.node_id; });
+            if (it == history.records.end()) {
+                if (history.records.size() >= 4096) continue;
+                history.records.push_back(Record{proof.slot.node_id, id});
+                it = std::prev(history.records.end());
+            }
+            auto& state = *it;
+            if (state.confirmed_height || (!state.txid.IsNull() && node->mempool->get(state.txid)) ||
+                now < deadlines[state.node]) continue;
+            state.evidence = id;
+            state.last_height = height;
+            // Save intent before any funded attempt; failure must stop spending.
+            state.delay = 60;
+            if (!Save(*selected, genesis, history)) return;
             const auto reserve = [&](CAmount fee) {
                 LOCK(selected->cs_wallet);
                 WalletBatch batch(selected->GetDatabase());
@@ -118,15 +182,18 @@ struct AdvertisingPenaltyWorker {
                 total = stored + fee;
                 return true;
             };
-            const bool sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
+            const auto sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
                 std::min<CAmount>(max_fee, budget - total), reserve);
             if (sent) {
                 state.failures = 0;
-                state.next = now + std::chrono::minutes{10};
+                state.txid = *sent;
+                state.delay = 600;
             } else {
                 state.failures = std::min(state.failures + 1, 6U);
-                state.next = now + std::chrono::seconds{30 * (1U << state.failures)};
+                state.delay = 30 * (1U << state.failures);
             }
+            deadlines[state.node] = now + std::chrono::seconds{state.delay};
+            if (!Save(*selected, genesis, history)) LogPrintf("Automatic penalty history write failed\n");
             return; // one funded attempt at most per scheduler tick
         }
     }
