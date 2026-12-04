@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_PEER_CACHE_H
 
 #include <uint256.h>
+#include <adscoin/ad_award_signing.h>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -54,7 +55,7 @@ public:
         return bytes > 0 && Charge(outbound, now, bytes, 2048, 8 * 1024 * 1024);
     }
     [[nodiscard]] bool Admit(int64_t peer, size_t bytes, Time now = Clock::now()) {
-        if (!bytes || bytes > 40448) return false;
+        if (!bytes || bytes > AD_PEER_SIGNATURE_LIMIT) return false;
         if (!Charge(global, now, bytes, 1024, 4 * 1024 * 1024)) return false;
         auto it = peers.find(peer);
         if (it == peers.end()) {
