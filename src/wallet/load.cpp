@@ -1216,6 +1216,73 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
+    if (context.args->IsArgSet("-adawardwallet") &&
+        context.args->GetArg("-adawardrole", "") == "advertiser" &&
+        context.args->IsArgSet("-adbidcampaign") && context.args->IsArgSet("-adbidterms") &&
+        context.args->IsArgSet("-adbidmaxprice") && context.args->IsArgSet("-adbidbudget")) {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        const auto* pk = std::get_if<PKHash>(&dest);
+        const auto campaign_hex = context.args->GetArg("-adbidcampaign", "");
+        const auto terms_hex = context.args->GetArg("-adbidterms", "");
+        const auto price = ParseMoney(context.args->GetArg("-adbidmaxprice", ""));
+        const auto budget = ParseMoney(context.args->GetArg("-adbidbudget", ""));
+        if (pk && campaign_hex.size() == 64 && IsHex(campaign_hex) &&
+            !terms_hex.empty() && terms_hex.size() <= 512 && terms_hex.size() % 2 == 0 &&
+            IsHex(terms_hex) && price && budget && MoneyRange(*price) && MoneyRange(*budget) &&
+            *price > 0 && *budget > 0) {
+            const auto campaign = uint256S(campaign_hex);
+            const CKeyID key = ToKeyID(*pk);
+            const auto terms = ParseHex(terms_hex);
+            context.scheduler->scheduleEvery([&context, name, key, campaign, terms,
+                price = *price, budget = *budget] {
+                auto* node = context.node_context;
+                if (!node || !node->peerman || !node->chainman) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || wallet->IsLocked() ||
+                        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    const auto work = node->peerman->ListAdvertisingBidWork(campaign, key, terms, price, 16);
+                    if (!work) return;
+                    for (const auto& bytes : *work) {
+                        try {
+                            DataStream input{Span<const uint8_t>{bytes}};
+                            auto message = adscoin::DecodeAdPeerBid(input);
+                            if (!message || message->bid.campaign_id != campaign ||
+                                message->bid.price > price) continue;
+                            {
+                                LOCK(cs_main);
+                                const auto* tip = node->chainman->ActiveChain().Tip();
+                                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                                const auto& params = Params().GetConsensus();
+                                const auto now = GetTime<std::chrono::milliseconds>().count();
+                                if (!tip || !evo || !evo->evodb || now <= 0 ||
+                                    node->chainman->IsInitialBlockDownload()) return;
+                                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                                if (!policy) return;
+                                const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+                                    *tip, *policy, static_cast<uint64_t>(now));
+                                if (!validator.Ready() || !validator.CanSign(*message, key)) continue;
+                                LOCK(wallet->cs_wallet);
+                                if (wallet->IsLocked()) return;
+                                const auto digest = message->bid.Commitment(params.hashGenesisBlock);
+                                if (!SignAdWalletAuthorization(*wallet, digest, key, message->bid.signature)) continue;
+                                WalletBatch batch(wallet->GetDatabase());
+                                if (!batch.ReserveAdBidExposure(params.hashGenesisBlock, campaign,
+                                    message->request.opportunity.Id(params.hashGenesisBlock),
+                                    digest, message->bid.price, budget)) continue;
+                            }
+                            DataStream output{};
+                            output << *message;
+                            (void)node->peerman->SubmitAdvertising(NetMsgType::ADBID, output);
+                        } catch (const std::exception& e) {
+                            LogPrint(BCLog::NET, "Automatic advertising bid deferred: %s\n", e.what());
+                        }
+                    }
+                    return;
+                }
+            }, std::chrono::milliseconds{500});
+        } else LogPrintf("Automatic advertising bidding: invalid campaign, terms or budget\n");
+    }
     if (context.args->IsArgSet("-adawardwallet") && context.args->IsArgSet("-adawardkey") &&
         context.args->IsArgSet("-adawardrole")) {
         const auto name = context.args->GetArg("-adawardwallet", "");

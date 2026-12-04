@@ -675,6 +675,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingBidWork(const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms, int64_t price_cap, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListCompletedAdvertisingAwards(const uint160& key, const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -6665,6 +6666,51 @@ std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManager
             DataStream stream{};
             stream << award;
             result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()));
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError&) { return std::nullopt; }
+}
+
+std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingBidWork(
+    const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms_bytes,
+    int64_t price_cap, size_t limit)
+{
+    if (campaign.IsNull() || key.IsNull() || price_cap <= 0 || !MoneyRange(price_cap)) return std::nullopt;
+    DataStream input{Span<const uint8_t>{terms_bytes}};
+    const auto terms = adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256);
+    if (!terms) return std::nullopt;
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (now <= 0 || !tip || !evo || !evo->evodb || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() || !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_bids, validator);
+        std::vector<std::vector<uint8_t>> result;
+        for (const auto& request : m_ad_bid_book.OpenRequests(campaign, *terms, wall)) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            if (request.opportunity.reserve > price_cap) continue;
+            adscoin::AdPeerBid message;
+            message.request = request;
+            message.terms = *terms;
+            message.bid.request = request.opportunity.Commitment(params.hashGenesisBlock);
+            message.bid.campaign_id = campaign;
+            message.bid.creative_hash = terms->creative_hash;
+            // First-price auction: bid the publisher floor, not the maximum.
+            message.bid.price = request.opportunity.reserve;
+            if (!validator.CanSign(message, key)) continue;
+            DataStream output{};
+            output << message;
+            result.emplace_back(UCharCast(output.data()), UCharCast(output.data()) + output.size());
         }
         return result;
     } catch (const EvoDbInconsistencyError&) { return std::nullopt; }

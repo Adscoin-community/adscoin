@@ -239,6 +239,7 @@ public:
     // Retrieve a currently valid unsigned local award proposal as wire bytes.
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) { return std::nullopt; }
     virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) { return std::nullopt; }
+    virtual std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingBidWork(const uint256& campaign, const uint160& key, const std::vector<uint8_t>& terms, int64_t price_cap, size_t limit) { return std::nullopt; }
     virtual std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListCompletedAdvertisingAwards(const uint160& key, const std::optional<uint256>& after, size_t limit) { return std::nullopt; }
     // Retrieve a currently valid certified PoAD settlement payload.
     virtual std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) { return std::nullopt; }

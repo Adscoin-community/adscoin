@@ -5,6 +5,7 @@
 
 #include <adscoin/ad_p2p.h>
 #include <map>
+#include <tuple>
 
 namespace adscoin {
 // Local observations, not a proof that every network bid was received.
@@ -144,6 +145,23 @@ public:
         if (now < r.closes_ms || now > r.delivery_end_ms ||
             now - r.closes_ms > max_close_age) return std::nullopt;
         return it->second.proposal;
+    }
+    [[nodiscard]] std::vector<AdPeerRequest> OpenRequests(const uint256& campaign,
+        const AdCampaignTerms& terms, uint64_t now) const {
+        std::vector<AdPeerRequest> result;
+        for (const auto& [id, auction] : auctions) {
+            const auto& r = auction.request.opportunity;
+            if (!auction.awarded && now >= r.opens_ms && now < r.closes_ms &&
+                !auction.bids.count(campaign) && r.publisher_id == terms.publisher_id &&
+                r.placement_id == terms.placement_id &&
+                (terms.event_mask & (1U << (r.event_type - 1))))
+                result.push_back(auction.request);
+        }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.opportunity.closes_ms, a.opportunity.nonce) <
+                std::tie(b.opportunity.closes_ms, b.opportunity.nonce);
+        });
+        return result;
     }
     [[nodiscard]] std::vector<uint256> ClosedOpportunities(uint64_t now, uint64_t max_age) const {
         std::vector<uint256> result;

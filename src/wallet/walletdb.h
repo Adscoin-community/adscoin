@@ -382,6 +382,34 @@ public:
             saved == fee;
     }
 
+    // Bid authorization is immutable for a campaign/opportunity. The
+    // lifetime bid exposure cap is conservative: even lost bids count.
+    bool ReserveAdBidExposure(const uint256& genesis, const uint256& campaign,
+        const uint256& opportunity, const uint256& digest, int64_t price, int64_t limit)
+    {
+        if (genesis.IsNull() || campaign.IsNull() || opportunity.IsNull() ||
+            digest.IsNull() || price <= 0 || limit <= 0 || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adbiddecisionv1"},
+            std::make_pair(genesis, std::make_pair(campaign, opportunity)));
+        const auto budget = std::make_pair(std::string{"adbidexposurev1"}, std::make_pair(genesis, campaign));
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit) return false;
+        if (m_batch->Exists(key)) {
+            std::pair<uint256, int64_t> saved;
+            return exists && m_batch->Read(key, saved) && saved.first == digest &&
+                saved.second == price && price <= total;
+        }
+        if (price > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(digest, price), false) ||
+            !WriteIC(budget, total + price, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     // One local authorization per opportunity, role and signer. Persist
     // before releasing any signature, including across wallet restarts.
     bool RecordAdAwardDecision(const uint256& genesis, const uint256& opportunity,
