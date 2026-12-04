@@ -5,6 +5,7 @@
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delegation_db.h>
 #include <adscoin/ad_dispute_crypto.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_claim_db.h>
@@ -355,7 +356,8 @@ uint256 AdSessionEvidenceDigest(const uint256& genesis, const uint256& token,
 }
 
 std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAuctionAward& award,
-    uint8_t type, uint64_t now)
+    uint8_t type, uint64_t now, const uint256& delivery,
+    const adscoin::AdDeliveryKey& key, uint64_t expires)
 {
     LOCK(g_ad_session_mutex);
     if (!LoadAdSessions(genesis)) return std::nullopt;
@@ -375,17 +377,23 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
     event.publisher_id = award.publisher_id;
     event.placement_id = award.placement_id;
     event.creative_hash = award.creative_hash;
-    event.delivery_node_id = award.delivery_id;
+    event.delivery_node_id = delivery;
     event.event_type = type;
     const auto claim = event.ClaimKey(genesis);
     const auto existing = g_ad_session_claims.find(claim);
-    if (existing != g_ad_session_claims.end()) return existing->second;
-    if (g_ad_sessions.size() >= 4096 || now > award.latest_ms) return std::nullopt;
+    if (existing != g_ad_session_claims.end()) {
+        const auto old = g_ad_sessions.find(existing->second);
+        if (old == g_ad_sessions.end()) return std::nullopt;
+        if (old->second.event.delivery_node_id == delivery && old->second.delivery_key == key &&
+            old->second.expires >= now) return existing->second;
+        return std::nullopt;
+    }
+    if (g_ad_sessions.size() >= 4096 || now > expires) return std::nullopt;
     const auto token = GetRandHash();
     if (token.IsNull() || g_ad_sessions.count(token)) return std::nullopt;
     event.nonce = token;
     g_ad_sessions.emplace(token, AdDeliverySession{event, award.publisher_key,
-        award.delivery_key, award.latest_ms});
+        key, expires});
     g_ad_session_claims.emplace(claim, token);
     if (!SaveAdSessions(genesis)) {
         g_ad_session_claims.erase(claim);
@@ -447,7 +455,10 @@ void adscoin::ReplayAdvertisingDeliverySessions(const node::NodeContext& node)
             adscoin::AdAwardDb awards(*evo->evodb, genesis);
             adscoin::AdReservationDb reservations(*evo->evodb, genesis);
             const auto parent = tip->GetBlockHash();
-            if (!claims.IsAtTip(parent) || !awards.IsAtTip(parent) || !reservations.IsAtTip(parent)) return;
+            adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            if (!claims.IsAtTip(parent) || !awards.IsAtTip(parent) || !reservations.IsAtTip(parent) ||
+                !delegations.IsAtTip(parent) || !disputes.IsAtTip(parent)) return;
             const uint64_t height = static_cast<uint32_t>(tip->nHeight);
             const auto confirmed = claims.Read(claim);
             const auto award = awards.Read(event.auction_id);
@@ -455,14 +466,18 @@ void adscoin::ReplayAdvertisingDeliverySessions(const node::NodeContext& node)
             if (confirmed) {
                 retire = height >= uint64_t{confirmed->height} + policy->epochs.max_history_depth;
             } else if (reservation && award) {
-                expected_key = award->award.delivery_key;
+                const auto delegated = delegations.Read(event.auction_id);
+                const auto dispute = disputes.ReadRecord(parent, event.auction_id);
+                const auto facts = adscoin::ResolveAdAwardClaim(genesis, award->award, event,
+                    delegated ? &delegated->certificate : nullptr);
+                if (facts) expected_key = facts->facts.public_key;
                 retire = height > uint64_t{reservation->expires_height} + policy->epochs.max_history_depth;
                 eligible = !reservation->released && height + 1 <= reservation->expires_height &&
                     reservation->campaign == event.campaign_id &&
                     reservation->award_commitment == award->award.Commitment(genesis) &&
                     !(reservation->consumed & (1U << (event.event_type - 1))) &&
                     reservation->prices[event.event_type - 1] > 0 &&
-                    adscoin::ResolveAdAwardClaim(genesis, award->award, event).has_value();
+                    facts.has_value() && (!dispute || dispute->verdict == static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD));
             }
         } catch (const std::exception&) { continue; }
         if (eligible && needs_signature) {
@@ -531,7 +546,7 @@ RPCHelpMan serveadvertising()
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR, "status", "pending, unavailable, fetching, ready or relay_ready"},
             {RPCResult::Type::BOOL, "billable", true, "Whether a local delivery session was issued"},
-            {RPCResult::Type::STR_HEX, "delivery", true, "Original authorized delivery node"},
+            {RPCResult::Type::STR_HEX, "delivery", true, "Currently authorized delivery node"},
             {RPCResult::Type::STR_HEX, "auction", true, "Confirmed auction ID"},
             {RPCResult::Type::STR_HEX, "creative", true, "Creative hash"},
             {RPCResult::Type::NUM, "expires_ms", true, "Delivery deadline"},
@@ -561,7 +576,13 @@ RPCHelpMan serveadvertising()
                 throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
             const auto& params = Params().GetConsensus();
             const auto genesis = params.hashGenesisBlock;
-            const auto resolve = [&]() -> std::pair<std::string, std::optional<adscoin::AdAwardRecord>> {
+            struct DeliveryRoute {
+                adscoin::AdAwardRecord record;
+                uint256 delivery;
+                adscoin::AdDeliveryKey key;
+                uint64_t expires;
+            };
+            const auto resolve = [&]() -> std::pair<std::string, std::optional<DeliveryRoute>> {
                 LOCK(cs_main);
                 const auto* tip = node->chainman->ActiveChain().Tip();
                 auto* evo = node->chainman->ActiveEvoIfLoaded();
@@ -574,14 +595,15 @@ RPCHelpMan serveadvertising()
                 adscoin::AdReservationDb reservations(*evo->evodb, genesis);
                 adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
                 adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
                 const auto parent = tip->GetBlockHash();
-                if (!awards.IsAtTip(parent) || !reservations.IsAtTip(parent) || !campaigns.IsAtTip(parent) || !disputes.IsAtTip(parent))
+                if (!awards.IsAtTip(parent) || !reservations.IsAtTip(parent) || !campaigns.IsAtTip(parent) || !disputes.IsAtTip(parent) || !delegations.IsAtTip(parent))
                     return {"unavailable", std::nullopt};
                 const auto record = awards.ReadOpportunity(opportunity);
                 if (!record) return {"pending", std::nullopt};
                 const auto& award = record->award;
                 if (award.publisher_id != publisher || award.placement_id != placement ||
-                    (!fallback && award.delivery_id != delivery) || static_cast<uint64_t>(now) < award.earliest_ms ||
+                    static_cast<uint64_t>(now) < award.earliest_ms ||
                     static_cast<uint64_t>(now) > award.latest_ms)
                     return {"unavailable", std::nullopt};
                 const auto dispute = disputes.ReadRecord(parent, award.Id(genesis));
@@ -596,38 +618,52 @@ RPCHelpMan serveadvertising()
                     reservation->released || static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
                     reservation->prices[event - 1] <= 0 || (reservation->consumed & (1U << (event - 1))))
                     return {"unavailable", std::nullopt};
-                return {"ready", record};
+                DeliveryRoute route{*record, award.delivery_id, award.delivery_key, award.latest_ms};
+                const auto delegated = delegations.Read(award.Id(genesis));
+                if (delegated) {
+                    const auto& cert = delegated->certificate;
+                    if (cert.award_commitment != award.Commitment(genesis)) return {"unavailable", std::nullopt};
+                    if (static_cast<uint64_t>(now) >= cert.starts_ms) {
+                        route.delivery = cert.replacement;
+                        route.key = cert.replacement_key;
+                        route.expires = cert.ends_ms;
+                    } else route.expires = std::min(route.expires, cert.starts_ms - 1);
+                }
+                if (static_cast<uint64_t>(now) > route.expires || (!fallback && route.delivery != delivery))
+                    return {"unavailable", std::nullopt};
+                return {"ready", route};
             };
             UniValue result{UniValue::VOBJ};
             try {
                 const auto [status, record] = resolve();
                 if (!record) { result.pushKV("status", status); return result; }
-                const auto& award = record->award;
+                const auto& award = record->record.award;
                 const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(award.creative_hash);
                 if (!bytes) {
                     const bool queued = node->peerman->RequestAdvertisingCreative(award.creative_hash);
                     result.pushKV("status", queued ? "fetching" : "unavailable");
                 } else {
                     const auto [current_status, current] = resolve();
-                    if (!current || current->award.Commitment(genesis) != award.Commitment(genesis)) {
+                    if (!current || current->record.award.Commitment(genesis) != award.Commitment(genesis) ||
+                        current->delivery != record->delivery || current->key != record->key || current->expires != record->expires) {
                         result.pushKV("status", current ? "unavailable" : current_status);
                         return result;
                     }
                     // A relay cannot create a receipt on behalf of the original
                     // delivery signer. Preserve the exact award and no charge.
-                    if (award.delivery_id != delivery) {
+                    if (record->delivery != delivery) {
                         result.pushKV("status", "relay_ready");
                         result.pushKV("billable", false);
                         result.pushKV("data", HexStr(*bytes));
                         result.pushKV("auction", award.Id(genesis).GetHex());
                         result.pushKV("creative", award.creative_hash.GetHex());
-                        result.pushKV("delivery", award.delivery_id.GetHex());
-                        result.pushKV("expires_ms", static_cast<int64_t>(award.latest_ms));
+                        result.pushKV("delivery", record->delivery.GetHex());
+                        result.pushKV("expires_ms", static_cast<int64_t>(record->expires));
                         return result;
                     }
                     const auto now = GetTime<std::chrono::milliseconds>().count();
                     const auto session = now > 0 ? OpenAdSession(genesis, award,
-                        static_cast<uint8_t>(event), static_cast<uint64_t>(now)) : std::nullopt;
+                        static_cast<uint8_t>(event), static_cast<uint64_t>(now), record->delivery, record->key, record->expires) : std::nullopt;
                     if (!session) { result.pushKV("status", "unavailable"); return result; }
                     adscoin::AdDeliveryEvent claim;
                     claim.auction_id = award.Id(genesis);
@@ -641,14 +677,46 @@ RPCHelpMan serveadvertising()
                 }
                 result.pushKV("auction", award.Id(genesis).GetHex());
                 result.pushKV("creative", award.creative_hash.GetHex());
-                result.pushKV("delivery", award.delivery_id.GetHex());
-                result.pushKV("expires_ms", static_cast<int64_t>(award.latest_ms));
+                result.pushKV("delivery", record->delivery.GetHex());
+                result.pushKV("expires_ms", static_cast<int64_t>(record->expires));
                 return result;
             } catch (const EvoDbInconsistencyError&) {
                 throw JSONRPCError(RPC_MISC_ERROR, "Advertising state inconsistent");
             }
         },
     };
+}
+
+// Caller holds cs_main; saved session keys alone are not authorization.
+static bool CheckCurrentDelivery(const node::NodeContext& node, const uint256& genesis,
+    const adscoin::AdDeliveryEvent& event, const adscoin::AdDeliveryKey& key)
+{
+    AssertLockHeld(cs_main);
+    if (!node.chainman || node.chainman->IsInitialBlockDownload()) return false;
+    const auto* tip = node.chainman->ActiveChain().Tip();
+    auto* evo = node.chainman->ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb) return false;
+    const auto block = tip->GetBlockHash();
+    adscoin::AdAwardDb awards(*evo->evodb, genesis);
+    adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+    adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+    adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+    if (!awards.IsAtTip(block) || !reservations.IsAtTip(block) ||
+        !delegations.IsAtTip(block) || !disputes.IsAtTip(block)) return false;
+    const auto award = awards.Read(event.auction_id);
+    const auto reservation = reservations.ReadRecord(block, event.auction_id);
+    const auto delegation = delegations.Read(event.auction_id);
+    const auto dispute = disputes.ReadRecord(block, event.auction_id);
+    if (!award || !reservation || reservation->released ||
+        static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
+        (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD))) return false;
+    const auto claim = adscoin::ResolveAdAwardClaim(genesis, award->award, event,
+        delegation ? &delegation->certificate : nullptr);
+    return claim && claim->facts.public_key == key &&
+        reservation->campaign == event.campaign_id &&
+        reservation->award_commitment == award->award.Commitment(genesis) &&
+        !(reservation->consumed & (1U << (event.event_type - 1))) &&
+        reservation->prices[event.event_type - 1] == claim->price.gross;
 }
 
 RPCHelpMan prepareadvertisingevent()
@@ -676,6 +744,8 @@ RPCHelpMan prepareadvertisingevent()
             std::copy(signature->begin(), signature->end(), compact.begin());
             const auto genesis = Params().GetConsensus().hashGenesisBlock;
             const auto now = GetTime<std::chrono::milliseconds>().count();
+            const auto& node = EnsureAnyNodeContext(request.context);
+            LOCK(cs_main);
             LOCK(g_ad_session_mutex);
             if (!LoadAdSessions(genesis))
                 throw JSONRPCError(RPC_MISC_ERROR, "Delivery session journal unavailable");
@@ -689,6 +759,13 @@ RPCHelpMan prepareadvertisingevent()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Publisher authorization rejected");
             if (!session.event.evidence_hash.IsNull() && session.event.evidence_hash != evidence)
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting session evidence");
+            auto candidate = session.event;
+            if (candidate.evidence_hash.IsNull()) {
+                candidate.evidence_hash = evidence;
+                candidate.timestamp_ms = static_cast<uint64_t>(now);
+            }
+            if (!CheckCurrentDelivery(node, genesis, candidate, session.delivery_key))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery authorization changed");
             if (session.event.evidence_hash.IsNull()) {
                 session.event.evidence_hash = evidence;
                 session.event.timestamp_ms = static_cast<uint64_t>(now);
@@ -734,6 +811,7 @@ RPCHelpMan submitadvertisingevent()
             const auto genesis = Params().GetConsensus().hashGenesisBlock;
             adscoin::AdDeliveryEvent event;
             {
+                LOCK(cs_main);
                 LOCK(g_ad_session_mutex);
                 if (!LoadAdSessions(genesis))
                     throw JSONRPCError(RPC_MISC_ERROR, "Delivery session journal unavailable");
@@ -749,6 +827,8 @@ RPCHelpMan submitadvertisingevent()
                     result.pushKV("claim", session.event.ClaimKey(genesis).GetHex());
                     return result;
                 }
+                if (!CheckCurrentDelivery(*node, genesis, session.event, session.delivery_key))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery authorization changed");
                 event = session.event;
                 std::copy(signature->begin(), signature->end(), event.delivery_signature.begin());
                 const auto digest = event.Id(genesis);
