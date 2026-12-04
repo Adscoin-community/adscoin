@@ -1,0 +1,196 @@
+// Copyright (c) 2026 The AdsCoin developers
+// Distributed under the MIT software license, see COPYING.
+#ifndef ADSCOIN_AD_DISPUTE_H
+#define ADSCOIN_AD_DISPUTE_H
+#include <adscoin/ad_reserved_budget.h>
+
+namespace adscoin {
+enum class AdDisputeParty : uint8_t { ADVERTISER = 1, PUBLISHER = 2 };
+enum class AdDisputeVerdict : uint8_t { PENDING = 0, UPHOLD_AWARD = 1, CANCEL_AWARD = 2 };
+
+struct AdDispute {
+    uint8_t version{1};
+    uint256 award_id;
+    uint256 award_commitment;
+    uint256 evidence;
+    uint8_t party{0};
+    std::array<uint8_t, 65> signature{};
+    static constexpr size_t WIRE_SIZE = 1 + 32 * 3 + 1 + 65;
+    SERIALIZE_METHODS(AdDispute, obj) {
+        READWRITE(obj.version, obj.award_id, obj.award_commitment, obj.evidence,
+                  obj.party, obj.signature);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return version == 1 && !award_id.IsNull() && !award_commitment.IsNull() &&
+            !evidence.IsNull() && (party == 1 || party == 2);
+    }
+    [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/Open/v1"} << genesis << version
+          << award_id << award_commitment << evidence << party;
+        return h.GetHash();
+    }
+};
+struct AdDisputeResolution {
+    uint8_t version{1};
+    uint256 award_id;
+    uint256 dispute_commitment;
+    uint256 findings;
+    uint8_t verdict{0};
+    AdQuorumCertificate certificate;
+    static constexpr size_t WIRE_SIZE = 1 + 32 * 3 + 1 + 1 + 32 +
+        AD_QUORUM_THRESHOLD * (1 + 65);
+    SERIALIZE_METHODS(AdDisputeResolution, obj) {
+        READWRITE(obj.version, obj.award_id, obj.dispute_commitment, obj.findings,
+                  obj.verdict, obj.certificate);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return version == 1 && !award_id.IsNull() && !dispute_commitment.IsNull() &&
+            !findings.IsNull() && (verdict == 1 || verdict == 2);
+    }
+    [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/Resolution/v1"} << genesis
+          << version << award_id << dispute_commitment << findings << verdict;
+        return h.GetHash();
+    }
+};
+template <typename Payload>
+inline std::optional<Payload> DecodeAdDisputePayload(const CTransaction& tx, uint16_t type)
+{
+    if (tx.nVersion != CTransaction::SPECIAL_VERSION || tx.nType != type ||
+        tx.vExtraPayload.size() != Payload::WIRE_SIZE || tx.IsCoinBase() ||
+        tx.vin.empty() || tx.vout.empty() || HasAdEscrowOutput(tx) ||
+        HasAdNodeBondOutput(tx)) return std::nullopt;
+    try {
+        DataStream stream{Span<const uint8_t>{tx.vExtraPayload}};
+        Payload p;
+        stream >> p;
+        if (!stream.empty() || !p.ValidShape()) return std::nullopt;
+        return p;
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+}
+
+struct AdDisputeState {
+    AdDispute opening;
+    uint256 campaign;
+    uint32_t opened_height{0};
+    uint32_t resolve_by{0};
+    uint8_t verdict{0};
+    uint256 resolution;
+    uint32_t resolved_height{0};
+    SERIALIZE_METHODS(AdDisputeState, obj) {
+        READWRITE(obj.opening, obj.campaign, obj.opened_height, obj.resolve_by,
+                  obj.verdict, obj.resolution, obj.resolved_height);
+    }
+    [[nodiscard]] bool Pending() const { return verdict == 0; }
+    [[nodiscard]] bool ValidShape() const {
+        if (!opening.ValidShape() || campaign.IsNull() || opened_height == 0 ||
+            resolve_by <= opened_height || verdict > 2) return false;
+        if (Pending()) return resolution.IsNull() && resolved_height == 0;
+        return !resolution.IsNull() && resolved_height > opened_height &&
+            resolved_height <= resolve_by;
+    }
+    [[nodiscard]] uint256 Assignment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/Assignment/v1"} << genesis
+          << opening.Commitment(genesis) << opened_height;
+        return h.GetHash();
+    }
+};
+
+// Pre-settlement disputes only. A paid award is not clawed back by this path.
+// The deadline is supplied by consensus; it must leave time for resolution
+// before reservation expiry. Ordinary transaction inputs must be verified
+// separately, including rejection of protected escrow and bond spends.
+inline std::optional<AdDisputeState> BuildAdDispute(
+    const uint256& genesis, const CTransaction& tx, const AdAwardRecord& award,
+    const AdCampaignState& campaign, const AdBudgetReservation& reservation,
+    uint32_t height, uint32_t resolve_by)
+{
+    const auto p = DecodeAdDisputePayload<AdDispute>(tx, TRANSACTION_ADSCOIN_AD_DISPUTE);
+    if (!p || genesis.IsNull() || !award.ValidShape() || !campaign.ValidShape() ||
+        !campaign.IsOpen() || !reservation.ValidShape() || reservation.released ||
+        reservation.consumed != 0 || reservation.Outstanding() <= 0 ||
+        height <= award.recorded_height || resolve_by <= height ||
+        resolve_by >= reservation.expires_height ||
+        p->award_id != award.award.Id(genesis) ||
+        p->award_commitment != award.award.Commitment(genesis) ||
+        p->award_commitment != reservation.award_commitment ||
+        award.award.campaign_id != campaign.campaign.Id(genesis) ||
+        reservation.campaign != award.award.campaign_id) return std::nullopt;
+    const auto& key = p->party == 1 ? campaign.campaign.advertiser_key : award.award.publisher_key;
+    if (!VerifyAdAwardSignature(p->Commitment(genesis), key, p->signature)) return std::nullopt;
+    AdDisputeState state{*p, reservation.campaign, height, resolve_by, 0, {}, 0};
+    if (!state.ValidShape()) return std::nullopt;
+    return state;
+}
+
+// Quorum must be reconstructed against the opening block on the candidate
+// parent's chain. The distinct assignment domain prevents PoAD votes from
+// authorizing dispute resolutions.
+inline bool CheckAdDisputeResolution(const uint256& genesis, const CTransaction& tx,
+    const AdDisputeState& state, const AdQuorum& quorum, uint32_t height)
+{
+    const auto p = DecodeAdDisputePayload<AdDisputeResolution>(tx, TRANSACTION_ADSCOIN_AD_RESOLUTION);
+    return p && !genesis.IsNull() && state.ValidShape() && state.Pending() &&
+        height > state.opened_height && height <= state.resolve_by &&
+        p->award_id == state.opening.award_id &&
+        p->dispute_commitment == state.opening.Commitment(genesis) &&
+        quorum.anchor_height == state.opened_height &&
+        quorum.assignment == state.Assignment(genesis) &&
+        p->certificate.commitment == p->Commitment(genesis) &&
+        VerifyAdQuorumCertificate(genesis, quorum, p->certificate);
+}
+
+class AdDisputeLedger {
+    const uint256 genesis;
+    std::map<uint256, AdDisputeState> records;
+public:
+    AdDisputeLedger(const uint256& chain_genesis, std::map<uint256, AdDisputeState> parent)
+        : genesis(chain_genesis), records(std::move(parent)) {
+        if (genesis.IsNull()) throw EvoDbInconsistencyError("Invalid dispute chain");
+        for (const auto& [id, record] : records)
+            if (!record.ValidShape() || id != record.opening.award_id)
+                throw EvoDbInconsistencyError("Invalid dispute record");
+    }
+    [[nodiscard]] bool BlocksSettlement(const uint256& id) const {
+        const auto it = records.find(id);
+        return it != records.end() && it->second.verdict !=
+            static_cast<uint8_t>(AdDisputeVerdict::UPHOLD_AWARD);
+    }
+    [[nodiscard]] bool PendingAward(const uint256& id) const {
+        const auto it = records.find(id);
+        return it != records.end() && it->second.Pending();
+    }
+    [[nodiscard]] bool PendingCampaign(const uint256& campaign) const {
+        for (const auto& [id, record] : records)
+            if (record.campaign == campaign && record.Pending()) return true;
+        return false;
+    }
+    [[nodiscard]] bool Open(const CTransaction& tx, const AdAwardRecord& award,
+        const AdCampaignState& campaign, const AdBudgetReservation& reservation,
+        uint32_t height, uint32_t resolve_by) {
+        const auto state = BuildAdDispute(genesis, tx, award, campaign, reservation, height, resolve_by);
+        return state && records.emplace(state->opening.award_id, *state).second;
+    }
+    [[nodiscard]] bool Resolve(const CTransaction& tx, const AdQuorum& quorum, uint32_t height) {
+        const auto p = DecodeAdDisputePayload<AdDisputeResolution>(tx, TRANSACTION_ADSCOIN_AD_RESOLUTION);
+        if (!p) return false;
+        const auto it = records.find(p->award_id);
+        if (it == records.end() || !CheckAdDisputeResolution(genesis, tx, it->second, quorum, height))
+            return false;
+        auto next = it->second;
+        next.verdict = p->verdict;
+        next.resolution = p->Commitment(genesis);
+        next.resolved_height = height;
+        if (!next.ValidShape()) return false;
+        it->second = next;
+        return true;
+    }
+    [[nodiscard]] const std::map<uint256, AdDisputeState>& Records() const { return records; }
+};
+}
+#endif
