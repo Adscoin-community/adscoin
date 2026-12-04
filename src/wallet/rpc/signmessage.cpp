@@ -727,11 +727,13 @@ RPCHelpMan authorizeadvertisingdisputekey()
         {
             {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
             {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node ID"},
-            {"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte encryption public key owned by the verifier"},
+            {"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "External 32-byte encryption public key; omit to generate or reuse an encrypted wallet key"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "payload", "Signed encryption key authorization"},
             {RPCResult::Type::STR_HEX, "commitment", "Domain-separated authorization commitment"},
+            {RPCResult::Type::STR_HEX, "public_key", "Authorized encryption public key"},
+            {RPCResult::Type::BOOL, "managed", "Private key stored in encrypted wallet"},
         }},
         RPCExamples{""},
         [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
@@ -742,13 +744,17 @@ RPCHelpMan authorizeadvertisingdisputekey()
             adscoin::AdDisputeEncryptionKey key;
             key.award = ParseHashV(request.params[0], "award");
             const auto id = ParseHashV(request.params[1], "node");
-            const auto& hex = request.params[2].get_str();
-            if (key.award.IsNull() || id.IsNull() || hex.size() != 64)
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dispute encryption key");
-            const auto bytes = TryParseHex<unsigned char>(hex);
-            if (!bytes || bytes->size() != key.encryption_key.size())
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption public key");
-            std::copy(bytes->begin(), bytes->end(), key.encryption_key.begin());
+            const bool managed = request.params[2].isNull();
+            if (key.award.IsNull() || id.IsNull())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dispute or verifier");
+            if (!managed) {
+                const auto& hex = request.params[2].get_str();
+                if (hex.size() != 64) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid public key length");
+                const auto bytes = TryParseHex<unsigned char>(hex);
+                if (!bytes || bytes->size() != key.encryption_key.size())
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption public key");
+                std::copy(bytes->begin(), bytes->end(), key.encryption_key.begin());
+            }
             const auto& params = Params().GetConsensus();
             const auto genesis = params.hashGenesisBlock;
             LOCK(cs_main);
@@ -776,9 +782,15 @@ RPCHelpMan authorizeadvertisingdisputekey()
             if (member == quorum->members.end())
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Not an assigned dispute verifier");
             key.slot = {quorum->anchor, quorum->assignment, member->id, quorum->anchor_height, member->sequence};
-            if (!key.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption key");
             LOCK(wallet->cs_wallet);
             EnsureWalletIsUnlocked(*wallet);
+            if (managed) {
+                CKeyingMaterial secret;
+                if (!wallet->GetAdDisputeEncryptionKey(adscoin::AdVerifierJournalKey(genesis, key.slot),
+                        key.encryption_key, secret, true))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Encrypted wallet or native X25519 support unavailable");
+            }
+            if (!key.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption key");
             if (!SignAdWalletAuthorization(*wallet, key.Commitment(genesis),
                     CKeyID{member->operator_key}, key.signature) || !key.Verify(genesis, *quorum))
                 throw JSONRPCError(RPC_WALLET_ERROR, "Encryption key authorization failed");
@@ -787,6 +799,8 @@ RPCHelpMan authorizeadvertisingdisputekey()
             UniValue result{UniValue::VOBJ};
             result.pushKV("payload", HexStr(wire));
             result.pushKV("commitment", key.Commitment(genesis).GetHex());
+            result.pushKV("public_key", HexStr(key.encryption_key));
+            result.pushKV("managed", managed);
             return result;
         },
     };

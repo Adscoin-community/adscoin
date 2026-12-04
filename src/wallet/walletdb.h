@@ -259,6 +259,24 @@ public:
         return TxnCommit();
     }
 
+    bool ReadAdDisputeEncryptionKey(const uint256& slot,
+        std::pair<std::array<uint8_t, 32>, std::vector<unsigned char>>& record, bool& exists)
+    {
+        const auto key = std::make_pair(std::string{"addisputekeyv1"}, slot);
+        exists = m_batch->Exists(key);
+        return !exists || (m_batch->Read(key, record) && record.second.size() == 48);
+    }
+
+    bool WriteAdDisputeEncryptionKey(const uint256& slot,
+        const std::pair<std::array<uint8_t, 32>, std::vector<unsigned char>>& record)
+    {
+        if (slot.IsNull() || record.second.size() != 48 || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"addisputekeyv1"}, slot);
+        if (m_batch->Exists(key) || !TxnBegin()) return false;
+        if (!WriteIC(key, record, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
     bool ReadAdVerifierDecision(const uint256& slot, uint256& decision)
     {
         const auto key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);

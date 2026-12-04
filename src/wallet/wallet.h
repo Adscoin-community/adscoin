@@ -895,6 +895,9 @@ public:
       * but it should work for any its type, we pass there directly a hash of payload.
       */
     bool SignSpecialTxPayload(const uint256& hash, const CKeyID& keyid, std::vector<unsigned char>& vchSig) const;
+    // Dedicated X25519 keys are available only in an encrypted, unlocked wallet.
+    bool GetAdDisputeEncryptionKey(const uint256& slot, std::array<uint8_t, 32>& pub,
+        CKeyingMaterial& secret, bool create) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /**
      * Sign a governance vote using wallet signing methods.
      *
