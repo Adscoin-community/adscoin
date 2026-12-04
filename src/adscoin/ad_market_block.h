@@ -128,9 +128,7 @@ public:
         return reservations.Read(id);
     }
     [[nodiscard]] std::optional<AdDisputeState> ReadDispute(const uint256& id) const {
-        const auto it = disputes.Records().find(id);
-        if (it == disputes.Records().end()) return std::nullopt;
-        return it->second;
+        return disputes.Read(id);
     }
     [[nodiscard]] bool OpenDispute(const CTransaction& tx, uint32_t resolve_by) {
         if (staged || failed) return false;
