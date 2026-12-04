@@ -16,6 +16,7 @@ struct AdDispatchPolicy {
     AdEpochRules epochs;
     uint32_t max_events{0};
     uint32_t max_bids{0};
+    uint32_t max_campaign_blocks{0};
     std::function<bool(const AdOpportunity&)> valid_opportunity;
     std::function<bool(const AdOpportunity&, const AdBid&, const AdCampaignState&)> valid_bid;
     std::function<bool(const AdAuctionAward&, const AdCampaign&)> valid_award;
@@ -50,8 +51,15 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     const auto height = candidate.Height();
     if (!policy.epochs.Valid() || height < policy.epochs.activation_height) return false;
     switch (tx.nType) {
-    case TRANSACTION_ADSCOIN_AD_CAMPAIGN:
-        return !HasProtectedAdInput(tx, view) && candidate.Market().Register(tx);
+    case TRANSACTION_ADSCOIN_AD_CAMPAIGN: {
+        const auto p = DecodeAdCampaignRegistration(tx);
+        if (!p || policy.max_campaign_blocks == 0 ||
+            p->campaign.expiry_height <= height ||
+            p->campaign.expiry_height - height > policy.max_campaign_blocks ||
+            p->campaign.expiry_height - height <= policy.epochs.award_lifetime ||
+            HasProtectedAdInput(tx, view)) return false;
+        return candidate.Market().Register(tx);
+    }
     case TRANSACTION_ADSCOIN_AD_NODE_REGISTER:
         return !HasProtectedAdInput(tx, view) && candidate.Nodes().Register(tx, height);
     case TRANSACTION_ADSCOIN_AD_NODE_UPDATE:
