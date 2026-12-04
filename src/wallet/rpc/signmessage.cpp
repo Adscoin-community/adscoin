@@ -687,6 +687,37 @@ RPCHelpMan recoveradvertisingrequest()
     };
 }
 
+RPCHelpMan getadvertisingresolutioncertificate()
+{
+    return RPCHelpMan{"getadvertisingresolutioncertificate",
+        "Retrieve a locally collected and currently valid dispute resolution certificate.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
+            {"findings", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Reviewed findings commitment"},
+            {"verdict", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 uphold award, 2 cancel award"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "ready", "Valid threshold certificate available"},
+            {RPCResult::Type::STR, "certificate", "Serialized certificate or empty"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Peer manager unavailable");
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto findings = ParseHashV(request.params[1], "findings");
+            const int verdict = request.params[2].getInt<int>();
+            if (award.IsNull() || findings.IsNull() || (verdict != 1 && verdict != 2))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid resolution identity");
+            const auto cert = node->peerman->GetAdvertisingDisputeCertificate(award, findings, static_cast<uint8_t>(verdict));
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("ready", cert.has_value());
+            result.pushKV("certificate", cert ? HexStr(*cert) : "");
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertisingresolution()
 {
     return RPCHelpMan{"signadvertisingresolution",
@@ -697,6 +728,7 @@ RPCHelpMan signadvertisingresolution()
             {"findings", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Commitment to reviewed findings"},
             {"verdict", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 uphold award, 2 cancel award"},
             {"reviewed", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Explicit confirmation of evidence review"},
+            {"broadcast", RPCArg::Type::BOOL, RPCArg::Default{true}, "Submit the signed vote to local P2P admission"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "commitment", "Resolution commitment"},
@@ -705,6 +737,9 @@ RPCHelpMan signadvertisingresolution()
             {RPCResult::Type::NUM, "member_index", "Assigned quorum member index"},
             {RPCResult::Type::STR_HEX, "signature", "Compact verifier signature"},
             {RPCResult::Type::STR_HEX, "vote", "Serialized AdQuorumSignature"},
+            {RPCResult::Type::STR_HEX, "payload", "Serialized dispute vote message"},
+            {RPCResult::Type::BOOL, "accepted", "Vote accepted by local P2P admission"},
+            {RPCResult::Type::STR, "error", "Submission diagnostic"},
         }},
         RPCExamples{""},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
@@ -723,6 +758,10 @@ RPCHelpMan signadvertisingresolution()
             resolution.verdict = static_cast<uint8_t>(verdict);
             const auto& params = Params().GetConsensus();
             const auto genesis = params.hashGenesisBlock;
+            const bool broadcast = request.params[5].isNull() || request.params[5].get_bool();
+            adscoin::AdQuorumSignature vote;
+            uint256 commitment, anchor_hash, assignment;
+            {
             LOCK(cs_main);
             const auto* tip = node->chainman->ActiveChain().Tip();
             auto* evo = node->chainman->ActiveEvoIfLoaded();
@@ -750,10 +789,11 @@ RPCHelpMan signadvertisingresolution()
             if (member == quorum->members.end())
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned dispute verifier");
             resolution.dispute_commitment = state->opening.Commitment(genesis);
-            const auto commitment = resolution.Commitment(genesis);
+            commitment = resolution.Commitment(genesis);
+            anchor_hash = quorum->anchor;
+            assignment = quorum->assignment;
             const adscoin::AdVerifierSlot slot{quorum->anchor, quorum->assignment, member->id,
                 quorum->anchor_height, member->sequence};
-            adscoin::AdQuorumSignature vote;
             vote.member_index = static_cast<uint8_t>(member - quorum->members.begin());
             LOCK(wallet->cs_wallet);
             EnsureWalletIsUnlocked(*wallet);
@@ -770,15 +810,32 @@ RPCHelpMan signadvertisingresolution()
                 throw JSONRPCError(RPC_WALLET_ERROR, "Assigned operator signature unavailable");
             if (!journal.ReserveAdVerifierDecision(journal_key, commitment))
                 throw JSONRPCError(RPC_WALLET_ERROR, "Verifier decision journal commit failed");
+            }
             DataStream wire{};
             wire << vote;
+            DataStream relay{};
+            relay << adscoin::AdDisputeVote{resolution.award_id, resolution.findings, resolution.verdict, vote};
+            const auto payload = HexStr(relay);
+            bool accepted{false};
+            std::string error;
+            if (broadcast) {
+                if (!node->peerman) error = "Peer manager unavailable";
+                else {
+                    const auto rejected = node->peerman->SubmitAdvertising(NetMsgType::ADDISPVOTE, relay);
+                    accepted = !rejected;
+                    error = rejected.value_or("");
+                }
+            }
             UniValue result{UniValue::VOBJ};
             result.pushKV("commitment", commitment.GetHex());
-            result.pushKV("anchor", quorum->anchor.GetHex());
-            result.pushKV("assignment", quorum->assignment.GetHex());
+            result.pushKV("anchor", anchor_hash.GetHex());
+            result.pushKV("assignment", assignment.GetHex());
             result.pushKV("member_index", static_cast<int>(vote.member_index));
             result.pushKV("signature", HexStr(vote.signature));
             result.pushKV("vote", HexStr(wire));
+            result.pushKV("payload", payload);
+            result.pushKV("accepted", accepted);
+            result.pushKV("error", error);
             return result;
         },
     };

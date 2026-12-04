@@ -974,7 +974,7 @@ RPCHelpMan createadvertisingresolution()
             {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID with a confirmed pending dispute"},
             {"findings", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Commitment to reviewed findings"},
             {"verdict", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 uphold award, 2 cancel award"},
-            {"certificate", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized AdQuorumCertificate"},
+            {"certificate", RPCArg::Type::STR, RPCArg::Optional::NO, "Serialized AdQuorumCertificate or auto to use the local collection pool"},
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Ordinary funding output address"},
             {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output amount"},
         },
@@ -997,11 +997,18 @@ RPCHelpMan createadvertisingresolution()
             const auto& hex = request.params[3].get_str();
             constexpr size_t cert_size = 1 + 32 + adscoin::AD_QUORUM_THRESHOLD * (1 + 65);
             if (resolution.award_id.IsNull() || resolution.findings.IsNull() ||
-                (verdict != 1 && verdict != 2) || hex.size() != 2 * cert_size)
+                (verdict != 1 && verdict != 2) || (hex != "auto" && hex.size() != 2 * cert_size))
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid resolution or certificate size");
             resolution.verdict = static_cast<uint8_t>(verdict);
-            const auto bytes = TryParseHex<unsigned char>(hex);
-            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid certificate encoding");
+            std::optional<std::vector<uint8_t>> bytes;
+            if (hex == "auto") {
+                if (!node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Peer manager unavailable");
+                bytes = node->peerman->GetAdvertisingDisputeCertificate(resolution.award_id, resolution.findings, resolution.verdict);
+                if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "Resolution quorum certificate not available");
+            } else {
+                bytes = TryParseHex<unsigned char>(hex);
+            }
+            if (!bytes || bytes->size() != cert_size) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid certificate encoding");
             DataStream input{Span<const uint8_t>{*bytes}};
             input >> resolution.certificate;
             if (!input.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Trailing certificate bytes");
