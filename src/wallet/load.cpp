@@ -63,7 +63,7 @@ std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<C
 namespace {
 struct AdvertisingPenaltyWorker {
     using Clock = std::chrono::steady_clock;
-    std::optional<uint256> cursor;
+    std::optional<std::pair<uint32_t, uint256>> cursor;
     std::map<uint256, Clock::time_point> deadlines;
     using History = WalletBatch::AdPenaltyHistory;
     using Record = WalletBatch::AdPenaltyHistoryRecord;
@@ -151,7 +151,7 @@ struct AdvertisingPenaltyWorker {
         }
         if (dirty && !Save(*selected, genesis, history)) return;
         if (total >= budget) return;
-        const auto evidence = node->peerman->ListAdvertisingEquivocation(cursor, 32);
+        const auto evidence = node->peerman->ListAdvertisingEquivocationByDeadline(cursor, 32);
         if (!evidence) return;
         if (evidence->empty()) { cursor.reset(); return; }
         for (const auto& payload : *evidence) {
@@ -162,7 +162,7 @@ struct AdvertisingPenaltyWorker {
                 if (!input.empty() || !proof.ValidShape()) continue;
             } catch (const std::exception&) { continue; }
             const auto id = proof.Id(genesis);
-            cursor = id;
+            cursor = std::make_pair(proof.slot.anchor_height, id);
             // Back off by accused node, not evidence pair: several proofs
             // can target the same locked bond.
             auto it = std::find_if(history.records.begin(), history.records.end(),

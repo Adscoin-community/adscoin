@@ -677,6 +677,7 @@ public:
     std::optional<std::vector<uint8_t>> NextAdvertisingPrepare(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocation(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocationByDeadline(const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
@@ -7052,6 +7053,48 @@ std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisin
         auto it = after ? m_ad_equivocation.upper_bound(*after) : m_ad_equivocation.begin();
         for (; it != m_ad_equivocation.end() && result.size() < std::min<size_t>(limit, 256); ++it) {
             const auto& proof = it->second;
+            const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
+            if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate->Height(), end,
+                [&](const adscoin::AdVerifierSlot& slot) {
+                    return adscoin::ResolveAdSlashAssignment(*candidate, params.hashGenesisBlock,
+                        policy->epochs, policy->min_verifier_age, slot, proof.context);
+                })) continue;
+            const auto current = candidate->Nodes().Read(proof.slot.node_id);
+            if (!current || !current->HasLockedBond()) continue;
+            DataStream stream{};
+            stream << proof;
+            result.emplace_back(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising equivocation evidence unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingEquivocationByDeadline(
+    const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::vector<std::vector<uint8_t>> result;
+        auto it = after ? m_ad_evidence_order.upper_bound(*after) : m_ad_evidence_order.begin();
+        for (; it != m_ad_evidence_order.end() && result.size() < std::min<size_t>(limit, 256); ++it) {
+            const auto found = m_ad_equivocation.find(it->second);
+            if (found == m_ad_equivocation.end()) continue;
+            const auto& proof = found->second;
             const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
             if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate->Height(), end,
                 [&](const adscoin::AdVerifierSlot& slot) {
