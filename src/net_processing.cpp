@@ -416,6 +416,8 @@ struct Peer {
     bool m_getsporks_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
+    std::optional<adscoin::AdPoADPreparePool::RelayCursor> m_ad_prepare_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_prepare_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<uint256> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_evidence_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -594,6 +596,7 @@ struct PoADSnapshot {
     std::vector<adscoin::AdPoADProposal> proposals;
     std::vector<adscoin::AdDeliveryEvent> receipts;
     std::vector<adscoin::AdEquivocationProof> evidence;
+    std::vector<adscoin::AdPoADPreparePool::SavedEntry> prepares;
 
     // Version 1 is the original signing-only snapshot. Version 2 appends
     // bounded proposal and receipt vectors after the original wire fields.
@@ -603,7 +606,8 @@ struct PoADSnapshot {
             READWRITE(LIMITED_VECTOR(obj.proposals, 256),
                       LIMITED_VECTOR(obj.receipts, 4096));
         }
-        if (obj.signing.version == 3) READWRITE(LIMITED_VECTOR(obj.evidence, 4096));
+        if (obj.signing.version >= 3) READWRITE(LIMITED_VECTOR(obj.evidence, 4096));
+        if (obj.signing.version == 4) READWRITE(LIMITED_VECTOR(obj.prepares, 256));
     }
 };
 std::optional<PoADSnapshot> ReadPoADSnapshot();
@@ -6534,7 +6538,7 @@ std::optional<PoADSnapshot> ReadPoADSnapshot()
         HashVerifier verifier{file};
         PoADSnapshot saved;
         verifier >> saved;
-        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3)
+        if (saved.signing.version != 1 && saved.signing.version != 2 && saved.signing.version != 3 && saved.signing.version != 4)
             throw std::runtime_error{"Unsupported PoAD snapshot version"};
         uint256 checksum;
         file >> checksum;
@@ -6587,7 +6591,8 @@ void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
             m_ad_poad_signing.IsAtTip(uint256{})) return;
         saved.emplace();
         saved->signing = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
-        saved->signing.version = 3;
+        saved->signing.version = 4;
+        saved->prepares = m_ad_poad_prepare.Save();
         for (const auto& [id, proof] : m_ad_equivocation) saved->evidence.push_back(proof);
         for (const auto& [id, proposal] : m_ad_poad_proposals)
             saved->proposals.push_back(proposal);
@@ -6637,6 +6642,7 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
             auto& saved = *m_ad_poad_restore;
             saved.signing.version = 1;
             if (m_ad_poad_signing.Restore(genesis, tip.GetBlockHash(), saved.signing, validate)) {
+                m_ad_poad_prepare.Restore(genesis, saved.prepares, validate);
                 for (const auto& proposal : saved.proposals) {
                     const auto id = proposal.batch.Commitment(genesis);
                     if (proposal.ValidShape() && !m_ad_poad_signing.Complete(genesis, id) &&
@@ -6946,6 +6952,9 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     *candidate, *policy, message->proposal);
                 if (!validated || !m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message))
                     return false;
+                m_ad_poad_dirty = true;
+                if (m_ad_poad_proposals.size() < 256 && !m_ad_poad_signing.Complete(params.hashGenesisBlock, message->prepare.commitment))
+                    m_ad_poad_proposals.try_emplace(message->prepare.commitment, message->proposal);
                 accepted_prepare = *message;
                 if (m_ad_poad_prepare.Complete(params.hashGenesisBlock, validated->quorum,
                         message->prepare.commitment, message->prepare.round))
@@ -7276,6 +7285,35 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         if (evidence && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*evidence))) {
             MakeAndPushMessage(node, NetMsgType::ADEQUIVOCATION, *evidence);
             peer.m_ad_evidence_cursor = evidence->Id(m_chainparams.GetConsensus().hashGenesisBlock);
+        }
+    }
+    if (now >= peer.m_ad_prepare_next) {
+        peer.m_ad_prepare_next = now + std::chrono::seconds{10};
+        std::optional<adscoin::AdPoADPrepareMessage> prepare;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb && adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        prepare = m_ad_poad_prepare.Next(peer.m_ad_prepare_cursor);
+                        if (!prepare) {
+                            peer.m_ad_prepare_cursor.reset();
+                            peer.m_ad_prepare_next = now + std::chrono::seconds{30};
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "PoAD prepare replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (prepare && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*prepare))) {
+            MakeAndPushMessage(node, NetMsgType::ADPOADPREP, *prepare);
+            peer.m_ad_prepare_cursor = std::make_tuple(prepare->prepare.commitment,
+                prepare->prepare.round, prepare->prepare.vote.member_index);
         }
     }
     if (now < peer.m_ad_poad_relay_next) return;
