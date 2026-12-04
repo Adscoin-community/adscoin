@@ -6,6 +6,8 @@
 #include <net_processing.h>
 
 #include <addrman.h>
+#include <adscoin/ad_peer_cache.h>
+#include <adscoin/ad_peer_validation.h>
 #include <banman.h>
 #include <blockencodings.h>
 #include <blockfilter.h>
@@ -880,6 +882,7 @@ private:
     TimeOffsets m_outbound_time_offsets;
 
     const Options m_opts;
+    adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -4435,6 +4438,44 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     if (RejectIncomingTxs(pfrom) && NetMessageViolatesBlocksOnly(msg_type)) {
         LogPrint(BCLog::NET, "%s sent in violation of protocol peer=%d\n", msg_type, pfrom.GetId());
         pfrom.fDisconnect = true;
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADREQUEST || msg_type == NetMsgType::ADBID ||
+        msg_type == NetMsgType::ADAWARD) {
+        // The advertising transport is inactive until chain policy is enabled.
+        // Charge before decoding or doing expensive signature/DB work.
+        if (pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        const auto now = GetTime<std::chrono::milliseconds>().count();
+        if (now <= 0) return;
+        const auto& params = m_chainparams.GetConsensus();
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        if (!policy || !evo || !evo->evodb) return;
+        try {
+            const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+                *tip, *policy, static_cast<uint64_t>(now));
+            if (!validator.Ready()) return;
+            const auto accept = [&](const auto& message) {
+                if (!message) return;
+                const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
+                if (m_ad_peer_cache.Seen(key) || !validator.Verify(*message)) return;
+                if (!m_ad_peer_cache.Remember(key)) return;
+                LogPrint(BCLog::NET, "authenticated advertising message %s peer=%d\n",
+                         msg_type, pfrom.GetId());
+            };
+            if (msg_type == NetMsgType::ADREQUEST) accept(adscoin::DecodeAdPeerRequest(vRecv));
+            else if (msg_type == NetMsgType::ADBID) accept(adscoin::DecodeAdPeerBid(vRecv));
+            else accept(adscoin::DecodeAdPeerAward(vRecv));
+        } catch (const EvoDbInconsistencyError& e) {
+            // Local database failures must not count against the remote peer.
+            LogPrintf("Advertising peer validation unavailable: %s\n", e.what());
+        }
         return;
     }
 
