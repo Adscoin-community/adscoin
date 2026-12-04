@@ -12,6 +12,7 @@
 #include <net_processing.h>
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
+#include <adscoin/ad_dispute.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_peer_validation.h>
@@ -1638,6 +1639,93 @@ void StartWallets(WalletContext& context)
                 }
             }, 2s);
         } else LogPrintf("Automatic award registration: invalid fee budget or self output\n");
+    }
+    if (context.args->IsArgSet("-adresolutionwallet")) {
+        const auto name = context.args->GetArg("-adresolutionwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adresolutionaddress", ""));
+        const auto fee = ParseMoney(context.args->GetArg("-adresolutionmaxfee", ""));
+        const auto budget = ParseMoney(context.args->GetArg("-adresolutionbudget", ""));
+        const auto amount = ParseMoney(context.args->GetArg("-adresolutionoutput", ""));
+        if (IsValidDestination(dest) && fee && budget && amount &&
+            MoneyRange(*fee) && MoneyRange(*budget) && MoneyRange(*amount) &&
+            *fee > 0 && *budget > 0 && *amount > 0) {
+            auto cursor = std::make_shared<std::optional<uint256>>();
+            context.scheduler->scheduleEvery([&context, name, dest, fee = *fee,
+                budget = *budget, amount = *amount, cursor] {
+                auto* node = context.node_context;
+                if (!node || !node->peerman || !node->chainman || !node->mempool) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || wallet->IsLocked() ||
+                        !wallet->GetBroadcastTransactions() ||
+                        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    try {
+                        const auto page = node->peerman->ListAdvertisingResolutions(*cursor, 8);
+                        if (page.empty()) { cursor->reset(); return; }
+                        for (const auto& [commitment, bytes] : page) {
+                            *cursor = commitment;
+                            if (bytes.size() != adscoin::AdDisputeResolution::WIRE_SIZE) continue;
+                            DataStream input{Span<const uint8_t>{bytes}};
+                            adscoin::AdDisputeResolution resolution;
+                            input >> resolution;
+                            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+                            if (!input.empty() || !resolution.ValidShape() ||
+                                resolution.Commitment(genesis) != commitment) continue;
+                            const auto cert = node->peerman->GetAdvertisingDisputeCertificate(
+                                resolution.award_id, resolution.findings, resolution.verdict);
+                            if (!cert) continue;
+                            CMutableTransaction tx;
+                            CAmount actual_fee{0};
+                            bool replay{false};
+                            {
+                                LOCK(wallet->cs_wallet);
+                                if (!(wallet->IsMine(dest) & ISMINE_SPENDABLE)) return;
+                                WalletBatch batch(wallet->GetDatabase());
+                                replay = batch.HasFundedAdResolution(genesis, resolution.award_id);
+                                if (replay) {
+                                    std::pair<int64_t, CMutableTransaction> saved;
+                                    if (!batch.ReadFundedAdResolution(genesis, resolution.award_id, saved)) continue;
+                                    actual_fee = saved.first;
+                                    tx = std::move(saved.second);
+                                    if (actual_fee <= 0 || actual_fee > fee ||
+                                        tx.nType != TRANSACTION_ADSCOIN_AD_RESOLUTION ||
+                                        tx.vExtraPayload.size() != adscoin::AdDisputeResolution::WIRE_SIZE) continue;
+                                    DataStream previous{Span<const uint8_t>{tx.vExtraPayload}};
+                                    adscoin::AdDisputeResolution old;
+                                    previous >> old;
+                                    if (!previous.empty() || old.Commitment(genesis) != commitment) continue;
+                                }
+                            }
+                            bilingual_str error;
+                            if (!replay) {
+                                tx.nVersion = CTransaction::SPECIAL_VERSION;
+                                tx.nType = TRANSACTION_ADSCOIN_AD_RESOLUTION;
+                                SetAdWalletPayload(tx, resolution);
+                                if (!FundAdWalletTransaction(*wallet, tx,
+                                    CTxOut{amount, GetScriptForDestination(dest)}, actual_fee, error) ||
+                                    actual_fee <= 0 || actual_fee > fee) continue;
+                                LOCK(wallet->cs_wallet);
+                                if (wallet->IsLocked() || !wallet->SignTransaction(tx)) continue;
+                            }
+                            const auto signed_tx = MakeTransactionRef(tx);
+                            if (node->mempool->get(signed_tx->GetHash())) continue;
+                            const auto sent = node::BroadcastTransactionWithAdmission(*node,
+                                signed_tx, error, fee, true, false, [&](CAmount exact_fee) {
+                                    LOCK(wallet->cs_wallet);
+                                    WalletBatch batch(wallet->GetDatabase());
+                                    return exact_fee == actual_fee && exact_fee > 0 && exact_fee <= fee &&
+                                        batch.ReserveAdResolutionFee(genesis, resolution.award_id, *signed_tx, exact_fee, budget);
+                                });
+                            if (sent != TransactionError::OK && sent != TransactionError::ALREADY_IN_CHAIN)
+                                LogPrint(BCLog::NET, "Automatic dispute resolution deferred: %s\n", error.original);
+                            return;
+                        }
+                    } catch (const std::exception& e) {
+                        LogPrint(BCLog::NET, "Automatic dispute resolution deferred: %s\n", e.what());
+                    }
+                    return;
+                }
+            }, 10s);
+        } else LogPrintf("Automatic dispute resolution: invalid funding authorization\n");
     }
     if (context.args->IsArgSet("-adverifierwallet") &&
         context.args->IsArgSet("-adverifiernode")) {

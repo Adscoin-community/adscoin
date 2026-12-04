@@ -97,6 +97,11 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
     argsman.AddArg("-adawardrole=<role>", "Automatic award signer role: advertiser or exchange", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifierwallet=<name>", "Wallet authorized to automatically sign PoAD proposals for -adverifiernode", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifiernode=<hex>", "Registered advertising verifier node ID for automatic PoAD voting", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionwallet=<name>", "Wallet explicitly authorized to fund certified dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionaddress=<address>", "Spendable self-payment address for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionmaxfee=<amt>", "Maximum miner fee per automatic dispute resolution", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionbudget=<amt>", "Lifetime miner fee budget for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adresolutionoutput=<amt>", "Ordinary self-payment output amount for automatic dispute resolutions", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adpenaltywallet=<name>", "Wallet explicitly authorized to fund automatic advertising verifier penalties", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adpenaltymaxfee=<amt>", "Maximum miner fee per automatic advertising penalty", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adpenaltybudget=<amt>", "Lifetime cumulative miner fee reservation limit for automatic advertising penalties; no automatic reset", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);

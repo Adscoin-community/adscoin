@@ -695,6 +695,7 @@ public:
     bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
     void PrefetchAdvertisingCreatives() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) override;
     std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) override;
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -7323,6 +7324,45 @@ void PeerManagerImpl::PumpCreativeChunks()
         });
         if (request.chunk_requests.empty()) request.tried.clear();
     }
+}
+
+std::vector<std::pair<uint256, std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingResolutions(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    adscoin::AdDisputeDb disputes(*evo->evodb, params.hashGenesisBlock);
+    if (!disputes.IsAtTip(tip->GetBlockHash())) return result;
+    for (auto it = after ? m_ad_dispute_votes.upper_bound(*after) : m_ad_dispute_votes.begin();
+         it != m_ad_dispute_votes.end() && result.size() < std::min<size_t>(limit, 8); ++it) {
+        const auto& [commitment, entry] = *it;
+        if (entry.votes.size() < adscoin::AD_QUORUM_THRESHOLD) continue;
+        const auto state = disputes.ReadRecord(tip->GetBlockHash(), entry.award);
+        if (!state || !state->Pending() || static_cast<uint32_t>(tip->nHeight) >= state->resolve_by) continue;
+        adscoin::AdDisputeResolution resolution;
+        resolution.award_id = entry.award;
+        resolution.dispute_commitment = state->opening.Commitment(params.hashGenesisBlock);
+        resolution.findings = entry.findings;
+        resolution.verdict = entry.verdict;
+        if (!resolution.ValidShape() || resolution.Commitment(params.hashGenesisBlock) != commitment) continue;
+        resolution.certificate.commitment = commitment;
+        size_t count{0};
+        for (const auto& [index, vote] : entry.votes) {
+            resolution.certificate.signatures[count++] = vote;
+            if (count == adscoin::AD_QUORUM_THRESHOLD) break;
+        }
+        DataStream wire{};
+        wire << resolution;
+        result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
+    }
+    return result;
 }
 
 std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingDisputeCertificate(
