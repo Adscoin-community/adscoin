@@ -6,6 +6,9 @@
 #include <active/masternode.h>
 #include <adscoin/treasury_electorate.h>
 #include <algorithm>
+#include <atomic>
+#include <txdb.h>
+#include <consensus/consensus.h>
 #include <llmq/context.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
@@ -364,6 +367,92 @@ RPCHelpMan treasurycreatespend()
             return result;
         }};
 }
+RPCHelpMan treasurylistunspent()
+{
+    return RPCHelpMan{"treasurylistunspent",
+        "Scan a consistent confirmed UTXO snapshot for the exact treasury script. "
+        "Returns total, mature and immature balances and up to limit matching outputs. "
+        "Mempool reservations are not included; revalidate selected inputs before signing.",
+        {{"limit", RPCArg::Type::NUM, RPCArg::Optional::NO, "Maximum returned outputs (0 for balances only, maximum 10000)"}},
+        RPCResult{RPCResult::Type::OBJ_DYN, "", "Treasury UTXO snapshot", {{RPCResult::Type::ANY, "", "Result field"}}},
+        RPCExamples{""},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto limit = request.params[0].getInt<uint32_t>();
+            if (limit > 10000) throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit exceeds 10000");
+            static std::atomic_bool scanning{false};
+            if (scanning.exchange(true))
+                throw JSONRPCError(RPC_MISC_ERROR, "Treasury scan already in progress");
+            struct ResetScan {
+                std::atomic_bool& flag;
+                ~ResetScan() { flag.store(false); }
+            } reset{scanning};
+
+            auto& node = EnsureAnyNodeContext(request.context);
+            auto& chainman = EnsureChainman(node);
+            std::unique_ptr<CCoinsViewCursor> cursor;
+            uint256 bestblock;
+            int height;
+            {
+                LOCK(cs_main);
+                auto& chainstate = chainman.ActiveChainstate();
+                chainstate.ForceFlushStateToDisk();
+                const auto* tip = chainstate.m_chain.Tip();
+                if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "Chain tip unavailable");
+                cursor = chainstate.CoinsDB().Cursor();
+                bestblock = tip->GetBlockHash();
+                height = tip->nHeight;
+                if (!cursor || cursor->GetBestBlock() != bestblock)
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, "Treasury scan snapshot mismatch");
+            }
+            const auto script = adscoin::TreasuryScript();
+            CAmount mature{0}, immature{0};
+            uint64_t scanned{0}, count{0}, mature_count{0};
+            UniValue outputs(UniValue::VARR);
+            while (cursor->Valid()) {
+                if (++scanned % 8192 == 0) node.rpc_interruption_point();
+                COutPoint outpoint;
+                Coin coin;
+                if (!cursor->GetKey(outpoint) || !cursor->GetValue(coin))
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to read treasury scan snapshot");
+                cursor->Next();
+                if (coin.IsSpent() || coin.out.scriptPubKey != script) continue;
+                if (coin.nHeight > static_cast<uint32_t>(height) ||
+                    coin.out.nValue <= 0 || !MoneyRange(coin.out.nValue) ||
+                    coin.out.nValue > MAX_MONEY - mature - immature)
+                    throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid treasury coin in snapshot");
+                const bool spendable = !coin.IsCoinBase() ||
+                    int64_t{height} + 1 - coin.nHeight >= COINBASE_MATURITY;
+                if (spendable) {
+                    mature += coin.out.nValue;
+                    ++mature_count;
+                } else {
+                    immature += coin.out.nValue;
+                }
+                ++count;
+                if (outputs.size() < limit) {
+                    UniValue item(UniValue::VOBJ);
+                    item.pushKV("txid", outpoint.hash.GetHex());
+                    item.pushKV("vout", outpoint.n);
+                    item.pushKV("amount", ValueFromAmount(coin.out.nValue));
+                    item.pushKV("height", coin.nHeight);
+                    item.pushKV("coinbase", coin.IsCoinBase());
+                    item.pushKV("mature", spendable);
+                    outputs.push_back(item);
+                }
+            }
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("bestblock", bestblock.GetHex());
+            result.pushKV("height", height);
+            result.pushKV("total_amount", ValueFromAmount(mature + immature));
+            result.pushKV("mature_amount", ValueFromAmount(mature));
+            result.pushKV("immature_amount", ValueFromAmount(immature));
+            result.pushKV("count", count);
+            result.pushKV("mature_count", mature_count);
+            result.pushKV("truncated", count > outputs.size());
+            result.pushKV("unspents", outputs);
+            return result;
+        }};
+}
 }
 void RegisterTreasuryRPCCommands(CRPCTable& t)
 {
@@ -374,6 +463,7 @@ void RegisterTreasuryRPCCommands(CRPCTable& t)
         {"treasury", &treasurycreateproposal},
         {"treasury", &treasurycreatevote},
         {"treasury", &treasurycreatespend},
+        {"treasury", &treasurylistunspent},
     };
     for (const auto& c : commands) t.appendCommand(c.name, &c);
 }
