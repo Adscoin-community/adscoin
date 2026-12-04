@@ -1416,6 +1416,85 @@ static RPCHelpMan createadvertisingrequest()
     };
 }
 
+static RPCHelpMan createadvertisingbid()
+{
+    return RPCHelpMan{"createadvertisingbid",
+        "Construct an unsigned bid for an authenticated publisher request. "
+        "Campaign terms must match the on-chain campaign commitment. Prices are per event.",
+        {
+            {"advertiser", RPCArg::Type::STR, RPCArg::Optional::NO, "Advertiser P2PKH address"},
+            {"request", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Signed advertising request payload"},
+            {"campaign", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Registered campaign identifier"},
+            {"creative", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Committed creative hash"},
+            {"price", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Bid price per event"},
+            {"max_impression", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum impression price, zero if disabled"},
+            {"max_click", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum click price, zero if disabled"},
+            {"max_conversion", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Committed maximum conversion price, zero if disabled"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned bid"},
+            {RPCResult::Type::STR_HEX, "opportunity", "Opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "digest", "Bid signing commitment"},
+            {RPCResult::Type::STR_HEX, "terms", "Campaign terms commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pk = std::get_if<PKHash>(&dest);
+            if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected advertiser P2PKH address");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AD_PEER_REQUEST_LIMIT || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid request payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid request payload hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto signed_request = adscoin::DecodeAdPeerRequest(input);
+            if (!signed_request) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed advertising request");
+            adscoin::AdPeerBid message;
+            message.request = *signed_request;
+            const auto& r = message.request.opportunity;
+            auto& b = message.bid;
+            auto& terms = message.terms;
+            const auto& params = Params().GetConsensus();
+            b.request = r.Commitment(params.hashGenesisBlock);
+            b.campaign_id = ParseHashV(request.params[2], "campaign");
+            b.creative_hash = ParseHashV(request.params[3], "creative");
+            b.price = AmountFromValue(request.params[4]);
+            terms.creative_hash = b.creative_hash;
+            terms.publisher_id = r.publisher_id;
+            terms.placement_id = r.placement_id;
+            terms.max_impression = AmountFromValue(request.params[5]);
+            terms.max_click = AmountFromValue(request.params[6]);
+            terms.max_conversion = AmountFromValue(request.params[7]);
+            terms.event_mask = (terms.max_impression > 0 ? 1 : 0) |
+                (terms.max_click > 0 ? 2 : 0) | (terms.max_conversion > 0 ? 4 : 0);
+            auto& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || now <= 0 || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising inactive or chain not synchronized");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!policy || !evo || !evo->evodb)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy,
+                static_cast<uint64_t>(now));
+            if (!validator.Ready() || !validator.CanSign(message, ToKeyID(*pk)))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Bid not authorized by campaign, request or available budget");
+            DataStream output{};
+            output << message;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(output));
+            result.pushKV("opportunity", r.Id(params.hashGenesisBlock).GetHex());
+            result.pushKV("digest", b.Commitment(params.hashGenesisBlock).GetHex());
+            result.pushKV("terms", terms.Commitment(params.hashGenesisBlock).GetHex());
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
@@ -1423,6 +1502,7 @@ void RegisterNetRPCCommands(CRPCTable &t)
         {"network", &ping},
         {"network", &submitadvertising},
         {"network", &createadvertisingrequest},
+        {"network", &createadvertisingbid},
         {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
