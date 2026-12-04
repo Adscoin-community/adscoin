@@ -1040,7 +1040,7 @@ private:
         std::map<uint8_t, adscoin::AdQuorumSignature> votes;
     };
     std::map<uint256, DisputeVotes> m_ad_dispute_votes GUARDED_BY(g_msgproc_mutex);
-    bool AdmitDisputeVote(const adscoin::AdDisputeVote& message, const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    bool AdmitDisputeVote(const adscoin::AdDisputeVote& message, const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy, std::vector<adscoin::AdEquivocationProof>* conflicts = nullptr) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADViewPool m_ad_poad_view GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADPreparePool m_ad_poad_prepare GUARDED_BY(g_msgproc_mutex);
@@ -8257,7 +8257,8 @@ std::optional<std::vector<std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisin
 }
 
 bool PeerManagerImpl::AdmitDisputeVote(const adscoin::AdDisputeVote& message,
-    const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy)
+    const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy,
+    std::vector<adscoin::AdEquivocationProof>* conflicts)
 {
     const auto& params = m_chainparams.GetConsensus();
     if (!message.ValidShape()) return false;
@@ -8287,6 +8288,26 @@ bool PeerManagerImpl::AdmitDisputeVote(const adscoin::AdDisputeVote& message,
     for (auto it = m_ad_dispute_votes.begin(); it != m_ad_dispute_votes.end();) {
         if (it->second.deadline < height) it = m_ad_dispute_votes.erase(it);
         else ++it;
+    }
+    // Only compare authenticated signatures for the same dispute and opening
+    // block. Reconstructed membership makes the index identify the same slot.
+    if (conflicts) {
+        for (const auto& [other, entry] : m_ad_dispute_votes) {
+            if (other == commitment || entry.award != message.award ||
+                entry.anchor != quorum->anchor) continue;
+            const auto previous = entry.votes.find(message.vote.member_index);
+            if (previous == entry.votes.end()) continue;
+            adscoin::AdEquivocationProof proof;
+            proof.slot = slot;
+            proof.context = {2, message.award, 0, 0};
+            proof.first = {other, previous->second.signature};
+            proof.second = {commitment, message.vote.signature};
+            if (proof.second.commitment < proof.first.commitment)
+                std::swap(proof.first, proof.second);
+            if (proof.ValidShape()) conflicts->push_back(proof);
+            // One authenticated pair suffices for this verifier slot.
+            break;
+        }
     }
     auto it = m_ad_dispute_votes.find(commitment);
     if (it != m_ad_dispute_votes.end() && it->second.anchor != quorum->anchor) {
@@ -8394,9 +8415,18 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 if (vRecv.size() != adscoin::AdDisputeVote::WIRE_SIZE) return false;
                 adscoin::AdDisputeVote message;
                 vRecv >> message;
-                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy) ||
-                    !AdmitDisputeVote(message, *tip, *evo->evodb, *policy)) return false;
-                accepted_dispute = message;
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                std::vector<adscoin::AdEquivocationProof> conflicts;
+                const bool admitted = AdmitDisputeVote(message, *tip, *evo->evodb, *policy, &conflicts);
+                if (!conflicts.empty()) {
+                    adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                    if (state.IsAtTip(tip->GetBlockHash())) {
+                        auto candidate = state.Begin(*tip);
+                        for (const auto& proof : conflicts) (void)admit_evidence(*candidate, proof);
+                    }
+                }
+                if (admitted) accepted_dispute = message;
+                else if (accepted_evidence.empty()) return false;
             } else if (msg_type == NetMsgType::ADEQUIVOCATION) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto proof = adscoin::DecodeAdPeerPayload<adscoin::AdEquivocationProof>(
