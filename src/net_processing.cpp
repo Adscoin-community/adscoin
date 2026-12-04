@@ -7,6 +7,7 @@
 
 #include <addrman.h>
 #include <adscoin/ad_peer_cache.h>
+#include <adscoin/ad_peer_store.h>
 #include <adscoin/ad_peer_validation.h>
 #include <banman.h>
 #include <blockencodings.h>
@@ -408,6 +409,8 @@ struct Peer {
     bool m_getaddr_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     /** Whether this peer has already requested sporks. */
     bool m_getsporks_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
+    bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
+    uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
     /** Hashes of active sporks sent in the last getsporks response. */
     std::vector<uint256> m_getsporks_last_response GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Number of addresses that can be processed from this peer. Start at 1 to
@@ -883,6 +886,7 @@ private:
 
     const Options m_opts;
     adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -4313,6 +4317,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         pfrom.fSuccessfullyConnected = true;
+        if (!RejectIncomingTxs(pfrom) && !pfrom.IsBlockOnlyConn() &&
+            !pfrom.IsFeelerConn() && !pfrom.IsAddrFetchConn() && !m_opts.ignore_incoming_txs) {
+            MakeAndPushMessage(pfrom, NetMsgType::ADHELLO, adscoin::AD_PEER_PROTOCOL_VERSION);
+            peer->m_ad_hello_sent = true;
+        }
         return;
     }
 
@@ -4441,18 +4450,34 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    if (msg_type == NetMsgType::ADHELLO) {
+        if (!peer->m_ad_hello_sent || peer->m_ad_protocol ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            m_opts.ignore_incoming_txs || vRecv.size() != sizeof(uint16_t)) return;
+        uint16_t version{0};
+        vRecv >> version;
+        if (version == adscoin::AD_PEER_PROTOCOL_VERSION) peer->m_ad_protocol = version;
+        return;
+    }
+
     if (msg_type == NetMsgType::ADREQUEST || msg_type == NetMsgType::ADBID ||
         msg_type == NetMsgType::ADAWARD) {
         // The advertising transport is inactive until chain policy is enabled.
         // Charge before decoding or doing expensive signature/DB work.
-        if (pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
             m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
             !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        const size_t wire_bytes = vRecv.size();
         const auto now = GetTime<std::chrono::milliseconds>().count();
         if (now <= 0) return;
         const auto& params = m_chainparams.GetConsensus();
+        std::optional<adscoin::AdPeerMessage> accepted;
+        {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
+        m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
         auto* evo = m_chainman.ActiveEvoIfLoaded();
@@ -4466,6 +4491,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
                 if (m_ad_peer_cache.Seen(key) || !validator.Verify(*message)) return;
                 if (!m_ad_peer_cache.Remember(key)) return;
+                if (!m_ad_peer_store.Insert(key, *message, wire_bytes, static_cast<uint64_t>(now))) return;
+                accepted.emplace(*message);
                 LogPrint(BCLog::NET, "authenticated advertising message %s peer=%d\n",
                          msg_type, pfrom.GetId());
             };
@@ -4476,6 +4503,22 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // Local database failures must not count against the remote peer.
             LogPrintf("Advertising peer validation unavailable: %s\n", e.what());
         }
+        } // Release cs_main before acquiring the connection-manager lock.
+        if (!accepted) return;
+        size_t forwarded{0};
+        m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (forwarded >= 8 || target->GetId() == pfrom.GetId() ||
+                !target->fSuccessfullyConnected || target->fDisconnect || target->fPauseSend ||
+                target->IsBlockOnlyConn() || target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                RejectIncomingTxs(*target)) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !m_ad_peer_cache.AdmitOutbound(wire_bytes)) return;
+            std::visit([&](const auto& payload) {
+                MakeAndPushMessage(*target, msg_type, payload);
+            }, *accepted);
+            ++forwarded;
+        });
         return;
     }
 
