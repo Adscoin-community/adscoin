@@ -615,6 +615,97 @@ struct AdvertisingSettlementWorker {
 };
 } // namespace
 
+RPCHelpMan getadvertisingpenaltystatus()
+{
+    return RPCHelpMan{"getadvertisingpenaltystatus",
+        "Read the durable automatic penalty budget and last reconciled execution history without spending funds.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive verifier node ID cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum records (1-256)"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "configured", "Wallet configured for automatic penalties"},
+            {RPCResult::Type::BOOL, "budget_initialized", "Budget ledger exists"},
+            {RPCResult::Type::AMOUNT, "reserved", "Lifetime reserved miner fees"},
+            {RPCResult::Type::AMOUNT, "budget", "Configured lifetime limit"},
+            {RPCResult::Type::AMOUNT, "remaining", "Remaining reservation allowance"},
+            {RPCResult::Type::NUM, "history_count", "Saved history records"},
+            {RPCResult::Type::ARR, "history", "", {
+                {RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::STR_HEX, "node", "Verifier node ID"},
+                    {RPCResult::Type::STR_HEX, "evidence", "Evidence ID"},
+                    {RPCResult::Type::STR_HEX, "txid", "Last known penalty transaction"},
+                    {RPCResult::Type::NUM, "confirmed_height", "Last reconciled confirmation height"},
+                    {RPCResult::Type::NUM, "failures", "Retry failure count"},
+                    {RPCResult::Type::NUM, "delay", "Last saved retry delay in seconds"},
+                    {RPCResult::Type::NUM, "last_height", "Last attempt height"},
+                    {RPCResult::Type::BOOL, "in_mempool", "Known transaction in mempool"},
+                }},
+            }},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingpenaltystatus", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto& context = EnsureWalletContext(request.context);
+            if (!context.args) throw JSONRPCError(RPC_MISC_ERROR, "Wallet arguments unavailable");
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const int limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256) throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto cap = ParseMoney(context.args->GetArg("-adpenaltymaxfee", ""));
+            const auto configured_budget = ParseMoney(context.args->GetArg("-adpenaltybudget", ""));
+            const bool configured = context.args->IsArgSet("-adpenaltywallet") &&
+                context.args->GetArg("-adpenaltywallet", "") == wallet->GetName() &&
+                cap && MoneyRange(*cap) && *cap > 0 &&
+                configured_budget && MoneyRange(*configured_budget) && *configured_budget > 0;
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            int64_t total{0};
+            bool initialized;
+            WalletBatch::AdPenaltyHistory saved;
+            {
+                LOCK(wallet->cs_wallet);
+                WalletBatch batch(wallet->GetDatabase());
+                initialized = batch.HasAdPenaltyBudget(genesis);
+                if (initialized && (!batch.ReadAdPenaltyBudget(genesis, total) || !MoneyRange(total)))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Unreadable penalty budget");
+                if (!batch.ReadAdPenaltyHistory(genesis, saved))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Unreadable penalty history");
+            }
+            const CAmount budget = configured ? *configured_budget : 0;
+            std::sort(saved.records.begin(), saved.records.end(),
+                [](const auto& a, const auto& b) { return a.node < b.node; });
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("configured", configured);
+            result.pushKV("budget_initialized", initialized);
+            result.pushKV("reserved", ValueFromAmount(total));
+            result.pushKV("budget", ValueFromAmount(budget));
+            result.pushKV("remaining", ValueFromAmount(initialized ? std::max<CAmount>(0, budget - total) : 0));
+            result.pushKV("history_count", static_cast<int>(saved.records.size()));
+            UniValue history{UniValue::VARR};
+            int count{0};
+            for (const auto& record : saved.records) {
+                if (after && !(*after < record.node)) continue;
+                if (count++ >= limit) break;
+                UniValue row{UniValue::VOBJ};
+                row.pushKV("node", record.node.GetHex());
+                row.pushKV("evidence", record.evidence.GetHex());
+                row.pushKV("txid", record.txid.GetHex());
+                row.pushKV("confirmed_height", static_cast<int64_t>(record.confirmed_height));
+                row.pushKV("failures", static_cast<int>(record.failures));
+                row.pushKV("delay", static_cast<int>(record.delay));
+                row.pushKV("last_height", static_cast<int64_t>(record.last_height));
+                const auto* node = context.node_context;
+                row.pushKV("in_mempool", node && node->mempool && !record.txid.IsNull() &&
+                    bool(node->mempool->get(record.txid)));
+                history.push_back(row);
+            }
+            result.pushKV("history", history);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan getadvertisingsettlementstatus()
 {
     return RPCHelpMan{"getadvertisingsettlementstatus",
