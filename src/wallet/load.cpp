@@ -510,7 +510,9 @@ struct AdvertisingSettlementWorker {
             }
         }
         for (auto it = retry.begin(); it != retry.end();) {
-            if (it->second.claim.IsNull() && std::find(ids->begin(), ids->end(), it->first) == ids->end()) {
+            if (it->second.claim.IsNull() && it->second.payload.empty() &&
+                (it->second.txid.IsNull() || !node->mempool->get(it->second.txid)) &&
+                std::find(ids->begin(), ids->end(), it->first) == ids->end()) {
                 it = retry.erase(it);
                 dirty = true;
             } else ++it;
@@ -524,8 +526,39 @@ struct AdvertisingSettlementWorker {
                 dirty = true;
             }
         }
-        // Only evict deeply confirmed metadata, and only under capacity pressure.
-        // Never drop an unresolved entry to make room for new work.
+        // A certificate anchored outside the consensus history window cannot
+        // settle on the current chain. Retain it until the anchor is beyond
+        // that window, and never discard a transaction still in the mempool.
+        // The independent lifetime fee ledger is not reduced by compaction.
+        if (compact_before != 0) {
+            for (auto it = retry.begin(); it != retry.end();) {
+                const auto& state = it->second;
+                if (state.confirmed_height || state.payload.empty() ||
+                    (!state.txid.IsNull() && node->mempool->get(state.txid))) {
+                    ++it;
+                    continue;
+                }
+                bool expired{false};
+                try {
+                    DataStream stream{Span<const uint8_t>{state.payload}};
+                    adscoin::AdSettlement settlement;
+                    stream >> settlement;
+                    expired = stream.empty() && settlement.ValidShape() &&
+                        settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) == it->first &&
+                        settlement.batch.anchor_height < compact_before;
+                } catch (const std::exception&) {
+                    // An unreadable record is not evidence of expiry.
+                }
+                if (expired) {
+                    it = retry.erase(it);
+                    dirty = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Only evict deeply confirmed metadata under capacity pressure.
+        // Unresolved certificates within the history window remain retained.
         if (retry.size() >= MAX_HISTORY) {
             std::vector<std::pair<uint32_t, uint256>> old;
             for (const auto& [commitment, state] : retry) {
