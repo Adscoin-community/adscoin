@@ -1094,6 +1094,76 @@ RPCHelpMan retireadvertisingnode()
     };
 }
 
+RPCHelpMan refundadvertisingcampaign()
+{
+    return RPCHelpMan{"refundadvertisingcampaign",
+        "Return the remaining expired campaign escrow to its registered advertiser, less the explicitly specified fee. Does not broadcast.",
+        {
+            {"campaign", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Campaign identifier"},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Transaction fee deducted from remaining escrow"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Authorized refund transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::AMOUNT, "refund", "Amount returned to advertiser"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto id = ParseHashV(request.params[0], "campaign");
+            const auto fee = AmountFromValue(request.params[1]);
+            auto& chainman = *node->chainman;
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const adscoin::AdCampaignDb db(*evo->evodb, params.hashGenesisBlock);
+            if (!db.IsAtTip(tip->GetBlockHash())) throw JSONRPCError(RPC_MISC_ERROR, "Campaign database unavailable");
+            const auto state = db.Read(id);
+            if (!state || !state->ValidShape() || !state->IsOpen() ||
+                int64_t{tip->nHeight} + 1 < state->campaign.expiry_height ||
+                fee <= 0 || fee >= state->remaining)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Campaign not refundable or invalid fee");
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_REFUND;
+            tx.vin.emplace_back(state->escrow);
+            const CKeyID owner{state->campaign.advertiser_key};
+            const CAmount returned = state->remaining - fee;
+            tx.vout.emplace_back(returned, GetScriptForDestination(PKHash(owner)));
+            adscoin::AdRefund p;
+            p.campaign_id = id;
+            SetAdWalletPayload(tx, p);
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            if (IsDust(tx.vout.front(), wallet->chain().relayDustFee()) ||
+                fee < GetRequiredFee(*wallet, GetSerializeSize(CTransaction{tx})))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Refund output is dust or fee is too low");
+            if (!SignAdWalletAuthorization(*wallet, adscoin::AdRefundSigningHash(params.hashGenesisBlock,
+                    CTransaction{tx}, p), owner, p.signature))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Advertiser authorization failed");
+            SetAdWalletPayload(tx, p);
+            const CTransaction signed_tx{tx};
+            adscoin::AdPendingView pending(*evo->evodb, params, *tip, chainman.ActiveChainstate().CoinsTip());
+            if (!pending.Ready() || !pending.Apply(signed_tx))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Refund rejected by confirmed advertising state");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("hex", EncodeHexTx(signed_tx));
+            result.pushKV("txid", signed_tx.GetHash().GetHex());
+            result.pushKV("fee", ValueFromAmount(fee));
+            result.pushKV("refund", ValueFromAmount(returned));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan fundrawtransaction()
 {
     return RPCHelpMan{"fundrawtransaction",
