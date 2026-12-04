@@ -585,7 +585,22 @@ struct CNodeState {
 };
 
 namespace {
-std::optional<adscoin::AdPoADSigningPool::Snapshot> ReadPoADSnapshot();
+struct PoADSnapshot {
+    adscoin::AdPoADSigningPool::Snapshot signing;
+    std::vector<adscoin::AdPoADProposal> proposals;
+    std::vector<adscoin::AdDeliveryEvent> receipts;
+
+    // Version 1 is the original signing-only snapshot. Version 2 appends
+    // bounded proposal and receipt vectors after the original wire fields.
+    SERIALIZE_METHODS(PoADSnapshot, obj) {
+        READWRITE(obj.signing);
+        if (obj.signing.version == 2) {
+            READWRITE(LIMITED_VECTOR(obj.proposals, 256),
+                      LIMITED_VECTOR(obj.receipts, 4096));
+        }
+    }
+};
+std::optional<PoADSnapshot> ReadPoADSnapshot();
 }
 
 class PeerManagerImpl final : public PeerManager
@@ -909,7 +924,7 @@ private:
     std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
-    std::optional<adscoin::AdPoADSigningPool::Snapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
+    std::optional<PoADSnapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
     void FlushAdvertisingPoAD(bool final_save) EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool m_ad_poad_dirty GUARDED_BY(g_msgproc_mutex){false};
     std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
@@ -6497,7 +6512,6 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(cons
 }
 
 namespace {
-using PoADSnapshot = adscoin::AdPoADSigningPool::Snapshot;
 
 std::optional<PoADSnapshot> ReadPoADSnapshot()
 {
@@ -6508,6 +6522,8 @@ std::optional<PoADSnapshot> ReadPoADSnapshot()
         HashVerifier verifier{file};
         PoADSnapshot saved;
         verifier >> saved;
+        if (saved.signing.version != 1 && saved.signing.version != 2)
+            throw std::runtime_error{"Unsupported PoAD snapshot version"};
         uint256 checksum;
         file >> checksum;
         if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
@@ -6557,7 +6573,13 @@ void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
         // Do not replace a persisted snapshot before successful chain validation.
         if (!m_ad_poad_loaded || !m_ad_poad_dirty ||
             m_ad_poad_signing.IsAtTip(uint256{})) return;
-        saved = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
+        saved.emplace();
+        saved->signing = m_ad_poad_signing.Save(m_chainparams.GetConsensus().hashGenesisBlock);
+        saved->signing.version = 2;
+        for (const auto& [id, proposal] : m_ad_poad_proposals)
+            saved->proposals.push_back(proposal);
+        for (const auto& [id, receipt] : m_ad_receipts)
+            saved->receipts.push_back(receipt);
         m_ad_poad_dirty = false;
     }
     // Disk I/O must not hold either the message-processing or chain lock.
@@ -6590,9 +6612,31 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
             return validated->quorum;
         };
     if (!m_ad_poad_loaded) {
-        if (m_ad_poad_restore && m_ad_poad_signing.Restore(
-                genesis, tip.GetBlockHash(), *m_ad_poad_restore, validate)) {
-            m_ad_poad_dirty = true;
+        if (m_ad_poad_restore && m_ad_poad_restore->signing.genesis == genesis) {
+            auto& saved = *m_ad_poad_restore;
+            saved.signing.version = 1;
+            if (m_ad_poad_signing.Restore(genesis, tip.GetBlockHash(), saved.signing, validate)) {
+                for (const auto& proposal : saved.proposals) {
+                    const auto id = proposal.batch.Commitment(genesis);
+                    if (proposal.ValidShape() && !m_ad_poad_signing.Complete(genesis, id) &&
+                        validate(proposal.batch, proposal.events))
+                        m_ad_poad_proposals.try_emplace(id, proposal);
+                }
+                for (const auto& batch : saved.signing.batches) {
+                    if (m_ad_poad_proposals.size() >= 256) break;
+                    const auto id = batch.batch.Commitment(genesis);
+                    if (!m_ad_poad_signing.Batch(id) || m_ad_poad_signing.Complete(genesis, id)) continue;
+                    adscoin::AdPoADProposal proposal;
+                    proposal.batch = batch.batch;
+                    proposal.events = batch.events;
+                    m_ad_poad_proposals.try_emplace(id, std::move(proposal));
+                }
+                for (const auto& receipt : saved.receipts) {
+                    if (BuildValidatedAdPoADProposal(genesis, *candidate, policy, {receipt}))
+                        m_ad_receipts.try_emplace(receipt.ClaimKey(genesis), receipt);
+                }
+                m_ad_poad_dirty = true;
+            }
         }
         m_ad_poad_restore.reset();
         m_ad_poad_loaded = true;
@@ -6730,7 +6774,9 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 auto candidate = state.Begin(*tip);
                 if (!adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
                         *candidate, *policy, {*event})) return false;
-                m_ad_receipts.emplace(claim, *event);
+                if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+                if (!m_ad_receipts.emplace(claim, *event).second) return false;
+                m_ad_poad_dirty = true;
                 return true;
             } else if (msg_type == NetMsgType::ADPOADPROP) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
@@ -6746,6 +6792,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 if (!adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, *proposal))
                     return false;
                 m_ad_poad_proposals.emplace(id, *proposal);
+                m_ad_poad_dirty = true;
                 accepted_proposal = *proposal;
             } else if (msg_type == NetMsgType::ADPOADCERT) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
@@ -6963,7 +7010,7 @@ void PeerManagerImpl::TickAdvertising()
                 for (auto it = m_ad_receipts.begin(); it != m_ad_receipts.end();) {
                     const auto single = adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
                         *candidate, *policy, {it->second});
-                    if (!single) { it = m_ad_receipts.erase(it); continue; }
+                    if (!single) { it = m_ad_receipts.erase(it); m_ad_poad_dirty = true; continue; }
                     const auto& batch = single->batch;
                     auto& events = groups[batch.campaign_id];
                     auto anchor = anchors.try_emplace(batch.campaign_id, batch.anchor).first;
@@ -6981,6 +7028,7 @@ void PeerManagerImpl::TickAdvertising()
                     const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
                     if (m_ad_poad_signing.Complete(params.hashGenesisBlock, id)) continue;
                     m_ad_poad_proposals.emplace(id, std::move(*proposal));
+                    m_ad_poad_dirty = true;
                 }
             }
         }
