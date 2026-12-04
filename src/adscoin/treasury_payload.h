@@ -56,6 +56,8 @@ inline std::optional<TreasuryConflictKey> GetTreasuryConflictKey(
         return TreasuryConflictKey{p->Id(genesis), uint256{}};
     if (const auto v = DecodeTreasuryVote(tx))
         return TreasuryConflictKey{v->proposal_id, v->voter_protx_hash};
+    if (const auto a = DecodeTreasuryAuthorization(tx))
+        return TreasuryConflictKey{a->proposal_id, uint256{}};
     return std::nullopt;
 }
 }
