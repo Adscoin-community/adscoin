@@ -407,13 +407,22 @@ static UniValue PublisherConfirmedAwardState(CEvoDB& db, const uint256& genesis,
     adscoin::AdAwardDb awards(db, genesis);
     adscoin::AdReservationDb reservations(db, genesis);
     adscoin::AdDisputeDb disputes(db, genesis);
+    adscoin::AdDelegationDb delegations(db, genesis);
     const auto block = tip.GetBlockHash();
-    if (!awards.IsAtTip(block) || !reservations.IsAtTip(block) || !disputes.IsAtTip(block))
+    if (!awards.IsAtTip(block) || !reservations.IsAtTip(block) || !disputes.IsAtTip(block) || !delegations.IsAtTip(block))
         throw JSONRPCError(RPC_MISC_ERROR, "Advertising award state unavailable");
     const auto record = awards.ReadOpportunity(opportunity);
     if (!record) return UniValue::VNULL;
     const auto& award = record->award;
     const auto id = award.Id(genesis);
+    const auto delegation = delegations.Read(id);
+    if (delegation && delegation->certificate.award_commitment != award.Commitment(genesis))
+        throw JSONRPCError(RPC_MISC_ERROR, "Confirmed delegation inconsistent");
+    const bool replaced = delegation && now >= delegation->certificate.starts_ms;
+    const auto& effective_delivery = replaced ? delegation->certificate.replacement : award.delivery_id;
+    const auto& effective_key = replaced ? delegation->certificate.replacement_key : award.delivery_key;
+    const auto effective_end = replaced ? delegation->certificate.ends_ms :
+        delegation ? std::min(award.latest_ms, delegation->certificate.starts_ms) : award.latest_ms;
     const auto reservation = reservations.ReadRecord(block, id);
     const auto dispute = disputes.ReadRecord(block, id);
     if (!reservation || reservation->campaign != award.campaign_id ||
@@ -430,12 +439,19 @@ static UniValue PublisherConfirmedAwardState(CEvoDB& db, const uint256& genesis,
     const char* status = reservation->consumed ? "consumed" :
         reservation->released ? "released" :
         dispute && dispute->Pending() ? "disputed" :
-        now > award.latest_ms ? "delivery_window_ended" : "reserved";
+        now > (replaced ? effective_end : award.latest_ms) ? "delivery_window_ended" : "reserved";
     UniValue result{UniValue::VOBJ};
     result.pushKV("award", id.GetHex());
     result.pushKV("campaign", award.campaign_id.GetHex());
     result.pushKV("exchange", award.exchange_id.GetHex());
-    result.pushKV("delivery", award.delivery_id.GetHex());
+    result.pushKV("delivery", effective_delivery.GetHex());
+    result.pushKV("delivery_key", HexStr(effective_key));
+    result.pushKV("original_delivery", award.delivery_id.GetHex());
+    result.pushKV("delegated", replaced);
+    result.pushKV("delegation_confirmed", delegation.has_value());
+    result.pushKV("replacement_delivery", delegation ? delegation->certificate.replacement.GetHex() : "");
+    result.pushKV("delegation_starts_ms", delegation ? static_cast<int64_t>(delegation->certificate.starts_ms) : int64_t{0});
+    result.pushKV("effective_delivery_end_ms", static_cast<int64_t>(effective_end));
     result.pushKV("recorded_height", static_cast<int64_t>(record->recorded_height));
     result.pushKV("expires_height", static_cast<int64_t>(reservation->expires_height));
     result.pushKV("outstanding", ValueFromAmount(reservation->Outstanding()));
@@ -469,7 +485,14 @@ RPCHelpMan getadvertisingrequest()
                 {RPCResult::Type::STR_HEX, "award", "Award ID"},
                 {RPCResult::Type::STR_HEX, "campaign", "Campaign ID"},
                 {RPCResult::Type::STR_HEX, "exchange", "Confirmed exchange"},
-                {RPCResult::Type::STR_HEX, "delivery", "Confirmed delivery"},
+                {RPCResult::Type::STR_HEX, "delivery", "Effective confirmed delivery"},
+                {RPCResult::Type::STR_HEX, "delivery_key", "Effective delivery public key"},
+                {RPCResult::Type::STR_HEX, "original_delivery", "Original award delivery"},
+                {RPCResult::Type::BOOL, "delegated", "Confirmed delegation has reached cutover"},
+                {RPCResult::Type::BOOL, "delegation_confirmed", "Delegation recorded on active chain"},
+                {RPCResult::Type::STR, "replacement_delivery", "Confirmed replacement or empty"},
+                {RPCResult::Type::NUM, "delegation_starts_ms", "Cutover time or zero"},
+                {RPCResult::Type::NUM, "effective_delivery_end_ms", "Current route deadline"},
                 {RPCResult::Type::NUM, "recorded_height", "Confirmation height"},
                 {RPCResult::Type::NUM, "expires_height", "Reservation expiry height"},
                 {RPCResult::Type::STR_AMOUNT, "outstanding", "Remaining reserved amount"},
@@ -555,7 +578,9 @@ RPCHelpMan getadvertisingrequest()
             result.pushKV("delivery_end_ms", static_cast<int64_t>(r.delivery_end_ms));
             result.pushKV("status", status);
             const auto exchange_health = PublisherAssignmentHealth(status, exchanges.count(r.exchange_id), observe, !exchanges.empty());
-            const auto delivery_health = PublisherAssignmentHealth(status, deliveries.count(r.delivery_id), observe, !deliveries.empty());
+            const auto effective_delivery = confirmed_award.isObject()
+                ? uint256S(confirmed_award["delivery"].get_str()) : r.delivery_id;
+            const auto delivery_health = PublisherAssignmentHealth(status, deliveries.count(effective_delivery), observe, !deliveries.empty());
             result.pushKV("exchange_health", exchange_health);
             result.pushKV("delivery_health", delivery_health);
             result.pushKV("reassignment_candidate", status == "recoverable" &&
