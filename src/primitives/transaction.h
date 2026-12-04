@@ -55,6 +55,7 @@ enum {
     TRANSACTION_ADSCOIN_AD_NODE_EXIT = 48,
     TRANSACTION_ADSCOIN_AD_NODE_SLASH = 49,
     TRANSACTION_ADSCOIN_AD_AWARD = 50,
+    TRANSACTION_ADSCOIN_AD_NODE_RETIRE = 51,
 };
 
 /** Size of the trailing payload fields holding the quorum signing info (requestedHeight,
