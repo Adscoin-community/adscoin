@@ -1265,6 +1265,7 @@ RPCHelpMan exitadvertisingnode();
 RPCHelpMan settleadvertising();
 RPCHelpMan slashadvertisingverifier();
 RPCHelpMan getadvertisingsettlementstatus();
+RPCHelpMan getadvertisingpenaltystatus();
 RPCHelpMan refundadvertisingcampaign();
 RPCHelpMan send();
 RPCHelpMan sendall();
@@ -1300,6 +1301,7 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &settleadvertising},
         {"wallet", &slashadvertisingverifier},
         {"wallet", &getadvertisingsettlementstatus},
+        {"wallet", &getadvertisingpenaltystatus},
         {"wallet", &refundadvertisingcampaign},
         {"wallet", &abandontransaction},
         {"wallet", &abortrescan},
