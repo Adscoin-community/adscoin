@@ -163,6 +163,7 @@ RPCHelpMan requestadvertising()
                 add_key(request.params[5].get_str());
                 r.delivery_key = keys.front();
             }
+            const auto active_delivery = auto_delivery ? node->peerman->ActiveAdvertisingDeliveryNodes() : std::set<uint256>{};
             const auto event = request.params[6].getInt<int>();
             if (event < 1 || event > 3) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid event type");
             r.event_type = static_cast<uint8_t>(event);
@@ -202,7 +203,7 @@ RPCHelpMan requestadvertising()
                 r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
                 r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
                 const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, r.opens_ms);
-                if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys))
+                if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys, active_delivery))
                     throw JSONRPCError(RPC_MISC_ERROR, "No eligible assignment with known delivery public key");
                 if (!validator.Ready() || !validator.CanSign(message, key))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Placement or delivery assignment rejected");

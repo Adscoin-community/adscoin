@@ -9,6 +9,7 @@
 #include <adscoin/ad_peer_cache.h>
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_delivery_signer.h>
+#include <adscoin/ad_delivery_heartbeat.h>
 #include <adscoin/ad_bid_book.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_poad_proposal.h>
@@ -678,6 +679,7 @@ public:
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
     void RefreshLocalAdvertisingDeliveryKey() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::set<uint256> ActiveAdvertisingDeliveryNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
     void PrefetchAdvertisingCreatives() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -962,6 +964,9 @@ private:
     std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdDeliveryKey> m_ad_delivery_keys GUARDED_BY(g_msgproc_mutex);
     uint256 m_ad_delivery_keys_tip GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdDeliveryHeartbeat> m_ad_delivery_beats GUARDED_BY(g_msgproc_mutex);
+    bool AcceptDeliveryHeartbeat(const adscoin::AdDeliveryHeartbeat& beat, uint64_t now)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool RefreshAdvertisingDeliveryKeys() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertisingDeliveryKey(const uint256& id, const adscoin::AdDeliveryKey& key)
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
@@ -4615,6 +4620,39 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    if (msg_type == NetMsgType::ADDELIVERYBEAT) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() ||
+            vRecv.size() != adscoin::AdDeliveryHeartbeat::WIRE_SIZE ||
+            !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size())) return;
+        adscoin::AdDeliveryHeartbeat beat;
+        vRecv >> beat;
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (wall <= 0 || !beat.Fresh(static_cast<uint64_t>(wall))) return;
+        bool accepted{false};
+        {
+            LOCK(cs_main);
+            try { accepted = AcceptDeliveryHeartbeat(beat, static_cast<uint64_t>(wall)); }
+            catch (const std::exception&) {}
+        }
+        if (accepted) {
+            size_t sent{0};
+            m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+                if (sent >= 8 || target->GetId() == pfrom.GetId() || !target->fSuccessfullyConnected ||
+                    target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                    target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+                const auto remote = GetPeerRef(target->GetId());
+                if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                    !m_ad_peer_cache.AdmitOutbound(adscoin::AdDeliveryHeartbeat::WIRE_SIZE)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADDELIVERYBEAT, beat);
+                ++sent;
+            });
+        }
+        return;
+    }
+
     if (msg_type == NetMsgType::ADDELIVERYKEY) {
         if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
             pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
@@ -6711,6 +6749,12 @@ bool PeerManagerImpl::RefreshAdvertisingDeliveryKeys()
     if (!tip || !evo || !evo->evodb || !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return false;
     adscoin::AdNodeDb nodes(*evo->evodb, params.hashGenesisBlock);
     if (!nodes.IsAtTip(tip->GetBlockHash())) return false;
+    const auto wall = GetTime<std::chrono::milliseconds>().count();
+    for (auto it = m_ad_delivery_beats.begin(); it != m_ad_delivery_beats.end();) {
+        if (wall <= 0 || !it->second.Fresh(static_cast<uint64_t>(wall)))
+            it = m_ad_delivery_beats.erase(it);
+        else ++it;
+    }
     if (m_ad_delivery_keys_tip == tip->GetBlockHash()) return true;
     for (auto it = m_ad_delivery_keys.begin(); it != m_ad_delivery_keys.end();) {
         const auto state = nodes.Read(it->first);
@@ -6718,6 +6762,14 @@ bool PeerManagerImpl::RefreshAdvertisingDeliveryKeys()
             state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
             state->current_service_hash != adscoin::AdDeliveryKeyCommitment(it->second))
             it = m_ad_delivery_keys.erase(it);
+        else ++it;
+    }
+    for (auto it = m_ad_delivery_beats.begin(); it != m_ad_delivery_beats.end();) {
+        const auto state = nodes.Read(it->first);
+        if (!state || !state->IsActive() ||
+            state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+            state->current_service_hash != adscoin::AdDeliveryKeyCommitment(it->second.key))
+            it = m_ad_delivery_beats.erase(it);
         else ++it;
     }
     m_ad_delivery_keys_tip = tip->GetBlockHash();
@@ -6740,6 +6792,38 @@ bool PeerManagerImpl::AcceptAdvertisingDeliveryKey(const uint256& id, const adsc
     return true;
 }
 
+bool PeerManagerImpl::AcceptDeliveryHeartbeat(const adscoin::AdDeliveryHeartbeat& beat, uint64_t now)
+{
+    if (!beat.Fresh(now) || !RefreshAdvertisingDeliveryKeys()) return false;
+    const auto old = m_ad_delivery_beats.find(beat.node);
+    if (old != m_ad_delivery_beats.end() &&
+        (beat.timestamp_ms <= old->second.timestamp_ms ||
+         beat.timestamp_ms - old->second.timestamp_ms < 8000)) return false;
+    if (old == m_ad_delivery_beats.end() && m_ad_delivery_beats.size() >= 256) return false;
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+    const auto state = nodes.Read(beat.node);
+    if (!state || !state->IsActive() ||
+        state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+        state->current_service_hash != adscoin::AdDeliveryKeyCommitment(beat.key) ||
+        !beat.Verify(genesis, now)) return false;
+    m_ad_delivery_beats.insert_or_assign(beat.node, beat);
+    return true;
+}
+
+std::set<uint256> PeerManagerImpl::ActiveAdvertisingDeliveryNodes()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::set<uint256> result;
+    try {
+        if (RefreshAdvertisingDeliveryKeys())
+            for (const auto& [id, beat] : m_ad_delivery_beats) result.insert(id);
+    } catch (const std::exception&) { result.clear(); }
+    return result;
+}
+
 std::vector<std::array<uint8_t, 32>> PeerManagerImpl::AdvertisingDeliveryKeys()
 {
     LOCK(g_msgproc_mutex);
@@ -6747,7 +6831,11 @@ std::vector<std::array<uint8_t, 32>> PeerManagerImpl::AdvertisingDeliveryKeys()
     std::vector<std::array<uint8_t, 32>> keys;
     try {
         if (!RefreshAdvertisingDeliveryKeys()) return keys;
-        for (const auto& [id, key] : m_ad_delivery_keys) keys.push_back(key);
+        for (const auto& [id, beat] : m_ad_delivery_beats) keys.push_back(beat.key);
+        for (const auto& [id, key] : m_ad_delivery_keys) {
+            if (keys.size() >= 256) break;
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+        }
     } catch (const std::exception&) { keys.clear(); }
     return keys;
 }
@@ -6761,9 +6849,26 @@ void PeerManagerImpl::RefreshLocalAdvertisingDeliveryKey()
     try {
         const auto key = adscoin::ReadDeliveryPublicKey(fs::u8path(path));
         if (!key) return;
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (wall <= 0) return;
+        adscoin::AdDeliveryHeartbeat beat{uint256S(id), *key, static_cast<uint64_t>(wall), {}};
+        const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+        if (!adscoin::SignDeliveryEvent(fs::u8path(path), *key, beat.Digest(genesis), beat.signature)) return;
         LOCK(g_msgproc_mutex);
-        LOCK(cs_main);
-        (void)AcceptAdvertisingDeliveryKey(uint256S(id), *key);
+        {
+            LOCK(cs_main);
+            (void)AcceptAdvertisingDeliveryKey(beat.node, beat.key);
+            if (!AcceptDeliveryHeartbeat(beat, static_cast<uint64_t>(wall))) return;
+        }
+        m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (!target->fSuccessfullyConnected || target->fDisconnect || target->fPauseSend ||
+                target->IsBlockOnlyConn() || target->IsFeelerConn() || target->IsAddrFetchConn() ||
+                RejectIncomingTxs(*target)) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !m_ad_peer_cache.AdmitOutbound(adscoin::AdDeliveryHeartbeat::WIRE_SIZE)) return;
+            MakeAndPushMessage(*target, NetMsgType::ADDELIVERYBEAT, beat);
+        });
     } catch (const std::exception&) {}
 }
 

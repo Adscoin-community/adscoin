@@ -303,6 +303,7 @@ inline constexpr const char* ADHELLO{"adhello"};
 inline constexpr const char* ADGETCREATIVE{"adgetcreativ"};
 inline constexpr const char* ADCREATIVE{"adcreative"};
 inline constexpr const char* ADDELIVERYKEY{"addelivkey"};
+inline constexpr const char* ADDELIVERYBEAT{"addelivbeat"};
 inline constexpr const char* ADREQUEST{"adrequest"};
 inline constexpr const char* ADBID{"adbid"};
 inline constexpr const char* ADAWARD{"adaward"};
@@ -398,6 +399,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADGETCREATIVE,
     NetMsgType::ADCREATIVE,
     NetMsgType::ADDELIVERYKEY,
+    NetMsgType::ADDELIVERYBEAT,
     NetMsgType::ADREQUEST,
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
