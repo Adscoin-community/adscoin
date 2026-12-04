@@ -58,11 +58,14 @@ public:
         LOCK(mutex);
         auto original = ReadFile(root / fs::u8path(hash.GetHex()), hash);
         if (original) return original;
+        auto evidence = ReadFile(root / fs::u8path("evidence-" + hash.GetHex()), hash);
+        if (evidence) return evidence;
         return ReadFile(root / fs::u8path("cache-" + hash.GetHex()), hash);
     }
     // Only invoke with a complete, authenticated active-award snapshot.
     // Keep recent downloads to cover pending requests and new awards.
     struct ReclaimCandidate { fs::path path; fs::file_time_type time; uint64_t size; };
+    static constexpr auto EVIDENCE_RETENTION = std::chrono::hours{24 * 30};
     [[nodiscard]] std::vector<ReclaimCandidate> PlanCacheReclaim(const std::set<uint256>& protected_hashes) {
         LOCK(mutex);
         std::error_code ec;
@@ -99,15 +102,44 @@ public:
     }
     // Caller serializes the active chain against the snapshot during deletion.
     // Recheck the file identity and age after the unlocked planning stage.
-    void ApplyCacheReclaim(const std::vector<ReclaimCandidate>& candidates) {
+    // Only locally published encrypted packets use this namespace. Ordinary
+    // original creatives (including explicitly public evidence) are untouched.
+    [[nodiscard]] std::vector<ReclaimCandidate> PlanEvidenceReclaim(const std::set<uint256>& protected_hashes) {
+        LOCK(mutex);
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(root, ec)) || ec) return {};
+        std::vector<ReclaimCandidate> candidates;
+        const auto cutoff = fs::file_time_type::clock::now() - EVIDENCE_RETENTION;
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto status = it->symlink_status(ec);
+            if (ec || !fs::is_regular_file(status)) return {};
+            const auto name = fs::path(it->path().filename()).utf8string();
+            if (name.size() != 73 || name.compare(0, 9, "evidence-") != 0 ||
+                !IsHexName(name, 9, 64) || protected_hashes.count(uint256S(name.substr(9)))) continue;
+            const auto modified = it->last_write_time(ec);
+            if (ec) return {};
+            const auto size = it->file_size(ec);
+            if (ec) return {};
+            if (modified <= cutoff) candidates.push_back({it->path(), modified, size});
+        }
+        if (ec) return {};
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.time < b.time; });
+        if (candidates.size() > 32) candidates.resize(32);
+        return candidates;
+    }
+
+    void ApplyCacheReclaim(const std::vector<ReclaimCandidate>& candidates,
+        const std::set<uint256>& protected_hashes = {}) {
         LOCK(mutex);
         std::error_code ec;
         if (!fs::is_directory(fs::symlink_status(root, ec)) || ec) return;
         for (const auto& candidate : candidates) {
             if (candidate.path.parent_path() != root) continue;
             const auto name = fs::path(candidate.path.filename()).utf8string();
-            if (name.size() != 70 || name.compare(0, 6, "cache-") != 0 ||
-                !IsHexName(name, 6, 64)) continue;
+            const bool cache = name.size() == 70 && name.compare(0, 6, "cache-") == 0 && IsHexName(name, 6, 64);
+            const bool evidence = name.size() == 73 && name.compare(0, 9, "evidence-") == 0 && IsHexName(name, 9, 64);
+            if ((!cache && !evidence) || protected_hashes.count(uint256S(name.substr(cache ? 6 : 9)))) continue;
+            if (evidence && candidate.time > fs::file_time_type::clock::now() - EVIDENCE_RETENTION) continue;
             const auto status = fs::symlink_status(candidate.path, ec);
             if (ec || !fs::is_regular_file(status)) { ec.clear(); continue; }
             const auto size = fs::file_size(candidate.path, ec);
@@ -209,8 +241,8 @@ public:
         const bool closed = std::fclose(file) == 0;
         if (!(written && closed && RenameOver(temp, path))) fs::remove(temp, ec);
     }
-    [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes, bool cache = false) {
-        if (hash.IsNull() || bytes.empty() || bytes.size() > MAX_BYTES || Digest(bytes) != hash)
+    [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes, bool cache = false, bool evidence = false) {
+        if ((cache && evidence) || hash.IsNull() || bytes.empty() || bytes.size() > MAX_BYTES || Digest(bytes) != hash)
             return false;
         LOCK(mutex);
         std::error_code ec;
@@ -219,7 +251,8 @@ public:
         if (ec || !fs::is_directory(fs::symlink_status(root, ec)) || ec) return false;
         const auto original = root / fs::u8path(hash.GetHex());
         const auto cached = root / fs::u8path("cache-" + hash.GetHex());
-        const auto& path = cache ? cached : original;
+        const auto published = root / fs::u8path("evidence-" + hash.GetHex());
+        const auto& path = cache ? cached : (evidence ? published : original);
         uint64_t used{0}, cache_used{0};
         std::vector<fs::path> abandoned;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -244,11 +277,15 @@ public:
         }
         // A valid original always satisfies a network cache request.
         if (ReadFile(original, hash)) return true;
+        if (ReadFile(published, hash)) {
+            if (cache || evidence) return true;
+            return RenameOver(published, original);
+        }
         if (ReadFile(cached, hash)) {
             if (cache) return true;
             // Promote verified network data to permanent local storage without
             // allocating another copy or charging the quota twice.
-            return RenameOver(cached, original);
+            return RenameOver(cached, path);
         }
         if (bytes.size() > MAX_STORE_BYTES - used ||
             (cache && (cache_used >= MAX_CACHE_BYTES || bytes.size() > MAX_CACHE_BYTES - cache_used)))

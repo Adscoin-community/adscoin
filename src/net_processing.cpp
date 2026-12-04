@@ -6954,15 +6954,40 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
     // deletion batch with chain activation so stale snapshots cannot evict.
     if (reclaim) {
         adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
-        const auto candidates = store.PlanCacheReclaim(*reclaim);
-        if (!candidates.empty()) {
-            LOCK(cs_main);
+        // Snapshot authenticated pending evidence after the award scan.
+        // Lock order is message processing -> chain -> storage.
+        const auto protect_evidence = [&](std::set<uint256>& hashes) {
             const auto* tip = m_chainman.ActiveChain().Tip();
-            if (tip && tip->GetBlockHash() == reclaim_tip)
-                store.ApplyCacheReclaim(candidates);
-            else
-                m_ad_creative_reclaim_next = now;
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (!tip || tip->GetBlockHash() != reclaim_tip || !evo || !evo->evodb) return false;
+            const auto policy = adscoin::BuildAdConsensusPolicy(m_chainparams.GetConsensus(), *tip);
+            if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
+            for (const auto& [id, notice] : m_ad_evidence_notices) {
+                hashes.insert(notice.content);
+                hashes.insert(notice.evidence);
+            }
+            // Also protect unfinished transfers from concurrent reclamation.
+            for (const auto& [hash, request] : m_ad_creative_requests) hashes.insert(hash);
+            return true;
+        };
+        bool ready{false};
+        {
+            LOCK(g_msgproc_mutex);
+            LOCK(cs_main);
+            ready = protect_evidence(*reclaim);
         }
+        if (ready) {
+            const auto candidates = store.PlanCacheReclaim(*reclaim);
+            const auto evidence = store.PlanEvidenceReclaim(*reclaim);
+            if (!candidates.empty() || !evidence.empty()) {
+                LOCK(g_msgproc_mutex);
+                LOCK(cs_main);
+                if (protect_evidence(*reclaim)) {
+                    store.ApplyCacheReclaim(candidates, *reclaim);
+                    store.ApplyCacheReclaim(evidence, *reclaim);
+                } else m_ad_creative_reclaim_next = now;
+            }
+        } else m_ad_creative_reclaim_next = now;
     }
     if (delivery.IsNull()) return;
     for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {

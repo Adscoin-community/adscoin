@@ -168,7 +168,7 @@ RPCHelpMan encryptadvertisingdisputeevidence()
             UniValue result{UniValue::VARR};
             for (const auto& [recipient, raw] : packets) {
                 const auto hash = adscoin::AdCreativeStore::Digest(raw);
-                if (!store.Put(hash, raw)) throw JSONRPCError(RPC_MISC_ERROR, "Encrypted evidence storage full");
+                if (!store.Put(hash, raw, /*cache=*/false, /*evidence=*/true)) throw JSONRPCError(RPC_MISC_ERROR, "Encrypted evidence storage full");
                 UniValue item{UniValue::VOBJ};
                 item.pushKV("node", recipient.GetHex());
                 item.pushKV("content", hash.GetHex());
