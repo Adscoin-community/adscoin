@@ -964,10 +964,17 @@ private:
     adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
     // At most 16 outstanding content requests globally, each to at most
     // four eligible peers. Responses are authorized by both hash and peer.
+    static constexpr uint32_t AD_CHUNK_BYTES = 64 * 1024;
     struct CreativeRequest {
         std::chrono::steady_clock::time_point deadline;
         std::set<NodeId> peers;
+        std::map<NodeId, uint32_t> chunk_requests{};
+        std::vector<uint8_t> assembled{};
+        uint32_t received{0};
+        uint32_t total{0};
+        std::chrono::steady_clock::time_point retry{};
     };
+    void PumpCreativeChunks() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdDeliveryKey> m_ad_delivery_keys GUARDED_BY(g_msgproc_mutex);
     uint256 m_ad_delivery_keys_tip GUARDED_BY(g_msgproc_mutex);
@@ -2389,6 +2396,7 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
     scheduler.scheduleEvery([this] { FlushAdvertisingPoAD(false); }, std::chrono::seconds{30});
     scheduler.scheduleEvery([this] { PrefetchAdvertisingCreatives(); }, std::chrono::seconds{2});
+    scheduler.scheduleEvery([this] { PumpCreativeChunks(); }, std::chrono::seconds{2});
     scheduler.scheduleEvery([this] { RefreshLocalAdvertisingDeliveryKey(); }, std::chrono::seconds{10});
     // Stale tip checking and peer eviction are on two different timers, but we
     // don't want them to get out of sync due to drift in the scheduler, so we
@@ -4699,6 +4707,55 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         uint8_t version{0};
         vRecv >> version;
         peer->m_ad_chunk_support = version == 1;
+        return;
+    }
+
+    if (msg_type == NetMsgType::ADCHUNK) {
+        if (!peer->m_ad_chunk_support ||
+            peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload() || vRecv.size() <= 40 ||
+            vRecv.size() > 40 + 5 + AD_CHUNK_BYTES) return;
+        const auto now = std::chrono::steady_clock::now();
+        PruneCreativeRequests(now);
+        uint256 hash;
+        uint32_t total{0}, offset{0};
+        vRecv >> hash >> total >> offset;
+        auto pending = m_ad_creative_requests.find(hash);
+        if (pending == m_ad_creative_requests.end()) return;
+        auto& request = pending->second;
+        const auto asked = request.chunk_requests.find(pfrom.GetId());
+        if (asked == request.chunk_requests.end() || asked->second != offset) return;
+        if (!total || total > adscoin::AdCreativeStore::MAX_BYTES ||
+            offset >= total || offset % AD_CHUNK_BYTES ||
+            (request.total && request.total != total)) return;
+        const auto count = ReadCompactSize(vRecv);
+        if (count != std::min<uint32_t>(AD_CHUNK_BYTES, total - offset) ||
+            count != vRecv.size()) return;
+        const uint32_t bit = uint32_t{1} << (offset / AD_CHUNK_BYTES);
+        if (request.received & bit) return;
+        if (!request.total) {
+            request.assembled.resize(total);
+            request.total = total;
+        }
+        vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(request.assembled.data() + offset), static_cast<size_t>(count)});
+        request.received |= bit;
+        request.chunk_requests.erase(asked);
+        const uint32_t chunks = (total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES;
+        if (request.received == (uint32_t{1} << chunks) - 1) {
+            if (adscoin::AdCreativeStore::Digest(request.assembled) == hash) {
+                if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Put(hash, request.assembled, /*cache=*/true))
+                    m_ad_creative_requests.erase(pending);
+            } else {
+                // Do not retry mixed unverified data indefinitely. Use the
+                // authenticated whole-object hash before any disk publication.
+                request.assembled.clear();
+                request.total = request.received = 0;
+                request.chunk_requests.clear();
+                request.retry = now;
+            }
+        }
         return;
     }
 
@@ -7087,20 +7144,63 @@ bool PeerManagerImpl::RequestAdvertisingCreative(const uint256& hash)
     if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash)) return true;
     if (m_ad_creative_requests.count(hash)) return true;
     if (m_ad_creative_requests.size() >= 16) return false;
-    CreativeRequest request{now + std::chrono::seconds{20}, {}};
+    CreativeRequest request{now + std::chrono::minutes{3}, {}};
+    request.retry = now + std::chrono::seconds{6};
     m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
         if (request.peers.size() >= 4 || !target->fSuccessfullyConnected ||
             target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
             target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
         const auto remote = GetPeerRef(target->GetId());
-        if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
-            !m_ad_peer_cache.AdmitOutbound(32)) return;
-        MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
+        if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION) return;
+        if (remote->m_ad_chunk_support) {
+            if (!m_ad_peer_cache.AdmitOutbound(36)) return;
+            MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, uint32_t{0});
+            request.chunk_requests.emplace(target->GetId(), 0);
+        } else {
+            if (!m_ad_peer_cache.AdmitOutbound(32)) return;
+            MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
+        }
         request.peers.insert(target->GetId());
     });
     if (request.peers.empty()) return false;
     m_ad_creative_requests.emplace(hash, std::move(request));
     return true;
+}
+
+void PeerManagerImpl::PumpCreativeChunks()
+{
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    LOCK(g_msgproc_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    PruneCreativeRequests(now);
+    for (auto& [hash, request] : m_ad_creative_requests) {
+        if (now >= request.retry) {
+            request.chunk_requests.clear();
+            request.retry = now + std::chrono::seconds{6};
+        }
+        const uint32_t chunks = request.total ?
+            (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES : 1;
+        if (request.received == (uint32_t{1} << chunks) - 1) continue;
+        m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+            if (request.chunk_requests.size() >= 4 || !target->fSuccessfullyConnected ||
+                target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+                target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target) ||
+                request.chunk_requests.count(target->GetId())) return;
+            const auto remote = GetPeerRef(target->GetId());
+            if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+                !remote->m_ad_chunk_support) return;
+            for (uint32_t i = 0; i < chunks; ++i) {
+                if (request.received & (uint32_t{1} << i)) continue;
+                const uint32_t offset = i * AD_CHUNK_BYTES;
+                if (std::any_of(request.chunk_requests.begin(), request.chunk_requests.end(),
+                    [&](const auto& entry) { return entry.second == offset; })) continue;
+                if (!m_ad_peer_cache.AdmitOutbound(36)) return;
+                MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, offset);
+                request.chunk_requests.emplace(target->GetId(), offset);
+                break;
+            }
+        });
+    }
 }
 
 std::optional<std::string> PeerManagerImpl::SubmitAdvertising(const std::string& command, DataStream& payload)
