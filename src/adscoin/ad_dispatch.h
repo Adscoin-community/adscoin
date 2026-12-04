@@ -7,6 +7,7 @@
 #include <adscoin/ad_epoch.h>
 #include <adscoin/ad_liability.h>
 #include <adscoin/ad_slash_assignment.h>
+#include <crypto/ed25519_verify.h>
 
 namespace adscoin {
 // Consensus-derived policy inputs. No default authorizations are provided.
@@ -20,7 +21,6 @@ struct AdDispatchPolicy {
     std::function<bool(const AdAuctionAward&, const AdCampaign&)> valid_award;
     CScript fee_destination;
     AdLiabilityRules liability;
-    std::function<bool(const AdDeliveryKey&, const uint256&, const AdDeliverySignature&)> verify_delivery;
 };
 
 // Non-spending advertising operations must never consume protected inputs.
@@ -100,7 +100,7 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     }
     case TRANSACTION_ADSCOIN_AD_SETTLEMENT: {
         const auto p = DecodeAdSettlement(tx);
-        if (!p || !policy.verify_delivery ||
+        if (!p ||
             !ValidAdEpochAnchor(policy.epochs, candidate.Parent(), p->batch.epoch,
                 p->batch.anchor_height, p->batch.anchor) ||
             policy.max_events == 0 || p->batch.count > policy.max_events ||
@@ -109,7 +109,11 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
             p->batch.Assignment(genesis), policy.min_verifier_age, policy.epochs.max_history_depth);
         if (!quorum) return false;
         return candidate.Market().Settle(tx, view, p->events, *quorum,
-            policy.max_events, policy.fee_destination, policy.verify_delivery);
+            policy.max_events, policy.fee_destination,
+            [](const AdDeliveryKey& key, const uint256& digest, const AdDeliverySignature& sig) {
+                return VerifyEd25519Strict(key,
+                    std::span<const uint8_t>{digest.begin(), digest.size()}, sig);
+            });
     }
     case TRANSACTION_ADSCOIN_AD_AWARD: {
         const auto p = DecodeAdAward(tx);
