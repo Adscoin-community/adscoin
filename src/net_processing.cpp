@@ -416,6 +416,8 @@ struct Peer {
     bool m_getsporks_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
+    std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_poad_relay_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Hashes of active sporks sent in the last getsporks response. */
     std::vector<uint256> m_getsporks_last_response GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Number of addresses that can be processed from this peer. Start at 1 to
@@ -907,6 +909,7 @@ private:
     bool m_ad_poad_dirty GUARDED_BY(g_msgproc_mutex){false};
     std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
     void TickAdvertising() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
+    void RelayAdvertisingPoAD(CNode& node, Peer& peer) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -6860,6 +6863,55 @@ void PeerManagerImpl::TickAdvertising()
     }
 }
 
+void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    if (peer.m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+        node.fPauseSend || node.fDisconnect || node.IsBlockOnlyConn() ||
+        node.IsFeelerConn() || node.IsAddrFetchConn() || RejectIncomingTxs(node) ||
+        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < peer.m_ad_poad_relay_next) return;
+    peer.m_ad_poad_relay_next = now + std::chrono::seconds{10};
+    std::optional<adscoin::AdSettlement> settlement;
+    {
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        const auto& params = m_chainparams.GetConsensus();
+        if (!tip || !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        if (!policy || !evo || !evo->evodb) return;
+        try {
+            if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
+            const auto saved = m_ad_poad_signing.Save(params.hashGenesisBlock);
+            for (const auto& entry : saved.batches) {
+                const auto commitment = entry.batch.Commitment(params.hashGenesisBlock);
+                if (peer.m_ad_poad_relay_cursor && !(*peer.m_ad_poad_relay_cursor < commitment)) continue;
+                const auto cert = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment);
+                if (!cert) continue;
+                settlement.emplace();
+                settlement->batch = entry.batch;
+                settlement->events = entry.events;
+                settlement->certificate = *cert;
+                break;
+            }
+        } catch (const EvoDbInconsistencyError& e) {
+            LogPrint(BCLog::NET, "PoAD replay unavailable: %s\n", e.what());
+            return;
+        }
+    }
+    if (!settlement) {
+        // Periodically rescan so newly certified lower commitments are not missed.
+        peer.m_ad_poad_relay_cursor.reset();
+        peer.m_ad_poad_relay_next = now + std::chrono::minutes{5};
+        return;
+    }
+    if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*settlement))) return;
+    MakeAndPushMessage(node, NetMsgType::ADPOADCERT, *settlement);
+    peer.m_ad_poad_relay_cursor = settlement->certificate.commitment;
+}
+
 bool PeerManagerImpl::SendMessages(CNode* pto)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6894,6 +6946,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (pto->fDisconnect) return true;
 
     MaybeSendAddr(*pto, *peer, current_time);
+    RelayAdvertisingPoAD(*pto, *peer);
 
     std::vector<CInv> vGetData;
     {
