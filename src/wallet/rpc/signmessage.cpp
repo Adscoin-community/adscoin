@@ -500,6 +500,127 @@ RPCHelpMan getadvertisingrequest()
     };
 }
 
+RPCHelpMan recoveradvertisingrequest()
+{
+    return RPCHelpMan{"recoveradvertisingrequest",
+        "Reassign a durable publisher request after consensus expiry. Only call while the original placement event remains real and available.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Stable opportunity identifier"},
+            {"placement_live", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Confirm the original placement event is still available"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "opportunity", "Stable opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "payload", "Replacement signed request"},
+            {RPCResult::Type::STR_HEX, "exchange", "Selected exchange"},
+            {RPCResult::Type::STR_HEX, "delivery", "Selected delivery"},
+            {RPCResult::Type::BOOL, "accepted", "Local admission accepted the replacement"},
+            {RPCResult::Type::STR, "error", "Admission diagnostic"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            if (!request.params[1].get_bool())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Original placement must still be available");
+            const auto id = ParseHashV(request.params[0], "opportunity");
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman || !node->peerman || node->chainman->IsInitialBlockDownload())
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            std::vector<uint8_t> saved;
+            {
+                LOCK(wallet->cs_wallet);
+                WalletBatch journal(wallet->GetDatabase());
+                if (!journal.ReadAdRequestJournal(genesis, id, saved) || saved.empty())
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Stored publisher request unavailable");
+            }
+            DataStream input{Span<const uint8_t>{saved}};
+            auto previous = adscoin::DecodeAdPeerRequest(input);
+            if (!previous || !previous->Verify(genesis) || previous->opportunity.Id(genesis) != id)
+                throw JSONRPCError(RPC_WALLET_ERROR, "Invalid publisher request journal");
+            const auto old = previous->opportunity;
+            auto exchanges = node->peerman->ActiveAdvertisingExchangeNodes();
+            auto deliveries = node->peerman->ActiveAdvertisingDeliveryNodes();
+            const auto keys = node->peerman->AdvertisingDeliveryKeys();
+            const auto load = node->peerman->AdvertisingAssignmentLoad();
+            if (exchanges.count(old.exchange_id) && deliveries.count(old.delivery_id))
+                throw JSONRPCError(RPC_MISC_ERROR, "Both original assignments have fresh heartbeats");
+            if (exchanges.empty() || deliveries.empty())
+                throw JSONRPCError(RPC_MISC_ERROR, "No live replacement assignment");
+            auto message = *previous;
+            auto& r = message.opportunity;
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                const auto wall = GetTime<std::chrono::milliseconds>().count();
+                if (!tip || !evo || !evo->evodb || wall <= 0 ||
+                    node->chainman->IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising chain unavailable");
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                if (!policy) throw JSONRPCError(RPC_MISC_ERROR, "Advertising policy unavailable");
+                const auto epoch = adscoin::AdEpochAt(policy->epochs, static_cast<uint32_t>(tip->nHeight) + 1);
+                if (!epoch || *epoch < old.epoch || (*epoch == old.epoch &&
+                    (policy->median_ms <= old.closes_ms ||
+                     policy->median_ms - old.closes_ms <= policy->max_clock_skew_ms)) ||
+                    static_cast<uint64_t>(wall) <= old.delivery_end_ms)
+                    throw JSONRPCError(RPC_MISC_ERROR, "Previous request has not expired");
+                const auto anchor_height = adscoin::AdEpochAnchor(policy->epochs, *epoch);
+                const auto* anchor = anchor_height && *anchor_height <= static_cast<uint32_t>(tip->nHeight)
+                    ? tip->GetAncestor(static_cast<int>(*anchor_height)) : nullptr;
+                if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "No eligible epoch anchor");
+                const auto auction = old.closes_ms - old.opens_ms;
+                const auto delivery = old.delivery_end_ms - old.closes_ms;
+                if (!auction || !delivery || auction > policy->max_auction_ms ||
+                    delivery > policy->max_delivery_ms ||
+                    auction > uint64_t(std::numeric_limits<int64_t>::max() - wall) ||
+                    delivery > uint64_t(std::numeric_limits<int64_t>::max() - wall) - auction)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Stored durations exceed policy");
+                r.epoch = *epoch;
+                r.anchor_height = *anchor_height;
+                r.anchor = anchor->GetBlockHash();
+                r.opens_ms = static_cast<uint64_t>(wall);
+                r.closes_ms = r.opens_ms + auction;
+                r.delivery_end_ms = r.closes_ms + delivery;
+                r.exchange_id.SetNull();
+                r.delivery_id.SetNull();
+                r.signature = {};
+                const adscoin::AdPeerValidation validator(*evo->evodb, genesis, *tip, *policy, r.opens_ms);
+                if (!validator.OpportunityAvailable(r) ||
+                    !validator.SelectAssignment(r, keys, deliveries, exchanges, load.first, load.second, true) ||
+                    !validator.CanSign(message, CKeyID(r.publisher_key)))
+                    throw JSONRPCError(RPC_MISC_ERROR, "No eligible unconfirmed recovery assignment");
+                LOCK(wallet->cs_wallet);
+                EnsureWalletIsUnlocked(*wallet);
+                WalletBatch journal(wallet->GetDatabase());
+                std::vector<uint8_t> latest;
+                if (!journal.ReadAdRequestJournal(genesis, id, latest) || latest != saved)
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request changed during recovery");
+                if (!SignAdWalletAuthorization(*wallet, r.Commitment(genesis), CKeyID(r.publisher_key), r.signature))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher authorization failed");
+                DataStream durable{};
+                durable << message;
+                const std::vector<uint8_t> payload(UCharCast(durable.data()), UCharCast(durable.data()) + durable.size());
+                if (!journal.WriteAdRequestJournal(genesis, id, saved, payload))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal commit failed");
+            }
+            DataStream wire{};
+            wire << message;
+            const auto payload = HexStr(wire);
+            const auto error = node->peerman->SubmitAdvertising(NetMsgType::ADREQUEST, wire);
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("opportunity", id.GetHex());
+            result.pushKV("payload", payload);
+            result.pushKV("exchange", r.exchange_id.GetHex());
+            result.pushKV("delivery", r.delivery_id.GetHex());
+            result.pushKV("accepted", !error);
+            result.pushKV("error", error.value_or(""));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertising()
 {
     return RPCHelpMan{"signadvertising",
