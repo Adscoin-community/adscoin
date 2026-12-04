@@ -18,6 +18,7 @@ class AdBidBook {
         AdPeerRequest request;
         std::map<uint256, BidEntry> bids;
         bool awarded{false};
+        std::optional<AdAwardPayload> proposal;
     };
     std::map<uint256, Auction> auctions;
     uint256 tip;
@@ -36,13 +37,49 @@ class AdBidBook {
             return &it->second;
         }
         if (auctions.size() >= MAX_AUCTIONS) return nullptr;
-        return &auctions.emplace(id, Auction{request, {}, false}).first->second;
+        return &auctions.emplace(id, Auction{request, {}, false, std::nullopt}).first->second;
     }
 public:
     void ResetTip(const uint256& next) {
         if (next == tip) return;
         auctions.clear();
         bid_count = 0;
+        tip = next;
+    }
+    [[nodiscard]] bool IsAtTip(const uint256& next) const { return tip == next; }
+    // Revalidate observations rather than discarding every auction on an
+    // ordinary block connection. Publish the new book only after validation
+    // completes so exceptions cannot leave a partially updated snapshot.
+    template <typename Validator>
+    void RevalidateTip(const uint256& genesis, const uint256& next, uint64_t now,
+                       uint32_t max_bids, const Validator& validator) {
+        if (tip == next) return;
+        if (next.IsNull()) { ResetTip(next); return; }
+        auto updated = auctions;
+        size_t count{0};
+        for (auto it = updated.begin(); it != updated.end();) {
+            auto& auction = it->second;
+            if (auction.awarded || now > auction.request.opportunity.delivery_end_ms ||
+                it->first != auction.request.opportunity.Id(genesis) ||
+                !validator.Revalidate(auction.request)) {
+                it = updated.erase(it);
+                continue;
+            }
+            auction.proposal.reset();
+            for (auto bid = auction.bids.begin(); bid != auction.bids.end();) {
+                const AdPeerBid message{1, auction.request, bid->second.bid, bid->second.terms};
+                if (!validator.Revalidate(message)) bid = auction.bids.erase(bid);
+                else ++bid;
+            }
+            if (auction.bids.size() > max_bids) {
+                it = updated.erase(it);
+                continue;
+            }
+            count += auction.bids.size();
+            ++it;
+        }
+        auctions.swap(updated);
+        bid_count = count;
         tip = next;
     }
     void Prune(uint64_t now) {
@@ -79,7 +116,34 @@ public:
         if (it->second.request.opportunity.Commitment(genesis) !=
             message.request.Commitment(genesis)) return false;
         it->second.awarded = true;
+        it->second.proposal.reset();
         return true;
+    }
+    // Called by the message loop even when no new advertising messages arrive.
+    // Proposals are cached once, and invalidated by a chain change or signed award.
+    size_t CloseDue(uint64_t now, uint64_t max_close_age, size_t limit) {
+        Prune(now);
+        size_t generated{0};
+        for (auto& [id, auction] : auctions) {
+            if (generated >= limit) break;
+            const auto closes = auction.request.opportunity.closes_ms;
+            if (auction.awarded || auction.proposal || now < closes ||
+                now - closes > max_close_age) continue;
+            auto proposal = Propose(id, now);
+            if (!proposal) continue;
+            auction.proposal = std::move(proposal);
+            ++generated;
+        }
+        return generated;
+    }
+    [[nodiscard]] std::optional<AdAwardPayload> ReadProposal(const uint256& id, uint64_t now,
+                                                              uint64_t max_close_age) const {
+        const auto it = auctions.find(id);
+        if (it == auctions.end() || it->second.awarded || !it->second.proposal) return std::nullopt;
+        const auto& r = it->second.request.opportunity;
+        if (now < r.closes_ms || now > r.delivery_end_ms ||
+            now - r.closes_ms > max_close_age) return std::nullopt;
+        return it->second.proposal;
     }
     // Produces an unsigned proposal only. Both award signatures and current
     // chain validation are still required before publication or settlement.
