@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/specialtxman.h>
+#include <adscoin/treasury_payload.h>
 
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
@@ -304,6 +305,19 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
 
     try {
         switch (tx.nType) {
+        case TRANSACTION_ADSCOIN_TREASURY_PROPOSAL:
+        case TRANSACTION_ADSCOIN_TREASURY_VOTE:
+            // Block-ordered state validation is performed by Chainstate.
+            // Mempool remains closed until its own overlay is integrated.
+            if (!chain || !pindexPrev ||
+                !adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
+                tx.IsCoinBase() || adscoin::HasTreasuryOutput(tx))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-disabled");
+            if (tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL
+                    ? !adscoin::DecodeTreasuryProposal(tx)
+                    : !adscoin::DecodeTreasuryVote(tx))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
+            return true;
         case TRANSACTION_PROVIDER_REGISTER:
             return CheckProRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SERVICE:
