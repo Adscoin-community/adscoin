@@ -24,7 +24,67 @@ struct AdReservationUndo {
 class AdReservationDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_reservation_tip_v4"; }
+    static std::string TipKey() { return "ads_ad_reservation_tip_v5"; }
+    static std::string V4TipKey() { return "ads_ad_reservation_tip_v4"; }
+    using ShardHashes = std::map<uint8_t, uint256>;
+    static std::string ShardHashesKey() { return "ads_ad_reservation_shard_hashes_v5"; }
+    uint256 HashShard(uint8_t shard, const AdReservationRecords& records) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Reservation/Shard/v1"} << genesis << shard << records;
+        return h.GetHash();
+    }
+    uint256 HashDirectory(const ShardHashes& hashes) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Reservation/Directory/v1"} << genesis << hashes;
+        return h.GetHash();
+    }
+    ShardHashes ReadHashes() const {
+        ShardHashes hashes;
+        uint256 expected;
+        std::set<uint8_t> occupied;
+        if (!db.Read(ShardHashesKey(), hashes) || !db.Read(HashKey(), expected) ||
+            !db.Read(IndexKey(), occupied) || hashes.size() != occupied.size() ||
+            HashDirectory(hashes) != expected)
+            throw EvoDbInconsistencyError("Invalid reservation shard commitment directory");
+        for (const auto& [shard, hash] : hashes)
+            if (!occupied.count(shard) || hash.IsNull())
+                throw EvoDbInconsistencyError("Invalid reservation shard commitment");
+        return hashes;
+    }
+    AdReservationRecords ReadShard(uint8_t shard, const ShardHashes& hashes) const {
+        const auto hash = hashes.find(shard);
+        if (hash == hashes.end()) {
+            if (db.Exists(ShardKey(shard)))
+                throw EvoDbInconsistencyError("Unindexed reservation shard");
+            return {};
+        }
+        std::set<uint256> members;
+        if (!db.Read(ShardKey(shard), members) || members.empty())
+            throw EvoDbInconsistencyError("Missing reservation index shard");
+        AdReservationRecords records;
+        for (const auto& id : members) {
+            AdBudgetReservation value;
+            if (id.IsNull() || Shard(id) != shard || !db.Read(RecordKey(id), value) ||
+                !value.ValidShape())
+                throw EvoDbInconsistencyError("Invalid reservation shard record");
+            records.emplace(id, std::move(value));
+        }
+        if (HashShard(shard, records) != hash->second)
+            throw EvoDbInconsistencyError("Invalid reservation shard hash");
+        return records;
+    }
+    ShardHashes UpdateHashes(ShardHashes hashes, const AdReservationRecords& records,
+                            const std::set<uint8_t>& affected) const {
+        std::map<uint8_t, AdReservationRecords> partitions;
+        for (const auto& [id, value] : records)
+            if (affected.count(Shard(id))) partitions[Shard(id)].emplace(id, value);
+        for (const auto shard : affected) {
+            const auto it = partitions.find(shard);
+            if (it == partitions.end()) hashes.erase(shard);
+            else hashes[shard] = HashShard(shard, it->second);
+        }
+        return hashes;
+    }
     static std::string PreviousTipKey() { return "ads_ad_reservation_tip_v3"; }
     static std::string LegacyTipKey() { return "ads_ad_reservation_tip_v1"; }
     static std::string IndexKey() { return "ads_ad_reservation_shards_v4"; }
@@ -57,18 +117,14 @@ class AdReservationDb {
         }
         if (next_occupied != occupied) db.Write(IndexKey(), next_occupied);
     }
-    static std::string HashKey() { return "ads_ad_reservation_hash_v3"; }
+    static std::string HashKey() { return "ads_ad_reservation_hash_v5"; }
     static auto RecordKey(const uint256& id) {
         return std::make_pair(std::string{"ads_ad_reservation_record_v3"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_reservation_undo_v3"}, block);
+        return std::make_pair(std::string{"ads_ad_reservation_undo_v5"}, block);
     }
-    uint256 Hash(const AdReservationRecords& records) const {
-        HashWriter h;
-        h << std::string_view{"AdsCoin/Reservation/Ledger/v1"} << genesis << records;
-        return h.GetHash();
-    }
+
     static bool ValidTransition(const AdReservationRecords& previous,
                                 const AdReservationRecords& next, uint32_t height) {
         for (const auto& [id, old] : previous) {
@@ -98,36 +154,35 @@ public:
     }
     [[nodiscard]] AdReservationRecords Read(const uint256& parent) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Reservation ledger parent mismatch");
-        std::set<uint8_t> occupied;
-        uint256 expected;
-        if (!db.Read(IndexKey(), occupied) || !db.Read(HashKey(), expected))
-            throw EvoDbInconsistencyError("Missing reservation index or commitment");
-        std::set<uint256> ids;
-        for (const auto shard : occupied) {
-            std::set<uint256> members;
-            if (!db.Read(ShardKey(shard), members) || members.empty())
-                throw EvoDbInconsistencyError("Missing reservation index shard");
-            for (const auto& id : members)
-                if (Shard(id) != shard || !ids.insert(id).second)
-                    throw EvoDbInconsistencyError("Invalid reservation index shard");
-        }
+        const auto hashes = ReadHashes();
         AdReservationRecords records;
-        for (const auto& id : ids) {
-            AdBudgetReservation value;
-            if (id.IsNull() || !db.Read(RecordKey(id), value) || !value.ValidShape())
-                throw EvoDbInconsistencyError("Missing or invalid reservation record");
-            records.emplace(id, std::move(value));
+        for (const auto& [shard, hash] : hashes) {
+            auto members = ReadShard(shard, hashes);
+            records.merge(members);
         }
-        if (Hash(records) != expected || !AdReservedBudget(genesis, records).Valid())
+        if (!AdReservedBudget(genesis, records).Valid())
             throw EvoDbInconsistencyError("Invalid reservation ledger");
         return records;
     }
+    // Verify just the requested shard; full ledger validation remains in Read().
+    [[nodiscard]] std::optional<AdBudgetReservation> ReadRecord(const uint256& parent, const uint256& id) const {
+        if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Reservation ledger parent mismatch");
+        const auto hashes = ReadHashes();
+        const auto records = ReadShard(Shard(id), hashes);
+        const auto it = records.find(id);
+        if (it == records.end()) {
+            if (db.Exists(RecordKey(id))) throw EvoDbInconsistencyError("Unindexed reservation record");
+            return std::nullopt;
+        }
+        return it->second;
+    }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
+            db.Exists(TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
             db.Exists(IndexKey()) || db.Exists(HashKey())) return false;
         db.Write(IndexKey(), std::set<uint8_t>{});
-        db.Write(HashKey(), Hash(AdReservationRecords{}));
+        db.Write(ShardHashesKey(), ShardHashes{});
+        db.Write(HashKey(), HashDirectory(ShardHashes{}));
         db.Write(TipKey(), parent);
         return true;
     }
@@ -143,8 +198,8 @@ public:
         AdReservationUndo undo;
         undo.parent = parent;
         undo.height = height;
-        undo.previous_hash = Hash(previous);
-        undo.next_hash = Hash(next);
+        const auto before_hashes = ReadHashes();
+        undo.previous_hash = HashDirectory(before_hashes);
         for (const auto& [id, now] : next) {
             const auto it = previous.find(id);
             if (it == previous.end()) {
@@ -158,6 +213,11 @@ public:
                 !std::equal(before.begin(), before.end(), after.begin()))
                 undo.previous.emplace(id, it->second);
         }
+        std::set<uint8_t> affected;
+        for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
+        for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        const auto after_hashes = UpdateHashes(before_hashes, next, affected);
+        undo.next_hash = HashDirectory(after_hashes);
         // Validate new keys before staging any writes.
         for (const auto& id : undo.inserted)
             if (db.Exists(RecordKey(id)))
@@ -167,7 +227,10 @@ public:
         for (const auto& id : undo.inserted)
             db.Write(RecordKey(id), next.at(id));
         UpdateIndex(next, undo.inserted);
-        if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.next_hash);
+        if (before_hashes != after_hashes) {
+            db.Write(ShardHashesKey(), after_hashes);
+            db.Write(HashKey(), undo.next_hash);
+        }
         db.Write(UndoKey(block), undo);
         db.Write(TipKey(), block);
         return true;
@@ -179,7 +242,8 @@ public:
             parent == block || height == 0 || !db.Read(UndoKey(block), undo) ||
             undo.parent != parent || undo.height != height) return false;
         const auto current = Read(block);
-        if (Hash(current) != undo.next_hash) return false;
+        const auto after_hashes = ReadHashes();
+        if (HashDirectory(after_hashes) != undo.next_hash) return false;
         auto previous = current;
         for (const auto& id : undo.inserted) {
             if (undo.previous.count(id) || previous.erase(id) != 1) return false;
@@ -189,7 +253,11 @@ public:
             if (it == previous.end()) return false;
             it->second = old;
         }
-        if (Hash(previous) != undo.previous_hash ||
+        std::set<uint8_t> affected;
+        for (const auto& [id, old] : undo.previous) affected.insert(Shard(id));
+        for (const auto& id : undo.inserted) affected.insert(Shard(id));
+        const auto before_hashes = UpdateHashes(after_hashes, previous, affected);
+        if (HashDirectory(before_hashes) != undo.previous_hash ||
             !AdReservedBudget(genesis, previous).Valid() ||
             !ValidTransition(previous, current, height) ||
             (first_block && !previous.empty())) return false;
@@ -201,8 +269,12 @@ public:
             db.Erase(TipKey());
             db.Erase(IndexKey());
             db.Erase(HashKey());
+            db.Erase(ShardHashesKey());
         } else {
-            if (undo.previous_hash != undo.next_hash) db.Write(HashKey(), undo.previous_hash);
+            if (before_hashes != after_hashes) {
+                db.Write(ShardHashesKey(), before_hashes);
+                db.Write(HashKey(), undo.previous_hash);
+            }
             db.Write(TipKey(), parent);
         }
         return true;
