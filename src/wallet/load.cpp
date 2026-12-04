@@ -49,6 +49,9 @@ namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(CAmount)>& reserve_fee);
+bool TryAutomaticAdvertisingRecovery(CWallet& wallet, node::NodeContext& node,
+    const uint256& id, const std::vector<uint8_t>& bytes,
+    std::map<uint256, std::pair<uint32_t, std::chrono::steady_clock::time_point>>& deadlines);
 bool TryAutomaticAdvertisingPrepare(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes);
 bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
@@ -932,6 +935,22 @@ void StartWallets(WalletContext& context)
         if (id_hex.size() == 64 && IsHex(id_hex)) {
             const auto id = uint256S(id_hex);
             if (!id.IsNull()) {
+                auto recovery_cursor = std::make_shared<std::optional<uint256>>();
+                auto recovery_deadlines = std::make_shared<std::map<uint256,
+                    std::pair<uint32_t, std::chrono::steady_clock::time_point>>>();
+                context.scheduler->scheduleEvery([&context, name, id, recovery_cursor, recovery_deadlines] {
+                    auto* node = context.node_context;
+                    if (!node || !node->peerman || !node->chainman) return;
+                    for (const auto& wallet : GetWallets(context)) {
+                        if (wallet->GetName() != name || wallet->IsLocked()) continue;
+                        uint256 commitment;
+                        const auto payload = node->peerman->NextAdvertisingRecovery(id, *recovery_cursor, commitment);
+                        if (!payload) { recovery_cursor->reset(); return; }
+                        *recovery_cursor = commitment;
+                        (void)TryAutomaticAdvertisingRecovery(*wallet, *node, id, *payload, *recovery_deadlines);
+                        return;
+                    }
+                }, 10s);
                 auto prepare_cursor = std::make_shared<std::optional<uint256>>();
                 context.scheduler->scheduleEvery([&context, name, id, prepare_cursor] {
                     auto* node = context.node_context;
