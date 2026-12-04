@@ -240,6 +240,23 @@ public:
 
     //! Generic per-wallet key/value records used by Dash Platform
     //! integration (flow state, identity metadata). Opaque to the wallet.
+    // Durable write-once authorization journal. Never overwrite or prune
+    // an assignment merely because the active chain tip changed.
+    bool ReserveAdVerifierDecision(const uint256& slot, const uint256& commitment)
+    {
+        if (slot.IsNull() || commitment.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        uint256 previous;
+        if (m_batch->Read(key, previous)) return previous == commitment;
+        if (m_batch->Exists(key)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, commitment, false)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
 
