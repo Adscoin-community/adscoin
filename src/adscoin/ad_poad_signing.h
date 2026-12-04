@@ -84,17 +84,30 @@ public:
     [[nodiscard]] bool AcceptCertificate(const uint256& genesis, const AdPoADBatch& batch,
         const AdQuorum& quorum, const AdQuorumCertificate& cert,
         const std::vector<AdDeliveryEvent>& events) {
-        if (tip.IsNull() || !batch.ValidShape() || events.size() != batch.count ||
+        if (tip.IsNull() || genesis.IsNull() || !batch.ValidShape() || events.size() != batch.count ||
             events.size() > 256 || batch.anchor != quorum.anchor ||
             batch.anchor_height != quorum.anchor_height || batch.Assignment(genesis) != quorum.assignment ||
             cert.commitment != batch.Commitment(genesis) ||
             !VerifyAdQuorumCertificate(genesis, quorum, cert)) return false;
         auto it = pending.find(cert.commitment);
         if (it != pending.end() && it->second.votes.size() >= AD_QUORUM_THRESHOLD) return false;
-        if (it == pending.end() && pending.size() >= MAX_PENDING) return false;
+        // A fully verified certificate must not be starved by a pool of
+        // incomplete proposals. Never evict an already certified batch.
+        auto victim = pending.end();
+        if (it == pending.end() && pending.size() >= MAX_PENDING) {
+            for (auto candidate = pending.begin(); candidate != pending.end(); ++candidate) {
+                if (candidate->second.votes.size() >= AD_QUORUM_THRESHOLD) continue;
+                if (victim == pending.end() ||
+                    candidate->second.votes.size() < victim->second.votes.size()) {
+                    victim = candidate;
+                }
+            }
+            if (victim == pending.end()) return false;
+        }
         Pending entry{batch, events, quorum, {}};
         for (const auto& vote : cert.signatures) entry.votes.emplace(vote.member_index, vote);
         pending.insert_or_assign(cert.commitment, std::move(entry));
+        if (victim != pending.end()) pending.erase(victim);
         return true;
     }
     [[nodiscard]] std::optional<AdQuorumCertificate> Complete(const uint256& genesis,
