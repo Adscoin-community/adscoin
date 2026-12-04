@@ -5,6 +5,7 @@
 #include <adscoin/ad_chain_state.h>
 #include <adscoin/ad_award_payload.h>
 #include <adscoin/ad_epoch.h>
+#include <adscoin/ad_liability.h>
 
 namespace adscoin {
 // Consensus-derived policy inputs. No default authorizations are provided.
@@ -17,8 +18,7 @@ struct AdDispatchPolicy {
     std::function<bool(const AdOpportunity&, const AdBid&, const AdCampaignState&)> valid_bid;
     std::function<bool(const AdAuctionAward&, const AdCampaign&)> valid_award;
     CScript fee_destination;
-    std::function<std::optional<uint32_t>(const uint256&)> exit_not_before;
-    std::function<std::optional<AdSlashPolicy>(const AdEquivocationProof&)> slash_policy;
+    AdLiabilityRules liability;
     std::function<std::optional<AdNodeState>(const AdVerifierSlot&)> slash_assignment;
     std::function<bool(const AdDeliveryKey&, const uint256&, const AdDeliverySignature&)> verify_delivery;
 };
@@ -56,15 +56,20 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
         return !HasProtectedAdInput(tx, view) && candidate.Nodes().Register(tx, height);
     case TRANSACTION_ADSCOIN_AD_NODE_UPDATE:
         return !HasProtectedAdInput(tx, view) && candidate.Nodes().Update(tx, height);
+    case TRANSACTION_ADSCOIN_AD_NODE_RETIRE:
+        return policy.liability.Valid(policy.epochs) && candidate.Nodes().Retire(tx, height, view);
     case TRANSACTION_ADSCOIN_AD_NODE_EXIT: {
         const auto p = DecodeAdNodeExit(tx);
-        return p && policy.exit_not_before &&
-            candidate.Nodes().Exit(tx, height, policy.exit_not_before(p->node_id), view);
+        if (!p) return false;
+        const auto node = candidate.Nodes().Read(p->node_id);
+        if (!node || !node->IsRetiring()) return false;
+        return candidate.Nodes().Exit(tx, height,
+            AdBondReleaseHeight(policy.epochs, policy.liability, node->retired_height), view);
     }
     case TRANSACTION_ADSCOIN_AD_NODE_SLASH: {
         const auto p = DecodeAdNodeSlash(tx);
-        return p && policy.slash_policy && policy.slash_assignment &&
-            candidate.Nodes().Slash(tx, height, policy.slash_policy(*p), view,
+        return p && policy.slash_assignment &&
+            candidate.Nodes().Slash(tx, height, DeriveAdSlashPolicy(policy.epochs, policy.liability, *p), view,
                                     policy.slash_assignment);
     }
     case TRANSACTION_ADSCOIN_AD_REFUND:
