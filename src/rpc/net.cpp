@@ -1575,6 +1575,32 @@ static RPCHelpMan createadvertisingpoad()
     };
 }
 
+static RPCHelpMan getadvertisingpoad()
+{
+    return RPCHelpMan{"getadvertisingpoad",
+        "Retrieve a currently valid PoAD settlement payload after the local node has collected a quorum certificate. Does not create or broadcast a transaction.",
+        {
+            {"commitment", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "PoAD batch commitment"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Certified settlement payload"},
+            {RPCResult::Type::STR_HEX, "commitment", "Batch commitment"},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingpoad", "\"<commitment>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto commitment = ParseHashV(request.params[0], "commitment");
+            auto& node = EnsureAnyNodeContext(request.context);
+            const auto payload = EnsurePeerman(node).GetAdvertisingPoAD(commitment);
+            if (!payload)
+                throw JSONRPCError(RPC_MISC_ERROR, "No currently valid certified PoAD batch for this commitment");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(*payload));
+            result.pushKV("commitment", commitment.GetHex());
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
@@ -1584,6 +1610,7 @@ void RegisterNetRPCCommands(CRPCTable &t)
         {"network", &createadvertisingrequest},
         {"network", &createadvertisingbid},
         {"network", &createadvertisingpoad},
+        {"network", &getadvertisingpoad},
         {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
