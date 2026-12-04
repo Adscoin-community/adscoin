@@ -7,6 +7,7 @@
 
 #include <addrman.h>
 #include <adscoin/ad_peer_cache.h>
+#include <adscoin/ad_bid_book.h>
 #include <adscoin/ad_peer_store.h>
 #include <adscoin/ad_peer_validation.h>
 #include <banman.h>
@@ -887,6 +888,7 @@ private:
     const Options m_opts;
     adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
+    adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -4477,6 +4479,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
         m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
+        m_ad_bid_book.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
@@ -4492,6 +4495,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 if (m_ad_peer_cache.Seen(key) || !validator.Verify(*message)) return;
                 if (!m_ad_peer_cache.Remember(key)) return;
                 if (!m_ad_peer_store.Insert(key, *message, wire_bytes, static_cast<uint64_t>(now))) return;
+                if (!m_ad_bid_book.Accept(params.hashGenesisBlock, *message,
+                                          static_cast<uint64_t>(now), policy->max_bids)) return;
                 accepted.emplace(*message);
                 LogPrint(BCLog::NET, "authenticated advertising message %s peer=%d\n",
                          msg_type, pfrom.GetId());
