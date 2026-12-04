@@ -328,6 +328,28 @@ static adscoin::AdPoADPrepareMessage SignAdvertisingPrepare(CWallet& wallet,
     return message;
 }
 
+bool TryAutomaticAdvertisingPrepare(CWallet& wallet, node::NodeContext& node,
+    const uint256& id, const std::vector<uint8_t>& bytes)
+{
+    if (!node.peerman || wallet.IsLocked() ||
+        wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+    try {
+        DataStream input{Span<const uint8_t>{bytes}};
+        const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+            input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+        if (!proposal) return false;
+        const auto message = SignAdvertisingPrepare(wallet, &node, id, *proposal, 0);
+        DataStream output{};
+        output << message;
+        return !node.peerman->SubmitAdvertising(NetMsgType::ADPOADPREP, output);
+    } catch (const UniValue&) {
+        return false;
+    } catch (const std::exception& e) {
+        LogPrint(BCLog::NET, "Automatic PoAD prepare deferred: %s\n", e.what());
+        return false;
+    }
+}
+
 RPCHelpMan prepareadvertisingpoad()
 {
     return RPCHelpMan{"prepareadvertisingpoad",
