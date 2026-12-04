@@ -125,9 +125,7 @@ public:
         return true;
     }
     [[nodiscard]] std::optional<AdBudgetReservation> ReadReservation(const uint256& id) const {
-        const auto it = reservations.Records().find(id);
-        if (it == reservations.Records().end()) return std::nullopt;
-        return it->second;
+        return reservations.Read(id);
     }
     [[nodiscard]] std::optional<AdDisputeState> ReadDispute(const uint256& id) const {
         const auto it = disputes.Records().find(id);
@@ -139,10 +137,10 @@ public:
         const auto p = DecodeAdDisputePayload<AdDispute>(tx, TRANSACTION_ADSCOIN_AD_DISPUTE);
         if (!p) return false;
         const auto award = awards.Read(p->award_id);
-        const auto it = reservations.Records().find(p->award_id);
-        if (!award || it == reservations.Records().end()) return false;
+        const auto reservation = reservations.Read(p->award_id);
+        if (!award || !reservation) return false;
         const auto campaign = campaigns.Read(award->award.campaign_id);
-        return campaign && disputes.Open(tx, *award, *campaign, it->second, height, resolve_by);
+        return campaign && disputes.Open(tx, *award, *campaign, *reservation, height, resolve_by);
     }
     [[nodiscard]] bool ResolveDispute(const CTransaction& tx, const AdQuorum& quorum) {
         if (staged || failed) return false;
