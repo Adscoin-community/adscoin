@@ -176,6 +176,9 @@ struct AdvertisingPenaltyWorker {
             // Save intent before any funded attempt; failure must stop spending.
             state.delay = 60;
             if (!Save(*selected, genesis, history)) return;
+            // Apply the durable intent's cooldown immediately, including
+            // when a subsequent submission or history write fails.
+            deadlines[state.node] = now + std::chrono::seconds{state.delay};
             const auto reserve = [&](CAmount fee) {
                 LOCK(selected->cs_wallet);
                 WalletBatch batch(selected->GetDatabase());
@@ -198,7 +201,13 @@ struct AdvertisingPenaltyWorker {
                 state.delay = 30 * (1U << state.failures);
             }
             deadlines[state.node] = now + std::chrono::seconds{state.delay};
-            if (!Save(*selected, genesis, history)) LogPrintf("Automatic penalty history write failed\n");
+            if (!Save(*selected, genesis, history)) {
+                // Keep the in-process cooldown even if the wallet journal
+                // could not record the outcome. The fee reservation remains
+                // charged conservatively, and the bond's mempool spend
+                // prevents another transaction for the same collateral.
+                LogPrintf("Automatic penalty history write failed\n");
+            }
             return; // one funded attempt at most per scheduler tick
         }
     }
