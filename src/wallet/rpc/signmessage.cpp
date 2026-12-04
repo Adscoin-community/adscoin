@@ -6,6 +6,8 @@
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_dispute_crypto.h>
+#include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_claim_db.h>
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
@@ -720,6 +722,87 @@ RPCHelpMan getadvertisingresolutioncertificate()
 
 // The encryption key is generated and retained by the verifier's encryption
 // service. Only its public half crosses this RPC boundary.
+RPCHelpMan decryptadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"decryptadvertisingdisputeevidence",
+        "Retrieve and decrypt evidence addressed to an assigned verifier using its encrypted wallet key. Returns plaintext only through the local authenticated RPC.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
+         {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Verifier ID"},
+         {"content", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Encrypted content hash"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "available", "Verified plaintext available"},
+            {RPCResult::Type::BOOL, "requested", "Encrypted content requested"},
+            {RPCResult::Type::STR, "data", "Plaintext hex or empty"}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto id = ParseHashV(request.params[1], "node");
+            const auto hash = ParseHashV(request.params[2], "content");
+            const auto keys = node->peerman->GetAdvertisingDisputeKeys(award);
+            std::optional<adscoin::AdDisputeEncryptionKey> recipient;
+            for (const auto& raw : keys) {
+                DataStream input{Span<const uint8_t>{raw}};
+                adscoin::AdDisputeEncryptionKey key;
+                input >> key;
+                if (input.empty() && key.award == award && key.slot.node_id == id) recipient = key;
+            }
+            if (!recipient) throw JSONRPCError(RPC_INVALID_PARAMETER, "Authenticated recipient key unavailable");
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            SecureVector secret;
+            {
+                LOCK(wallet->cs_wallet);
+                EnsureWalletIsUnlocked(*wallet);
+                std::array<uint8_t, 32> pub{};
+                if (!wallet->GetAdDisputeEncryptionKey(adscoin::AdVerifierJournalKey(genesis, recipient->slot),
+                        pub, secret, false) || pub != recipient->encryption_key)
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Matching wallet encryption key unavailable");
+            }
+            const auto raw = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash);
+            UniValue result{UniValue::VOBJ};
+            if (!raw) {
+                result.pushKV("available", false);
+                result.pushKV("requested", node->peerman->RequestAdvertisingCreative(hash));
+                result.pushKV("data", "");
+                return result;
+            }
+            DataStream input{Span<const uint8_t>{*raw}};
+            adscoin::AdPrivateEvidence packet;
+            input >> packet;
+            if (!input.empty() || packet.award != award || packet.recipient != id ||
+                packet.anchor != recipient->slot.anchor || packet.assignment != recipient->slot.assignment ||
+                packet.recipient_key != recipient->encryption_key)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Encrypted evidence recipient mismatch");
+            SecureVector plain;
+            if (!adscoin::DecryptPrivateEvidence(genesis, packet, secret, plain))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Evidence authentication failed");
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                const auto state = disputes.ReadRecord(tip->GetBlockHash(), award);
+                const auto* anchor = state ? tip->GetAncestor(static_cast<int>(state->opened_height)) : nullptr;
+                if (!disputes.IsAtTip(tip->GetBlockHash()) || !state || !state->Pending() ||
+                    static_cast<uint32_t>(tip->nHeight) >= state->resolve_by || !anchor ||
+                    anchor->GetBlockHash() != packet.anchor || state->Assignment(genesis) != packet.assignment ||
+                    state->opening.evidence != packet.evidence)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Evidence does not match active dispute");
+            }
+            result.pushKV("available", true);
+            result.pushKV("requested", false);
+            result.pushKV("data", HexStr(plain));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan authorizeadvertisingdisputekey()
 {
     return RPCHelpMan{"authorizeadvertisingdisputekey",

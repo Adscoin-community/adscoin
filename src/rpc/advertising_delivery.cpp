@@ -5,6 +5,7 @@
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_dispute_crypto.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_claim_db.h>
 #include <adscoin/ad_poad_proposal.h>
@@ -119,6 +120,63 @@ uint256 ConfirmedDisputeEvidence(const node::NodeContext& node, const uint256& a
         throw JSONRPCError(RPC_INVALID_PARAMETER, "No matching confirmed dispute");
     return dispute->opening.evidence;
 }
+}
+
+RPCHelpMan encryptadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"encryptadvertisingdisputeevidence",
+        "Encrypt confirmed evidence separately for each of the five authenticated dispute verifiers. Only ciphertext enters the public content store.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
+         {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Evidence bytes"}},
+        RPCResult{RPCResult::Type::ARR, "", "", {{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "node", "Recipient verifier"},
+            {RPCResult::Type::STR_HEX, "content", "Encrypted content hash"}
+        }}}},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AdPrivateEvidence::MAX_PLAIN || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid evidence length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            const auto& node = EnsureAnyNodeContext(request.context);
+            const auto evidence = ConfirmedDisputeEvidence(node, award);
+            if (!bytes || adscoin::PrivateEvidenceDigest(*bytes) != evidence || !node.peerman)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Evidence or peer manager unavailable");
+            const auto keys = node.peerman->GetAdvertisingDisputeKeys(award);
+            if (keys.size() != adscoin::AD_QUORUM_SIZE)
+                throw JSONRPCError(RPC_MISC_ERROR, "All five authenticated recipient keys required");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            std::vector<std::pair<uint256, std::vector<uint8_t>>> packets;
+            for (const auto& raw : keys) {
+                DataStream input{Span<const uint8_t>{raw}};
+                adscoin::AdDisputeEncryptionKey key;
+                input >> key;
+                adscoin::AdPrivateEvidence packet;
+                if (!input.empty() || key.award != award ||
+                    !adscoin::EncryptPrivateEvidence(genesis, key, evidence, *bytes, packet))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Recipient encryption failed");
+                DataStream wire{};
+                wire << packet;
+                packets.emplace_back(key.slot.node_id,
+                    std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
+            }
+            if (ConfirmedDisputeEvidence(node, award) != evidence ||
+                node.peerman->GetAdvertisingDisputeKeys(award) != keys)
+                throw JSONRPCError(RPC_MISC_ERROR, "Dispute assignment changed; retry");
+            adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+            UniValue result{UniValue::VARR};
+            for (const auto& [recipient, raw] : packets) {
+                const auto hash = adscoin::AdCreativeStore::Digest(raw);
+                if (!store.Put(hash, raw)) throw JSONRPCError(RPC_MISC_ERROR, "Encrypted evidence storage full");
+                UniValue item{UniValue::VOBJ};
+                item.pushKV("node", recipient.GetHex());
+                item.pushKV("content", hash.GetHex());
+                result.push_back(item);
+            }
+            return result;
+        },
+    };
 }
 
 RPCHelpMan putadvertisingdisputeevidence()
@@ -719,6 +777,7 @@ void RegisterAdvertisingDeliveryRPCCommands(CRPCTable& table)
         {"advertising", &fetchadvertisingcreative},
         {"advertising", &getadvertisingcreative},
         {"advertising", &putadvertisingdisputeevidence},
+        {"advertising", &encryptadvertisingdisputeevidence},
         {"advertising", &fetchadvertisingdisputeevidence},
         {"advertising", &serveadvertising},
         {"advertising", &prepareadvertisingevent},
