@@ -33,6 +33,7 @@ void RegisterMasternodeRPCCommands(CRPCTable &tableRPC);
 void RegisterCoinJoinRPCCommands(CRPCTable &tableRPC);
 void RegisterGovernanceRPCCommands(CRPCTable &tableRPC);
 void RegisterEvoRPCCommands(CRPCTable &tableRPC);
+void RegisterTreasuryRPCCommands(CRPCTable& tableRPC);
 void RegisterQuorumsRPCCommands(CRPCTable &tableRPC);
 
 #ifdef ENABLE_WALLET
@@ -62,6 +63,7 @@ static inline void RegisterAllCoreRPCCommands(CRPCTable &t)
     RegisterCoinJoinRPCCommands(t);
     RegisterGovernanceRPCCommands(t);
     RegisterEvoRPCCommands(t);
+    RegisterTreasuryRPCCommands(t);
     RegisterQuorumsRPCCommands(t);
 }
 
