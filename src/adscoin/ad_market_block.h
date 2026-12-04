@@ -53,7 +53,7 @@ public:
     }
     template <typename OpportunityPolicy, typename BidPolicy, typename AwardPolicy>
     [[nodiscard]] bool Award(const AdOpportunity& request, const std::vector<AdBid>& bids,
-        const AdAuctionAward& award, const AdPoADBatch& context,
+        const AdAuctionAward& award, const AdAwardContext& context,
         const std::map<uint256, AdNodeState>& snapshot, uint32_t max_bids,
         uint32_t expires_height, OpportunityPolicy&& allow_request,
         BidPolicy&& allow_bid, AwardPolicy&& allow_award) {
