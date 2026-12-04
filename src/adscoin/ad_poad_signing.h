@@ -3,6 +3,7 @@
 #ifndef ADSCOIN_AD_POAD_SIGNING_H
 #define ADSCOIN_AD_POAD_SIGNING_H
 #include <adscoin/ad_poad_batch.h>
+#include <iterator>
 
 namespace adscoin {
 // In-memory collection only. A certificate does not authorize payment
@@ -227,6 +228,21 @@ public:
         return result;
     }
 
+    [[nodiscard]] const AdQuorum* Quorum(const uint256& commitment) const {
+        const auto it = pending.find(commitment);
+        return it == pending.end() ? nullptr : &it->second.quorum;
+    }
+    [[nodiscard]] std::optional<AdQuorumSignature> FourthVote(const uint256& commitment) const {
+        const auto it = pending.find(commitment);
+        if (it == pending.end() || it->second.votes.size() < 4) return std::nullopt;
+        return std::next(it->second.votes.begin(), 3)->second;
+    }
+    [[nodiscard]] std::vector<uint256> FourVoteCommitments(const std::optional<uint256>& after) const {
+        std::vector<uint256> result;
+        for (auto it = after ? pending.upper_bound(*after) : pending.begin(); it != pending.end(); ++it)
+            if (it->second.votes.size() >= 4) result.push_back(it->first);
+        return result;
+    }
     [[nodiscard]] size_t VoteCount(const uint256& commitment) const {
         const auto it = pending.find(commitment);
         return it == pending.end() ? 0 : it->second.votes.size();
@@ -250,8 +266,7 @@ public:
     [[nodiscard]] std::optional<AdQuorumSignature> NextVote(
         const uint256& commitment, const std::optional<uint8_t>& after) const {
         const auto it = pending.find(commitment);
-        if (it == pending.end() || it->second.votes.size() >= AD_QUORUM_THRESHOLD)
-            return std::nullopt;
+        if (it == pending.end()) return std::nullopt;
         const auto& votes = it->second.votes;
         const auto vote = after ? votes.upper_bound(*after) : votes.begin();
         if (vote == votes.end()) return std::nullopt;
