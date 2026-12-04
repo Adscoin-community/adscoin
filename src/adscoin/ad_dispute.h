@@ -56,6 +56,39 @@ struct AdDisputeResolution {
         return h.GetHash();
     }
 };
+// A separate encryption key is authorized by the historical operator.
+ // This authorization is not a verifier decision and cannot be used as one.
+struct AdDisputeEncryptionKey {
+    uint8_t version{1};
+    uint256 award;
+    AdVerifierSlot slot;
+    std::array<uint8_t, 32> encryption_key{}; // X25519 public key
+    std::array<uint8_t, 65> signature{};
+    static constexpr size_t WIRE_SIZE = 1 + 32 + 32 * 3 + 8 + 32 + 65;
+    SERIALIZE_METHODS(AdDisputeEncryptionKey, obj) {
+        READWRITE(obj.version, obj.award, obj.slot, obj.encryption_key, obj.signature);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return version == 1 && !award.IsNull() && slot.ValidShape() &&
+            std::any_of(encryption_key.begin(), encryption_key.end(), [](uint8_t b) { return b != 0; });
+    }
+    [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/EncryptionKey/v1"} << genesis
+          << version << award << slot << encryption_key;
+        return h.GetHash();
+    }
+    [[nodiscard]] bool Verify(const uint256& genesis, const AdQuorum& quorum) const {
+        if (genesis.IsNull() || !ValidShape() || slot.anchor != quorum.anchor ||
+            slot.assignment != quorum.assignment || slot.anchor_height != quorum.anchor_height)
+            return false;
+        for (const auto& member : quorum.members)
+            if (member.id == slot.node_id && member.sequence == slot.operator_sequence)
+                return VerifyAdAwardSignature(Commitment(genesis), member.operator_key, signature);
+        return false;
+    }
+};
+
 struct AdDisputeVote {
     uint256 award;
     uint256 findings;

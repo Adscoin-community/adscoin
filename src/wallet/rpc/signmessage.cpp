@@ -718,6 +718,80 @@ RPCHelpMan getadvertisingresolutioncertificate()
     };
 }
 
+// The encryption key is generated and retained by the verifier's encryption
+// service. Only its public half crosses this RPC boundary.
+RPCHelpMan authorizeadvertisingdisputekey()
+{
+    return RPCHelpMan{"authorizeadvertisingdisputekey",
+        "Authorize a separate X25519 public key for a confirmed dispute as its assigned verifier.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID"},
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node ID"},
+            {"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "32-byte encryption public key owned by the verifier"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Signed encryption key authorization"},
+            {RPCResult::Type::STR_HEX, "commitment", "Domain-separated authorization commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            adscoin::AdDisputeEncryptionKey key;
+            key.award = ParseHashV(request.params[0], "award");
+            const auto id = ParseHashV(request.params[1], "node");
+            const auto& hex = request.params[2].get_str();
+            if (key.award.IsNull() || id.IsNull() || hex.size() != 64)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dispute encryption key");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes || bytes->size() != key.encryption_key.size())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption public key");
+            std::copy(bytes->begin(), bytes->end(), key.encryption_key.begin());
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            LOCK(cs_main);
+            const auto* tip = node->chainman->ActiveChain().Tip();
+            auto* evo = node->chainman->ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload())
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            const auto block = tip->GetBlockHash();
+            if (!policy || !disputes.IsAtTip(block) || !nodes.IsAtTip(block))
+                throw JSONRPCError(RPC_MISC_ERROR, "Dispute databases unavailable");
+            const auto state = disputes.ReadRecord(block, key.award);
+            if (!state || !state->Pending() || static_cast<uint32_t>(tip->nHeight) >= state->resolve_by)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "No active dispute");
+            const auto* anchor = tip->GetAncestor(static_cast<int>(state->opened_height));
+            if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "Dispute anchor unavailable");
+            const auto quorum = adscoin::ResolveAdQuorum(nodes, genesis, *tip, state->opened_height,
+                anchor->GetBlockHash(), state->Assignment(genesis), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) throw JSONRPCError(RPC_MISC_ERROR, "Dispute quorum unavailable");
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == id; });
+            if (member == quorum->members.end())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Not an assigned dispute verifier");
+            key.slot = {quorum->anchor, quorum->assignment, member->id, quorum->anchor_height, member->sequence};
+            if (!key.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid encryption key");
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            if (!SignAdWalletAuthorization(*wallet, key.Commitment(genesis),
+                    CKeyID{member->operator_key}, key.signature) || !key.Verify(genesis, *quorum))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Encryption key authorization failed");
+            DataStream wire{};
+            wire << key;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(wire));
+            result.pushKV("commitment", key.Commitment(genesis).GetHex());
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertisingresolution()
 {
     return RPCHelpMan{"signadvertisingresolution",
