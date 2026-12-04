@@ -84,6 +84,9 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
     argsman.AddArg("-walletbackupsdir=<dir>", "Specify full path to directory for automatic wallet backups (must exist)", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-adawardwallet=<name>", "Wallet explicitly authorized to automatically sign auction awards for -adawardkey", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adawardkey=<address>", "P2PKH signer address for automatic auction award authorization", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardmaxfee=<amt>", "Maximum miner fee for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardbudget=<amt>", "Lifetime miner fee budget for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adawardoutput=<amt>", "Ordinary self-payment output amount for automatic award registration", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adawardrole=<role>", "Automatic award signer role: advertiser or exchange", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifierwallet=<name>", "Wallet authorized to automatically sign PoAD proposals for -adverifiernode", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifiernode=<hex>", "Registered advertising verifier node ID for automatic PoAD voting", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);

@@ -1276,6 +1276,91 @@ void StartWallets(WalletContext& context)
             }, 2s);
         } else LogPrintf("Automatic advertising award signing: invalid signer or role\n");
     }
+    // Only the explicitly configured advertiser funds its jointly signed
+    // awards. The ordinary output returns to its own signer address.
+    if (context.args->IsArgSet("-adawardwallet") &&
+        context.args->GetArg("-adawardrole", "") == "advertiser" &&
+        context.args->IsArgSet("-adawardmaxfee") && context.args->IsArgSet("-adawardbudget") &&
+        context.args->IsArgSet("-adawardoutput")) {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        const auto* pk = std::get_if<PKHash>(&dest);
+        const auto fee = ParseMoney(context.args->GetArg("-adawardmaxfee", ""));
+        const auto budget = ParseMoney(context.args->GetArg("-adawardbudget", ""));
+        const auto amount = ParseMoney(context.args->GetArg("-adawardoutput", ""));
+        if (pk && fee && budget && amount && MoneyRange(*fee) && MoneyRange(*budget) &&
+            MoneyRange(*amount) && *fee > 0 && *budget > 0 && *amount > 0) {
+            const CKeyID key = ToKeyID(*pk);
+            auto cursor = std::make_shared<std::optional<uint256>>();
+            context.scheduler->scheduleEvery([&context, name, key, dest, fee = *fee,
+                budget = *budget, amount = *amount, cursor] {
+                auto* node = context.node_context;
+                if (!node || !node->peerman || !node->chainman || !node->mempool) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || wallet->IsLocked() ||
+                        !wallet->GetBroadcastTransactions() ||
+                        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    const auto page = node->peerman->ListCompletedAdvertisingAwards(key, *cursor, 8);
+                    if (!page) return;
+                    if (page->empty()) { cursor->reset(); return; }
+                    for (const auto& [commitment, bytes] : *page) {
+                        *cursor = commitment;
+                        try {
+                            DataStream input{Span<const uint8_t>{bytes}};
+                            const auto award = adscoin::DecodeAdPeerAward(input);
+                            if (!award) continue;
+                            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+                            const auto opportunity = award->request.Id(genesis);
+                            CMutableTransaction tx;
+                            CAmount actual_fee{0};
+                            bool replay{false};
+                            {
+                                LOCK(wallet->cs_wallet);
+                                if (!(wallet->IsMine(dest) & ISMINE_SPENDABLE)) return;
+                                WalletBatch batch(wallet->GetDatabase());
+                                replay = batch.HasFundedAdAward(genesis, opportunity);
+                                if (replay) {
+                                    std::pair<int64_t, CMutableTransaction> saved;
+                                    if (!batch.ReadFundedAdAward(genesis, opportunity, saved)) continue;
+                                    actual_fee = saved.first;
+                                    tx = std::move(saved.second);
+                                    if (actual_fee <= 0 || actual_fee > fee ||
+                                        tx.nType != TRANSACTION_ADSCOIN_AD_AWARD ||
+                                        tx.vExtraPayload != bytes) continue;
+                                }
+                            }
+                            bilingual_str error;
+                            if (!replay) {
+                                tx.nVersion = CTransaction::SPECIAL_VERSION;
+                                tx.nType = TRANSACTION_ADSCOIN_AD_AWARD;
+                                SetAdWalletPayload(tx, *award);
+                                if (!FundAdWalletTransaction(*wallet, tx,
+                                    CTxOut{amount, GetScriptForDestination(dest)}, actual_fee, error) ||
+                                    actual_fee <= 0 || actual_fee > fee) continue;
+                                LOCK(wallet->cs_wallet);
+                                if (wallet->IsLocked() || !wallet->SignTransaction(tx)) continue;
+                            }
+                            const auto signed_tx = MakeTransactionRef(tx);
+                            if (node->mempool->get(signed_tx->GetHash())) continue;
+                            const auto result = node::BroadcastTransactionWithAdmission(*node,
+                                signed_tx, error, fee, true, false, [&](CAmount exact_fee) {
+                                    LOCK(wallet->cs_wallet);
+                                    WalletBatch batch(wallet->GetDatabase());
+                                    return exact_fee > 0 && exact_fee <= fee &&
+                                        batch.ReserveAdAwardFee(genesis, opportunity, *signed_tx, exact_fee, budget);
+                                });
+                            if (result != TransactionError::OK && result != TransactionError::ALREADY_IN_CHAIN)
+                                LogPrint(BCLog::NET, "Automatic award registration deferred: %s\n", error.original);
+                            return; // one funded admission per tick
+                        } catch (const std::exception& e) {
+                            LogPrint(BCLog::NET, "Automatic award funding deferred: %s\n", e.what());
+                        }
+                    }
+                    return;
+                }
+            }, 2s);
+        } else LogPrintf("Automatic award registration: invalid fee budget or self output\n");
+    }
     if (context.args->IsArgSet("-adverifierwallet") &&
         context.args->IsArgSet("-adverifiernode")) {
         const auto name = context.args->GetArg("-adverifierwallet", "");

@@ -400,6 +400,39 @@ public:
         return TxnCommit();
     }
 
+    // Award funding is independent of settlement and penalty budgets.
+    // A saved transaction is immutable for the opportunity; no replacement
+    // can silently reserve additional fees after a crash.
+    bool HasFundedAdAward(const uint256& genesis, const uint256& opportunity) {
+        return m_batch->Exists(std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity)));
+    }
+    bool ReadFundedAdAward(const uint256& genesis, const uint256& opportunity,
+        std::pair<int64_t, CMutableTransaction>& saved) {
+        return m_batch->Read(std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity)), saved);
+    }
+    bool ReserveAdAwardFee(const uint256& genesis, const uint256& opportunity,
+        const CTransaction& tx, int64_t fee, int64_t limit) {
+        if (genesis.IsNull() || opportunity.IsNull() || fee <= 0 || limit <= 0 ||
+            HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adawardsignedv1"}, std::make_pair(genesis, opportunity));
+        const auto budget = std::make_pair(std::string{"adawardbudgetv1"}, genesis);
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit || fee > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool HasAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
     {
         return m_batch->Exists(std::make_pair(std::string{penalty ?

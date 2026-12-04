@@ -132,6 +132,12 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::vector<AdAwardPayload> Completed() const {
+        std::vector<AdAwardPayload> result;
+        for (const auto& [id, entry] : pending)
+            if (entry.advertiser && entry.exchange) result.push_back(entry.payload);
+        return result;
+    }
     [[nodiscard]] bool HasRole(const uint256& commitment, uint8_t role) const {
         const auto it = pending.find(commitment);
         return it != pending.end() && (role == 1 ? it->second.advertiser : it->second.exchange);

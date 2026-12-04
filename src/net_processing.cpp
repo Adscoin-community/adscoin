@@ -675,6 +675,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListCompletedAdvertisingAwards(const uint160& key, const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPrepareCertificate(const std::vector<uint8_t>& proposal_bytes, const uint256& commitment, uint32_t round) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -6628,6 +6629,45 @@ std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManager
         LogPrint(BCLog::NET, "Advertising award work unavailable: %s\n", e.what());
         return std::nullopt;
     }
+}
+
+std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManagerImpl::ListCompletedAdvertisingAwards(
+    const uint160& key, const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || now <= 0 || !tip || !evo || !evo->evodb ||
+        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        adscoin::AdChainState chain(*evo->evodb, params.hashGenesisBlock);
+        if (!chain.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = chain.Begin(*tip);
+        std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+        for (const auto& award : m_ad_award_signing.Completed()) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            const auto commitment = award.award.Commitment(params.hashGenesisBlock);
+            if (after && !( *after < commitment)) continue;
+            const auto signers = validator.ResolveAwardSigners(award);
+            if (!signers || signers->advertiser != key || !validator.Verify(award) ||
+                candidate->Market().ReadAward(award.award.Id(params.hashGenesisBlock))) continue;
+            DataStream stream{};
+            stream << award;
+            result.emplace_back(commitment, std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()));
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError&) { return std::nullopt; }
 }
 
 namespace {
