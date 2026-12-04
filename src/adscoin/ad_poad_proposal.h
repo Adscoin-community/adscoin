@@ -172,6 +172,29 @@ public:
     void Clear() { entries.clear(); }
 };
 
+inline std::optional<AdSettlement> CompleteAdPoADSettlement(
+    const uint256& genesis, const AdPoADSigningPool& signing,
+    const AdPoADPreparePool& prepares, const uint256& commitment)
+{
+    const auto cert = signing.Complete(genesis, commitment);
+    const auto fourth = signing.FourthVote(commitment);
+    const auto* quorum = signing.Quorum(commitment);
+    const auto* batch = signing.Batch(commitment);
+    const auto* events = signing.Events(commitment);
+    if (!cert || !fourth || !quorum || !batch || !events) return std::nullopt;
+    const auto prepare = prepares.Complete(genesis, *quorum, commitment, 0);
+    if (!prepare) return std::nullopt;
+    AdSettlement result;
+    result.version = 4;
+    result.batch = *batch;
+    result.events = *events;
+    result.certificate = *cert;
+    result.prepare = *prepare;
+    result.fourth = *fourth;
+    if (!VerifyAdSettlementCertificate(genesis, *quorum, result)) return std::nullopt;
+    return result;
+}
+
 struct AdPoADPreflight {
     AdQuorum quorum;
     AdSettlementAmounts amounts;
