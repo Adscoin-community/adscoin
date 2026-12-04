@@ -279,6 +279,13 @@ public:
             throw EvoDbInconsistencyError("Invalid campaign reservation budget");
         return {value.total, std::move(value.awards)};
     }
+    [[nodiscard]] AdReservedBudget BeginLedger(const uint256& parent) const {
+        auto records = ReadLazy(parent);
+        return AdReservedBudget(genesis, std::move(records),
+            [this, parent](const uint256& campaign) {
+                return ReadCampaignBudget(parent, campaign);
+            });
+    }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
             db.Exists(TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
