@@ -137,7 +137,7 @@ public:
     }
     template <typename CampaignReader, typename OpportunityPolicy, typename BidPolicy, typename AwardPolicy>
     [[nodiscard]] bool Stage(const AdOpportunity& request, const std::vector<AdBid>& bids,
-        const AdAuctionAward& award, const AdPoADBatch& context,
+        const AdAuctionAward& award, const AdAwardContext& context,
         const std::map<uint256, AdNodeState>& snapshot, uint32_t height, uint32_t max_bids,
         CampaignReader&& read_campaign, OpportunityPolicy&& allow_request,
         BidPolicy&& allow_bid, AwardPolicy&& allow_award) {
