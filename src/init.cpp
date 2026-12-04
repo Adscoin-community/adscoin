@@ -1393,6 +1393,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     nBytesPerSigOp = args.GetIntArg("-bytespersigop", nBytesPerSigOp);
 
+#ifndef ENABLE_WALLET
+    if (args.IsArgSet("-addeliverykeyfile"))
+        return InitError(Untranslated("Automatic delivery signing currently requires wallet support."));
+#endif
     if (!g_wallet_init_interface.ParameterInteraction()) return false;
 
     // Option to startup with mocktime set (used for regression testing):

@@ -69,7 +69,10 @@ endif()
 # Native delivery signing is available automatically when a supported crypto
 # provider is present; verification and external signatures remain independent.
 find_package(OpenSSL 1.1.1 QUIET COMPONENTS Crypto)
-if(TARGET OpenSSL::Crypto AND NOT WIN32)
+if(TARGET OpenSSL::Crypto)
   target_link_libraries(bitcoin_wallet PRIVATE OpenSSL::Crypto)
   target_compile_definitions(bitcoin_wallet PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
+  if(WIN32)
+    target_link_libraries(bitcoin_wallet PRIVATE advapi32)
+  endif()
 endif()
