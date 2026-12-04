@@ -154,95 +154,104 @@ inline bool CheckAdDisputeResolution(const uint256& genesis, const CTransaction&
 
 class AdDisputeLedger {
     const uint256 genesis;
-    struct Storage {
-        std::map<uint256, AdDisputeState> records;
-        std::map<uint256, std::set<uint256>> pending_by_campaign;
-        std::multimap<uint32_t, uint256> deadlines;
-    };
-    std::shared_ptr<Storage> storage;
-    void Detach() {
-        if (!storage.unique()) storage = std::make_shared<Storage>(*storage);
+    AdCowMap<AdDisputeState> records;
+    AdCowMap<std::set<uint256>> pending_by_campaign;
+    using Deadlines = std::multimap<uint32_t, uint256>;
+    std::shared_ptr<Deadlines> deadlines{std::make_shared<Deadlines>()};
+    void DetachDeadlines() {
+        if (!deadlines.unique()) deadlines = std::make_shared<Deadlines>(*deadlines);
     }
     void IndexPending(const uint256& id, const AdDisputeState& state) {
-        storage->pending_by_campaign[state.campaign].insert(id);
-        storage->deadlines.emplace(state.resolve_by, id);
+        const auto* existing = pending_by_campaign.Find(state.campaign);
+        auto ids = existing ? *existing : std::set<uint256>{};
+        ids.insert(id);
+        pending_by_campaign.Set(state.campaign, std::move(ids));
+        DetachDeadlines();
+        deadlines->emplace(state.resolve_by, id);
     }
     void RemovePending(const uint256& id, const AdDisputeState& state) {
-        auto it = storage->pending_by_campaign.find(state.campaign);
-        if (it != storage->pending_by_campaign.end()) {
-            it->second.erase(id);
-            if (it->second.empty()) storage->pending_by_campaign.erase(it);
-        }
-        auto [first, last] = storage->deadlines.equal_range(state.resolve_by);
+        const auto* existing = pending_by_campaign.Find(state.campaign);
+        if (!existing || !existing->count(id))
+            throw EvoDbInconsistencyError("Missing pending dispute campaign index");
+        auto ids = *existing;
+        ids.erase(id);
+        if (ids.empty()) pending_by_campaign.Erase(state.campaign);
+        else pending_by_campaign.Set(state.campaign, std::move(ids));
+        DetachDeadlines();
+        auto [first, last] = deadlines->equal_range(state.resolve_by);
         for (auto d = first; d != last; ++d) {
-            if (d->second == id) { storage->deadlines.erase(d); break; }
+            if (d->second == id) { deadlines->erase(d); return; }
         }
+        throw EvoDbInconsistencyError("Missing pending dispute deadline");
     }
 public:
     AdDisputeLedger(const uint256& chain_genesis, std::map<uint256, AdDisputeState> parent)
-        : genesis(chain_genesis), storage(std::make_shared<Storage>()) {
-        storage->records = std::move(parent);
+        : genesis(chain_genesis) {
         if (genesis.IsNull()) throw EvoDbInconsistencyError("Invalid dispute chain");
-        for (const auto& [id, record] : storage->records) {
+        for (const auto& [id, record] : parent) {
             if (!record.ValidShape() || id != record.opening.award_id)
                 throw EvoDbInconsistencyError("Invalid dispute record");
             if (record.Pending()) IndexPending(id, record);
         }
+        records = AdCowMap<AdDisputeState>(std::move(parent));
     }
     // Timeout does not establish fraud or authorize payment. The expired
     // award remains blocked; ordinary reservation expiry releases its funds.
     void Expire(uint32_t height) {
-        if (storage->deadlines.empty() || storage->deadlines.begin()->first >= height) return;
-        Detach();
-        while (!storage->deadlines.empty() && storage->deadlines.begin()->first < height) {
-            const auto id = storage->deadlines.begin()->second;
-            auto& state = storage->records.at(id);
+        while (!deadlines->empty() && deadlines->begin()->first < height) {
+            const auto id = deadlines->begin()->second;
+            const auto* found = records.Find(id);
+            if (!found || !found->Pending() || found->resolve_by != deadlines->begin()->first)
+                throw EvoDbInconsistencyError("Invalid dispute deadline index");
+            auto state = *found;
             RemovePending(id, state);
             state.verdict = static_cast<uint8_t>(AdDisputeVerdict::EXPIRED);
             state.resolution = state.TimeoutCommitment(genesis);
             state.resolved_height = height;
+            records.Set(id, state);
         }
     }
     [[nodiscard]] bool BlocksSettlement(const uint256& id) const {
-        const auto it = storage->records.find(id);
-        return it != storage->records.end() && it->second.verdict !=
+        const auto* state = records.Find(id);
+        return state && state->verdict !=
             static_cast<uint8_t>(AdDisputeVerdict::UPHOLD_AWARD);
     }
     [[nodiscard]] bool PendingAward(const uint256& id) const {
-        const auto it = storage->records.find(id);
-        return it != storage->records.end() && it->second.Pending();
+        const auto* state = records.Find(id);
+        return state && state->Pending();
     }
     [[nodiscard]] bool PendingCampaign(const uint256& campaign) const {
-        return storage->pending_by_campaign.count(campaign) != 0;
+        return pending_by_campaign.Contains(campaign);
     }
     [[nodiscard]] bool Open(const CTransaction& tx, const AdAwardRecord& award,
         const AdCampaignState& campaign, const AdBudgetReservation& reservation,
         uint32_t height, uint32_t resolve_by) {
         const auto state = BuildAdDispute(genesis, tx, award, campaign, reservation, height, resolve_by);
-        if (!state || storage->records.count(state->opening.award_id)) return false;
-        Detach();
-        storage->records.emplace(state->opening.award_id, *state);
+        if (!state || records.Contains(state->opening.award_id)) return false;
+        records.Set(state->opening.award_id, *state);
         IndexPending(state->opening.award_id, *state);
         return true;
     }
     [[nodiscard]] bool Resolve(const CTransaction& tx, const AdQuorum& quorum, uint32_t height) {
         const auto p = DecodeAdDisputePayload<AdDisputeResolution>(tx, TRANSACTION_ADSCOIN_AD_RESOLUTION);
         if (!p) return false;
-        const auto it = storage->records.find(p->award_id);
-        if (it == storage->records.end() || !CheckAdDisputeResolution(genesis, tx, it->second, quorum, height))
+        const auto* found = records.Find(p->award_id);
+        if (!found || !CheckAdDisputeResolution(genesis, tx, *found, quorum, height))
             return false;
-        auto next = it->second;
+        auto next = *found;
         next.verdict = p->verdict;
         next.resolution = p->Commitment(genesis);
         next.resolved_height = height;
         if (!next.ValidShape()) return false;
-        Detach();
-        auto& updated = storage->records.at(p->award_id);
-        RemovePending(p->award_id, updated);
-        updated = next;
+        RemovePending(p->award_id, *found);
+        records.Set(p->award_id, next);
         return true;
     }
-    [[nodiscard]] const std::map<uint256, AdDisputeState>& Records() const { return storage->records; }
+    [[nodiscard]] std::optional<AdDisputeState> Read(const uint256& id) const {
+        const auto* value = records.Find(id);
+        return value ? std::optional<AdDisputeState>{*value} : std::nullopt;
+    }
+    [[nodiscard]] std::map<uint256, AdDisputeState> Records() const { return records.Materialize(); }
 };
 }
 #endif
