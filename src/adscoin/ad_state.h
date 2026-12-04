@@ -23,12 +23,13 @@ struct AdCampaignState {
     uint256 last_settlement_txid;
     uint256 refund_txid;
     uint32_t refunded_height{0};
+    uint32_t settlement_sequence{0};
     [[nodiscard]] bool IsRefunded() const { return !refund_txid.IsNull(); }
     [[nodiscard]] bool IsOpen() const { return !IsRefunded() && remaining > 0; }
     SERIALIZE_METHODS(AdCampaignState, obj) {
         READWRITE(obj.campaign, obj.escrow, obj.registered_height, obj.remaining, obj.settled,
                   obj.refunded, obj.escrow_height, obj.last_settlement_height,
-                  obj.last_settlement_txid, obj.refund_txid, obj.refunded_height);
+                  obj.last_settlement_txid, obj.refund_txid, obj.refunded_height, obj.settlement_sequence);
     }
     [[nodiscard]] bool ValidShape() const {
         if (!campaign.ValidShape() || registered_height == 0 ||
@@ -37,8 +38,8 @@ struct AdCampaignState {
             settled > campaign.budget || refunded > campaign.budget - settled ||
             remaining != campaign.budget - settled - refunded) return false;
         if (settled == 0) {
-            if (!last_settlement_txid.IsNull() || last_settlement_height != 0) return false;
-        } else if (last_settlement_txid.IsNull() ||
+            if (!last_settlement_txid.IsNull() || last_settlement_height != 0 || settlement_sequence != 0) return false;
+        } else if (settlement_sequence == 0 || last_settlement_txid.IsNull() ||
                    last_settlement_height <= registered_height ||
                    last_settlement_height >= campaign.expiry_height) return false;
         if (IsRefunded()) {
