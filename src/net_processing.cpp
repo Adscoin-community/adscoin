@@ -7,6 +7,7 @@
 
 #include <addrman.h>
 #include <adscoin/ad_peer_cache.h>
+#include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_bid_book.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_poad_proposal.h>
@@ -672,6 +673,7 @@ public:
     void RelayInv(const CInv& inv) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayInv(const CInv& inv, const int minProtoVersion) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -945,6 +947,22 @@ private:
 
     const Options m_opts;
     adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
+    // At most 16 outstanding content requests globally, each to at most
+    // four eligible peers. Responses are authorized by both hash and peer.
+    struct CreativeRequest {
+        std::chrono::steady_clock::time_point deadline;
+        std::set<NodeId> peers;
+    };
+    std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_creative_send_next GUARDED_BY(g_msgproc_mutex){};
+    void PruneCreativeRequests(std::chrono::steady_clock::time_point now)
+        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
+    {
+        for (auto it = m_ad_creative_requests.begin(); it != m_ad_creative_requests.end();) {
+            if (it->second.deadline <= now) it = m_ad_creative_requests.erase(it);
+            else ++it;
+        }
+    }
     adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
     adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
     adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
@@ -4578,6 +4596,42 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    if (msg_type == NetMsgType::ADGETCREATIVE || msg_type == NetMsgType::ADCREATIVE) {
+        if (peer->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            pfrom.IsBlockOnlyConn() || pfrom.IsFeelerConn() || pfrom.IsAddrFetchConn() ||
+            RejectIncomingTxs(pfrom) || m_opts.ignore_incoming_txs ||
+            m_chainman.IsInitialBlockDownload()) return;
+        const auto now = std::chrono::steady_clock::now();
+        PruneCreativeRequests(now);
+        adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+        if (msg_type == NetMsgType::ADGETCREATIVE) {
+            if (vRecv.size() != 32 || !m_ad_peer_cache.Admit(pfrom.GetId(), vRecv.size()) ||
+                now < m_ad_creative_send_next || pfrom.fPauseSend || pfrom.fDisconnect) return;
+            uint256 hash;
+            vRecv >> hash;
+            if (hash.IsNull()) return;
+            // Globally pace disk reads even for missing content.
+            m_ad_creative_send_next = now + std::chrono::milliseconds{500};
+            const auto bytes = store.Read(hash);
+            if (!bytes || !m_ad_peer_cache.AdmitOutbound(32 + GetSerializeSize(*bytes))) return;
+            MakeAndPushMessage(pfrom, NetMsgType::ADCREATIVE, hash, *bytes);
+        } else {
+            if (vRecv.size() <= 32 || vRecv.size() > 32 + 5 + adscoin::AdCreativeStore::MAX_BYTES) return;
+            uint256 hash;
+            vRecv >> hash;
+            auto pending = m_ad_creative_requests.find(hash);
+            if (pending == m_ad_creative_requests.end() || !pending->second.peers.erase(pfrom.GetId())) return;
+            // Inspect the bounded length before allocating the content buffer.
+            const auto size = ReadCompactSize(vRecv);
+            if (!size || size > adscoin::AdCreativeStore::MAX_BYTES || size != vRecv.size()) return;
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));
+            vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(bytes.data()), bytes.size()});
+            if (adscoin::AdCreativeStore::Digest(bytes) != hash) return;
+            if (store.Read(hash) || store.Put(hash, bytes)) m_ad_creative_requests.erase(pending);
+        }
+        return;
+    }
+
     if (msg_type == NetMsgType::ADREQUEST || msg_type == NetMsgType::ADBID ||
         msg_type == NetMsgType::ADAWARD || msg_type == NetMsgType::ADAWARDSIG ||
         msg_type == NetMsgType::ADEQUIVOCATION || msg_type == NetMsgType::ADPOADVIEW || msg_type == NetMsgType::ADPOADPREP || msg_type == NetMsgType::ADPOADPROP || msg_type == NetMsgType::ADPOADVOTE || msg_type == NetMsgType::ADPOADCERT) {
@@ -6536,6 +6590,31 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
         peer.m_addr_known = std::make_unique<CRollingBloomFilter>(5000, 0.001);
     }
 
+    return true;
+}
+
+bool PeerManagerImpl::RequestAdvertisingCreative(const uint256& hash)
+{
+    if (hash.IsNull() || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return false;
+    LOCK(g_msgproc_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    PruneCreativeRequests(now);
+    if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash)) return true;
+    if (m_ad_creative_requests.count(hash)) return true;
+    if (m_ad_creative_requests.size() >= 16) return false;
+    CreativeRequest request{now + std::chrono::seconds{20}, {}};
+    m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
+        if (request.peers.size() >= 4 || !target->fSuccessfullyConnected ||
+            target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
+            target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
+        const auto remote = GetPeerRef(target->GetId());
+        if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION ||
+            !m_ad_peer_cache.AdmitOutbound(32)) return;
+        MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
+        request.peers.insert(target->GetId());
+    });
+    if (request.peers.empty()) return false;
+    m_ad_creative_requests.emplace(hash, std::move(request));
     return true;
 }
 

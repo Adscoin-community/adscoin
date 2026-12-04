@@ -232,6 +232,7 @@ public:
     /** Relay transaction to all peers. */
     virtual void RelayTransaction(const uint256& txid) = 0;
 
+    virtual bool RequestAdvertisingCreative(const uint256& hash) { return false; }
     // Submit a serialized signed advertising message through normal admission.
     // Return nullopt on acceptance, otherwise a local diagnostic.
     virtual std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) { return std::string{"Advertising unavailable"}; }

@@ -111,6 +111,30 @@ RPCHelpMan putadvertisingcreative()
     };
 }
 
+RPCHelpMan fetchadvertisingcreative()
+{
+    return RPCHelpMan{"fetchadvertisingcreative",
+        "Request a missing creative from connected advertising peers. Poll getadvertisingcreative for verified data.",
+        {{"creative", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Creative hash"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "available", "Verified local content exists"},
+            {RPCResult::Type::BOOL, "requested", "Request queued or already pending"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto hash = ParseHashV(request.params[0], "creative");
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            const bool available = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash).has_value();
+            const bool requested = !available && node && node->peerman &&
+                node->peerman->RequestAdvertisingCreative(hash);
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("available", available);
+            result.pushKV("requested", requested);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan getadvertisingcreative()
 {
     return RPCHelpMan{"getadvertisingcreative",
