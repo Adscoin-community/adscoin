@@ -276,6 +276,94 @@ RPCHelpMan treasurycreatevote()
             return result;
         }};
 }
+RPCHelpMan treasurycreatespend()
+{
+    return RPCHelpMan{"treasurycreatespend",
+        "Construct an unsigned treasury spend from a confirmed approved proposal and explicitly selected confirmed treasury outpoints. Selects the latest eligible mined quorum at the current tip and returns change to treasury. Does not reserve coins, sign or broadcast.",
+        {{"proposalid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Approved proposal identifier"},
+         {"inputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "Confirmed treasury outpoints",
+            {{"input", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "Outpoint",
+                {{"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Transaction ID"},
+                 {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Output index"}}}}},
+         {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Exact fee in ADS"}},
+        RPCResult{RPCResult::Type::OBJ_DYN, "", "Unsigned spend candidate", {{RPCResult::Type::ANY, "", "Result field"}}},
+        RPCExamples{""},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto id = ParseHashV(request.params[0], "proposalid");
+            const auto& inputs = request.params[1].get_array();
+            const auto fee = AmountFromValue(request.params[2]);
+            if (inputs.empty() || inputs.size() > 1000 || !MoneyRange(fee))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected 1 to 1000 inputs and a valid fee");
+            auto& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            auto& chainstate = chainman.ActiveChainstate();
+            const auto* tip = chainstate.m_chain.Tip();
+            const auto& params = chainman.GetConsensus();
+            if (!tip || tip->nHeight <= 0 ||
+                !adscoin::TreasurySpendActiveAt(int64_t{tip->nHeight} + 1, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Treasury spending unavailable");
+            const auto height = static_cast<uint32_t>(tip->nHeight) + 1;
+            adscoin::TreasuryDb db{chainstate.m_special_tx.TreasuryDatabase()};
+            adscoin::TreasuryProposalState record;
+            if (!db.IsAtTip(tip->GetBlockHash()) || !db.Read(id, record) ||
+                !record.proposal.ValidShape() || record.proposal.Id(params.hashGenesisBlock) != id ||
+                !record.Approved(height) || fee > record.proposal.max_fee)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Proposal not approved or fee exceeds limit");
+            auto& processor = chainstate.m_special_tx.QuorumBlockProcessor();
+            bool unreadable = false;
+            const auto bases = processor.GetMinedCommitmentsUntilBlock(adscoin::TREASURY_QUORUM_TYPE, tip, 1, &unreadable);
+            if (unreadable || bases.empty() || !bases.front())
+                throw JSONRPCError(RPC_MISC_ERROR, "Eligible treasury quorum unavailable");
+            adscoin::TreasuryAuthorization auth;
+            auth.proposal_id = id;
+            auth.epoch_height = static_cast<uint32_t>(tip->nHeight);
+            auth.expiry_height = std::min(record.proposal.expiry_height,
+                auth.epoch_height + adscoin::TREASURY_AUTH_MAX_LIFETIME);
+            auth.quorum_hash = bases.front()->GetBlockHash();
+            auth.fee = fee;
+            CMutableTransaction raw;
+            raw.nVersion = CTransaction::SPECIAL_VERSION;
+            raw.nType = TRANSACTION_ADSCOIN_TREASURY_SPEND;
+            raw.vout = record.proposal.payouts;
+            CAmount required = fee, total = 0;
+            for (const auto& out : raw.vout) {
+                if (out.nValue > MAX_MONEY - required)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Payout total overflow");
+                required += out.nValue;
+            }
+            std::set<COutPoint> seen;
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                const auto& input = inputs[i].get_obj();
+                const COutPoint outpoint{ParseHashV(input["txid"], "txid"), input["vout"].getInt<uint32_t>()};
+                const auto& coin = chainstate.CoinsTip().AccessCoin(outpoint);
+                if (!seen.insert(outpoint).second || coin.IsSpent() ||
+                    !adscoin::IsTreasuryScript(coin.out.scriptPubKey) ||
+                    coin.nHeight >= height || (coin.IsCoinBase() && height - coin.nHeight < COINBASE_MATURITY) ||
+                    coin.out.nValue <= 0 || !MoneyRange(coin.out.nValue) || coin.out.nValue > MAX_MONEY - total)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid, immature, duplicate or spent treasury input");
+                total += coin.out.nValue;
+                raw.vin.emplace_back(outpoint);
+            }
+            if (total < required) throw JSONRPCError(RPC_INVALID_PARAMETER, "Insufficient selected treasury inputs");
+            if (total > required) raw.vout.emplace_back(total - required, adscoin::TreasuryScript());
+            DataStream payload;
+            payload << auth;
+            for (auto b : payload) raw.vExtraPayload.push_back(static_cast<uint8_t>(b));
+            const CTransaction tx{raw};
+            if (!adscoin::CheckTreasurySigningCandidate(params.hashGenesisBlock, tx, record, *tip,
+                    processor, chainstate.CoinsTip()))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Constructed spend fails treasury authorization rules");
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("proposalid", id.GetHex());
+            result.pushKV("quorumhash", auth.quorum_hash.GetHex());
+            result.pushKV("epochheight", auth.epoch_height);
+            result.pushKV("expiryheight", auth.expiry_height);
+            result.pushKV("requestid", adscoin::TreasuryRequestId(params.hashGenesisBlock, auth).GetHex());
+            result.pushKV("messagehash", adscoin::TreasuryAuthorizationHash(params.hashGenesisBlock, tx, auth).GetHex());
+            result.pushKV("hex", EncodeHexTx(tx));
+            return result;
+        }};
+}
 }
 void RegisterTreasuryRPCCommands(CRPCTable& t)
 {
@@ -285,6 +373,7 @@ void RegisterTreasuryRPCCommands(CRPCTable& t)
         {"treasury", &treasuryauthorize},
         {"treasury", &treasurycreateproposal},
         {"treasury", &treasurycreatevote},
+        {"treasury", &treasurycreatespend},
     };
     for (const auto& c : commands) t.appendCommand(c.name, &c);
 }
