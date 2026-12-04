@@ -6689,11 +6689,17 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
 void PeerManagerImpl::PrefetchAdvertisingCreatives()
 {
     const auto configured = gArgs.GetArg("-addeliverynode", "");
-    if (configured.size() != 64 || !IsHex(configured) ||
-        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
-    const auto delivery = uint256S(configured);
-    if (delivery.IsNull()) return;
+    if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    uint256 delivery;
+    if (!configured.empty()) {
+        if (configured.size() != 64 || !IsHex(configured)) return;
+        delivery = uint256S(configured);
+        if (delivery.IsNull()) return;
+    }
     const auto now = std::chrono::steady_clock::now();
+    // Relay-only nodes need reclamation too, but must not initiate delivery
+    // prefetches. Protect live awards across all delivery nodes.
+    if (delivery.IsNull() && now < m_ad_creative_reclaim_next) return;
     std::map<uint256, uint64_t> active;
     std::optional<std::set<uint256>> reclaim;
     uint256 reclaim_tip;
@@ -6734,9 +6740,13 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
                     throw std::runtime_error("Missing indexed advertising award");
                 ++m_ad_creative_scan_offset;
                 ++visited;
-                if (record->award.delivery_id != delivery ||
-                    record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
-                active.emplace(record->award.creative_hash, record->award.latest_ms);
+                if (record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
+                if (!delivery.IsNull() && record->award.delivery_id == delivery) {
+                    auto& deadline = active[record->award.creative_hash];
+                    deadline = std::max(deadline, record->award.latest_ms);
+                }
+                // Relay caches may be the only reachable copy for another
+                // delivery node. Protect every live confirmed award.
                 if (m_ad_creative_scan_protected.size() >= 65536 &&
                     !m_ad_creative_scan_protected.count(record->award.creative_hash)) {
                     m_ad_creative_scan_overflow = true;
@@ -6782,6 +6792,7 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
                 m_ad_creative_reclaim_next = now;
         }
     }
+    if (delivery.IsNull()) return;
     for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {
         if (it->second + std::chrono::minutes{5} < now) it = m_ad_creative_retry.erase(it);
         else ++it;
