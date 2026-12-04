@@ -3,6 +3,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <key_io.h>
+#include <wallet/ad_transaction.h>
+#include <limits>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <wallet/walletdb.h>
@@ -83,6 +85,115 @@ RPCHelpMan signmessage()
 }
 // Only sign typed advertising commitments, never an arbitrary caller hash.
 // This creates an authorization, not a reservation or an on-chain transaction.
+// Entry point for a real publisher placement request. The application supplies
+// a unique request nonce so retries refer to the same opportunity identity.
+RPCHelpMan requestadvertising()
+{
+    return RPCHelpMan{"requestadvertising",
+        "Construct, authorize and submit an advertising opportunity using the active chain epoch. Call only for a real placement request.",
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Publisher P2PKH wallet address"},
+            {"placement_nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Registered placement nonce"},
+            {"nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unique application request nonce"},
+            {"exchange", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Exchange node ID"},
+            {"delivery", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery node ID"},
+            {"delivery_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery Ed25519 public key"},
+            {"event", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 impression, 2 click, 3 conversion"},
+            {"reserve", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Minimum bid"},
+            {"auction_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Auction duration in milliseconds"},
+            {"delivery_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Delivery window after close in milliseconds"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "opportunity", "Stable opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "payload", "Signed request for recovery or inspection"},
+            {RPCResult::Type::NUM, "closes_ms", "Auction closing time"},
+            {RPCResult::Type::NUM, "delivery_end_ms", "Delivery deadline"},
+            {RPCResult::Type::BOOL, "accepted", "Accepted by local advertising admission"},
+            {RPCResult::Type::STR, "error", "Admission diagnostic; empty on success"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman || !node->peerman)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pk = std::get_if<PKHash>(&dest);
+            if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Publisher P2PKH address required");
+            const CKeyID key = ToKeyID(*pk);
+            adscoin::AdPeerRequest message;
+            message.placement_nonce = ParseHashV(request.params[1], "placement_nonce");
+            auto& r = message.opportunity;
+            r.nonce = ParseHashV(request.params[2], "nonce");
+            r.exchange_id = ParseHashV(request.params[3], "exchange");
+            r.delivery_id = ParseHashV(request.params[4], "delivery");
+            const auto delivery_key = TryParseHex<unsigned char>(request.params[5].get_str());
+            if (!delivery_key || delivery_key->size() != r.delivery_key.size())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery public key");
+            std::copy(delivery_key->begin(), delivery_key->end(), r.delivery_key.begin());
+            const auto event = request.params[6].getInt<int>();
+            if (event < 1 || event > 3) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid event type");
+            r.event_type = static_cast<uint8_t>(event);
+            r.reserve = AmountFromValue(request.params[7]);
+            const auto auction_ms = request.params[8].getInt<int64_t>();
+            const auto delivery_ms = request.params[9].getInt<int64_t>();
+            if (auction_ms <= 0 || delivery_ms <= 0 || r.reserve <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Positive durations and reserve required");
+            const auto& params = Params().GetConsensus();
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                const auto now = GetTime<std::chrono::milliseconds>().count();
+                if (!tip || !evo || !evo->evodb || now <= 0 || tip->nHeight < 0 ||
+                    node->chainman->IsInitialBlockDownload() ||
+                    !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                if (!policy || uint64_t(auction_ms) > policy->max_auction_ms ||
+                    uint64_t(delivery_ms) > policy->max_delivery_ms ||
+                    uint64_t(auction_ms) > uint64_t(std::numeric_limits<int64_t>::max() - now) ||
+                    uint64_t(delivery_ms) > uint64_t(std::numeric_limits<int64_t>::max() - now - auction_ms))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Durations exceed advertising policy");
+                const auto epoch = adscoin::AdEpochAt(policy->epochs, static_cast<uint32_t>(tip->nHeight) + 1);
+                const auto anchor_height = epoch ? adscoin::AdEpochAnchor(policy->epochs, *epoch) : std::nullopt;
+                const auto* anchor = anchor_height && *anchor_height <= static_cast<uint32_t>(tip->nHeight)
+                    ? tip->GetAncestor(static_cast<int>(*anchor_height)) : nullptr;
+                if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "No eligible epoch anchor");
+                r.epoch = *epoch;
+                r.anchor_height = *anchor_height;
+                r.anchor = anchor->GetBlockHash();
+                r.publisher_key = key;
+                r.publisher_id = adscoin::AdPublisherId(params.hashGenesisBlock, key);
+                r.placement_id = adscoin::AdPlacementId(params.hashGenesisBlock, r.publisher_id, message.placement_nonce);
+                r.opens_ms = static_cast<uint64_t>(now);
+                r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
+                r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
+                const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, r.opens_ms);
+                if (!validator.Ready() || !validator.CanSign(message, key))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Placement or delivery assignment rejected");
+                LOCK(wallet->cs_wallet);
+                EnsureWalletIsUnlocked(*wallet);
+                if (!SignAdWalletAuthorization(*wallet, r.Commitment(params.hashGenesisBlock), key, r.signature))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher authorization failed");
+            }
+            DataStream output{};
+            output << message;
+            const auto payload_hex = HexStr(output);
+            const auto error = node->peerman->SubmitAdvertising(NetMsgType::ADREQUEST, output);
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("opportunity", r.Id(params.hashGenesisBlock).GetHex());
+            result.pushKV("payload", payload_hex);
+            result.pushKV("closes_ms", static_cast<int64_t>(r.closes_ms));
+            result.pushKV("delivery_end_ms", static_cast<int64_t>(r.delivery_end_ms));
+            result.pushKV("accepted", !error);
+            result.pushKV("error", error.value_or(""));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertising()
 {
     return RPCHelpMan{"signadvertising",
