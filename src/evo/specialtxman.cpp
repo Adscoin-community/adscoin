@@ -4,6 +4,7 @@
 
 #include <evo/specialtxman.h>
 #include <adscoin/treasury_payload.h>
+#include <adscoin/treasury_block.h>
 
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
@@ -308,8 +309,8 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
         case TRANSACTION_ADSCOIN_TREASURY_PROPOSAL:
         case TRANSACTION_ADSCOIN_TREASURY_VOTE:
             // Block-ordered state validation is performed by Chainstate.
-            // Mempool remains closed until its own overlay is integrated.
-            if (!chain || !pindexPrev ||
+            // Mempool/template policy requires a confirmed proposal for votes.
+            if (!pindexPrev ||
                 !adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
                 tx.IsCoinBase() || adscoin::HasTreasuryOutput(tx))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-disabled");
@@ -317,6 +318,21 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
                     ? !adscoin::DecodeTreasuryProposal(tx)
                     : !adscoin::DecodeTreasuryVote(tx))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
+            if (!chain) {
+                // No DB initialization or writes during admission. Governance
+                // relay starts only after the activation block has connected.
+                try {
+                    adscoin::TreasuryDb db{m_evodb};
+                    if (!db.IsAtTip(pindexPrev->GetBlockHash()))
+                        return state.Error("Treasury parent state unavailable");
+                    adscoin::TreasuryBlockContext context{db, *pindexPrev,
+                        m_consensus_params.hashGenesisBlock, m_dmnman, m_qblockman};
+                    if (!context.Process(tx, view))
+                        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-state");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
             return true;
         case TRANSACTION_PROVIDER_REGISTER:
             return CheckProRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
