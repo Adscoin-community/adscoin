@@ -11,6 +11,7 @@
 #include <validation.h>
 #include <adscoin/subsidy.h>
 #include <adscoin/treasury.h>
+#include <adscoin/treasury_block.h>
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
@@ -305,7 +306,10 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
-    if (adscoin::IsTreasuryTransaction(tx)) {
+    const bool treasury_governance = pindexPrev &&
+        adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, consensusParams);
+    if (adscoin::IsTreasuryTransaction(tx) &&
+        adscoin::ViolatesTreasuryGovernanceGate(tx, treasury_governance)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
     }
     if (adscoin::HasTreasuryOutput(tx)) {
@@ -337,7 +341,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_ASSET_UNLOCK &&
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
-                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                !(treasury_governance && adscoin::IsTreasuryGovernance(tx))) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -2333,11 +2338,19 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
         }
     }
 
-    // No valid block can contain treasury records while the gate is closed.
-    // Do not silently disconnect such a block without the required state undo.
+    const auto& treasury_params = m_chainman.GetConsensus();
+    const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, treasury_params);
     for (const auto& tx : block.vtx) {
-        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
-            LogError("DisconnectBlock(): unexpected treasury state while disabled\n");
+        if (adscoin::ViolatesTreasuryGovernanceGate(*tx, treasury_governance)) {
+            LogError("DisconnectBlock(): unexpected treasury state\n");
+            return DISCONNECT_FAILED;
+        }
+    }
+    if (treasury_governance) {
+        adscoin::TreasuryDb treasury_db{m_evoDb};
+        if (!treasury_db.Disconnect(pindex->GetBlockHash(), pindex->pprev->GetBlockHash(),
+                pindex->nHeight == treasury_params.adscoinTreasuryHeight)) {
+            LogError("DisconnectBlock(): treasury undo unavailable\n");
             return DISCONNECT_FAILED;
         }
     }
@@ -2576,19 +2589,27 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     }
     m_chainman.num_blocks_total++;
 
-    // A scheduled activation is not yet supported by the complete chainstate
-    // implementation. Treat this as a local software/configuration error,
-    // not a peer's invalid block. Never silently continue with old issuance.
-    if (adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus())) {
-        return state.Error("AdsCoin treasury activation requires completed consensus integration");
-    }
-
-    // Enforce the closed treasury gate even when contextual validation was
-    // skipped (reindex-chainstate or an already cached CheckBlock result).
+    const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus());
     for (const auto& tx : block.vtx) {
-        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
+        if (adscoin::ViolatesTreasuryGovernanceGate(*tx, treasury_governance)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
         }
+    }
+
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    std::optional<adscoin::TreasuryBlockContext> treasury_context;
+    if (treasury_governance) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params.GetConsensus(), Consensus::DEPLOYMENT_DIP0003)) {
+            return state.Error("Treasury governance requires an EvoDB block transaction and DIP3");
+        }
+        if (pindex->nHeight == params.GetConsensus().adscoinTreasuryHeight) {
+            if (!treasury_db.Initialize(hashPrevBlock)) return state.Error("Treasury DB initialization failed");
+        } else if (!treasury_db.IsAtTip(hashPrevBlock)) {
+            return state.Error("Treasury DB parent mismatch");
+        }
+        treasury_context.emplace(treasury_db, *pindex->pprev, params.GetConsensus().hashGenesisBlock,
+            m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
     }
 
     // Special case for the genesis block, skipping connection of its transactions
@@ -2811,6 +2832,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             control.Add(std::move(vChecks));
         }
 
+        if (treasury_context && adscoin::IsTreasuryGovernance(tx)) {
+            try {
+                if (!treasury_context->Process(tx, view)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-governance-state");
+                }
+            } catch (const EvoDbInconsistencyError& e) {
+                return state.Error(e.what());
+            }
+        }
+
         CTxUndo undoDummy;
         if (i > 0) {
             blockundo.vtxundo.emplace_back();
@@ -2926,6 +2957,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     if (fJustCheck)
         return true;
+
+    if (treasury_context) {
+        try {
+            if (!treasury_context->Stage(block_hash)) return state.Error("Treasury state staging failed");
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
 
     const auto time_6{SteadyClock::now()};
 
@@ -5208,6 +5247,13 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
     CBlock block;
     if (!m_blockman.ReadBlockFromDisk(block, *pindex)) {
         LogError("RollforwardBlock(): ReadBlockFromDisk failed at %d, hash=%s\n", pindex->nHeight, pindex->GetBlockHash().ToString());
+        return false;
+    }
+
+    // Interrupted-flush replay is not yet safe for active treasury state.
+    // Refuse recovery rather than advancing the UTXO tip alone.
+    if (adscoin::TreasuryScheduledAt(pindex->nHeight, m_chainman.GetConsensus())) {
+        LogError("RollforwardBlock(): treasury recovery requires reindex\n");
         return false;
     }
 
