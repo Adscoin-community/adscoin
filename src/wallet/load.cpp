@@ -14,6 +14,7 @@
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_exchange_heartbeat.h>
 #include <wallet/ad_transaction.h>
 #include <key_io.h>
 #include <validation.h>
@@ -1373,6 +1374,51 @@ void StartWallets(WalletContext& context)
         const uint8_t role = role_name == "advertiser" ? 1 : role_name == "exchange" ? 2 : 0;
         if (pk && role) {
             const CKeyID key = ToKeyID(*pk);
+            if (role == 2) {
+                context.scheduler->scheduleEvery([&context, name, key] {
+                    auto* node = context.node_context;
+                    if (!node || !node->peerman || !node->chainman ||
+                        node->chainman->IsInitialBlockDownload()) return;
+                    try {
+                        std::vector<adscoin::AdExchangeHeartbeat> beats;
+                        const auto& params = Params().GetConsensus();
+                        const auto now = GetTime<std::chrono::milliseconds>().count();
+                        if (now <= 0) return;
+                        {
+                            LOCK(cs_main);
+                            const auto* tip = node->chainman->ActiveChain().Tip();
+                            auto* evo = node->chainman->ActiveEvoIfLoaded();
+                            if (!tip || !evo || !evo->evodb ||
+                                !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+                            adscoin::AdNodeDb nodes(*evo->evodb, params.hashGenesisBlock);
+                            if (!nodes.IsAtTip(tip->GetBlockHash())) return;
+                            const auto snapshot = nodes.ReadAt(*tip, static_cast<uint32_t>(tip->nHeight), 0);
+                            if (!snapshot) return;
+                            for (const auto& [id, state] : *snapshot) {
+                                if (beats.size() >= 16) break;
+                                if (state.IsActive() &&
+                                    state.registration.role == static_cast<uint8_t>(adscoin::AdNodeRole::EXCHANGE) &&
+                                    state.current_operator_key == key)
+                                    beats.push_back({id, key, static_cast<uint64_t>(now), {}});
+                            }
+                        }
+                        for (const auto& wallet : GetWallets(context)) {
+                            if (wallet->GetName() != name || wallet->IsLocked() ||
+                                wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                            for (auto& beat : beats) {
+                                {
+                                    LOCK(wallet->cs_wallet);
+                                    if (!SignAdWalletAuthorization(*wallet, beat.Digest(params.hashGenesisBlock), key, beat.signature)) continue;
+                                }
+                                DataStream wire{};
+                                wire << beat;
+                                (void)node->peerman->PublishAdvertisingExchangeHeartbeat(wire);
+                            }
+                            return;
+                        }
+                    } catch (const std::exception&) {}
+                }, 10s);
+            }
             context.scheduler->scheduleEvery([&context, name, key, role] {
                 auto* node = context.node_context;
                 if (!node || !node->peerman || !node->chainman) return;

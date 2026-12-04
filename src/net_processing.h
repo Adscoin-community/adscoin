@@ -236,6 +236,8 @@ public:
 
     virtual std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() { return {}; }
     virtual std::set<uint256> ActiveAdvertisingDeliveryNodes() { return {}; }
+    virtual std::set<uint256> ActiveAdvertisingExchangeNodes() { return {}; }
+    virtual bool PublishAdvertisingExchangeHeartbeat(DataStream&) { return false; }
     virtual bool RequestAdvertisingCreative(const uint256& hash) { return false; }
     // Submit a serialized signed advertising message through normal admission.
     // Return nullopt on acceptance, otherwise a local diagnostic.

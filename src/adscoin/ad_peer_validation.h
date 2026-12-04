@@ -84,7 +84,8 @@ public:
     // delivery keys are preimages of the registered service commitments;
     // never infer a public key from a hash or select an unknown preimage.
     [[nodiscard]] bool SelectAssignment(AdOpportunity& r,
-        const std::vector<AdDeliveryKey>& keys, const std::set<uint256>& active = {}) const {
+        const std::vector<AdDeliveryKey>& keys, const std::set<uint256>& active = {},
+        const std::set<uint256>& active_exchange = {}) const {
         if (!Ready() || keys.empty() || keys.size() > 256) return false;
         const auto snapshot = nodes.ReadAt(parent, r.anchor_height, policy.epochs.max_history_depth);
         if (!snapshot) return false;
@@ -102,6 +103,7 @@ public:
         std::optional<std::pair<uint256, uint256>> exchange, delivery;
         AdDeliveryKey chosen{};
         bool chosen_active{false};
+        bool exchange_active{false};
         for (const auto& [id, state] : *snapshot) {
             if (!state.ValidShape() || !state.IsActive() || state.registration.Id(genesis) != id ||
                 state.registered_height > r.anchor_height || state.updated_height > r.anchor_height) continue;
@@ -113,7 +115,12 @@ public:
             if (state.registration.role == static_cast<uint8_t>(AdNodeRole::EXCHANGE) &&
                 (r.exchange_id.IsNull() || r.exchange_id == id)) {
                 const auto rank = score(id, state.registration.role);
-                if (!exchange || rank < *exchange) exchange = rank;
+                const bool live = active_exchange.count(id) != 0;
+                if (!exchange || (live && !exchange_active) ||
+                    (live == exchange_active && rank < *exchange)) {
+                    exchange = rank;
+                    exchange_active = live;
+                }
             } else if (state.registration.role == static_cast<uint8_t>(AdNodeRole::DELIVERY) &&
                 (r.delivery_id.IsNull() || r.delivery_id == id)) {
                 const auto key = known.find(state.current_service_hash);
