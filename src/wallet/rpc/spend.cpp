@@ -1430,14 +1430,16 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     result.pushKV("remaining", ValueFromAmount(amounts.remaining));
     } // release chain and wallet locks before mempool admission
     if (broadcast) {
-        // Reserve the exact signed fee durably before exposing the transaction
-        // to the mempool. Never refund an ambiguous or failed submission.
-        if (auto_fee_cap && (!reserve_fee || !reserve_fee(fee)))
-            throw JSONRPCError(RPC_WALLET_ERROR, "Automatic settlement budget reservation failed");
         bilingual_str error;
         auto& broadcast_node = *node;
-        const auto err = BroadcastTransaction(broadcast_node, MakeTransactionRef(std::move(tx)),
-            error, fee, /*relay=*/true, wait_callback);
+        const auto signed_ref = MakeTransactionRef(std::move(tx));
+        const auto err = auto_fee_cap
+            ? node::BroadcastTransactionWithAdmission(broadcast_node, signed_ref, error,
+                fee, /*relay=*/true, wait_callback, [&](CAmount actual_fee) {
+                    return actual_fee == fee && actual_fee <= *auto_fee_cap &&
+                        reserve_fee && reserve_fee(actual_fee);
+                })
+            : BroadcastTransaction(broadcast_node, signed_ref, error, fee, /*relay=*/true, wait_callback);
         if (err != TransactionError::OK)
             throw JSONRPCTransactionError(err, error.original);
     }
@@ -1616,11 +1618,15 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
         result.pushKV("fee", ValueFromAmount(fee));
     }
     if (broadcast) {
-        if (auto_fee_cap && (!reserve_fee || fee > *auto_fee_cap || !reserve_fee(fee)))
-            throw JSONRPCError(RPC_WALLET_ERROR, "Automatic penalty budget reservation failed");
         bilingual_str error;
-        const auto err = BroadcastTransaction(*node, MakeTransactionRef(std::move(tx)),
-            error, fee, /*relay=*/true, wait_callback);
+        const auto signed_ref = MakeTransactionRef(std::move(tx));
+        const auto err = auto_fee_cap
+            ? node::BroadcastTransactionWithAdmission(*node, signed_ref, error,
+                fee, /*relay=*/true, wait_callback, [&](CAmount actual_fee) {
+                    return actual_fee == fee && actual_fee <= *auto_fee_cap &&
+                        reserve_fee && reserve_fee(actual_fee);
+                })
+            : BroadcastTransaction(*node, signed_ref, error, fee, /*relay=*/true, wait_callback);
         if (err != TransactionError::OK) throw JSONRPCTransactionError(err, error.original);
     }
     result.pushKV("broadcast", broadcast);

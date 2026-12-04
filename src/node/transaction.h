@@ -9,6 +9,8 @@
 #include <primitives/transaction.h>
 #include <util/error.h>
 
+#include <functional>
+
 class CBlockIndex;
 class CTxMemPool;
 namespace Consensus {
@@ -43,6 +45,17 @@ static const CFeeRate DEFAULT_MAX_RAW_TX_FEE_RATE{COIN / 10};
  * return error
  */
 [[nodiscard]] TransactionError BroadcastTransaction(node::NodeContext& node, CTransactionRef tx, bilingual_str& err_string, const CAmount& highfee, bool relay, bool wait_callback, bool bypass_limits = false);
+
+/** Submit a funded transaction with a durable authorization gate. The gate
+ * runs only for a new mempool admission, after test acceptance and fee checks,
+ * under cs_main and before actual admission. It must not wait on validation
+ * callbacks or relay network messages. An already known transaction is not
+ * charged again. A successful gate is not rolled back on admission failure.
+ */
+[[nodiscard]] TransactionError BroadcastTransactionWithAdmission(node::NodeContext& node,
+    CTransactionRef tx, bilingual_str& err_string, const CAmount& max_tx_fee,
+    bool relay, bool wait_callback, const std::function<bool(CAmount)>& authorize,
+    bool bypass_limits = false);
 
 /**
  * Return transaction with a given hash.
