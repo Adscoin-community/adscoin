@@ -722,6 +722,117 @@ RPCHelpMan getadvertisingresolutioncertificate()
 
 // The encryption key is generated and retained by the verifier's encryption
 // service. Only its public half crosses this RPC boundary.
+RPCHelpMan signadvertisingdelegation()
+{
+    return RPCHelpMan{"signadvertisingdelegation",
+        "Prepare or co-sign a delivery delegation for a confirmed award. Both advertiser and publisher must authorize the identical replacement. This certificate alone does not yet authorize consensus settlement.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed award ID"},
+            {"replacement", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Replacement delivery node"},
+            {"key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Replacement registered Ed25519 public key"},
+            {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "advertiser or publisher"},
+            {"previous", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Existing delegation to co-sign"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Serialized signed delegation"},
+            {RPCResult::Type::STR_HEX, "commitment", "Stable delegation commitment"},
+            {RPCResult::Type::BOOL, "complete", "Both signatures verified"}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto award_id = ParseHashV(request.params[0], "award");
+            const auto replacement = ParseHashV(request.params[1], "replacement");
+            const auto key_hex = request.params[2].get_str();
+            const auto role = request.params[3].get_str();
+            if (key_hex.size() != 64 || (role != "advertiser" && role != "publisher"))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid key or role");
+            const auto key = TryParseHex<unsigned char>(key_hex);
+            if (!key || key->size() != 32) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery key");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            adscoin::AdDeliveryDelegation delegation;
+            const bool previous = !request.params[4].isNull();
+            if (previous) {
+                const auto hex = request.params[4].get_str();
+                if (hex.size() != 2 * adscoin::AdDeliveryDelegation::WIRE_SIZE)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation length");
+                const auto raw = TryParseHex<unsigned char>(hex);
+                if (!raw) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation encoding");
+                DataStream input{Span<const uint8_t>{*raw}};
+                input >> delegation;
+                if (!input.empty() || delegation.award != award_id || delegation.replacement != replacement ||
+                    !std::equal(key->begin(), key->end(), delegation.replacement_key.begin()))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Delegation does not match requested replacement");
+            }
+            LOCK(cs_main);
+            const auto* tip = node->chainman->ActiveChain().Tip();
+            auto* evo = node->chainman->ActiveEvoIfLoaded();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || !evo || !evo->evodb || now <= 0 || node->chainman->IsInitialBlockDownload())
+                throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
+            adscoin::AdAwardDb awards(*evo->evodb, genesis);
+            adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+            adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            const auto block = tip->GetBlockHash();
+            if (!policy || !awards.IsAtTip(block) || !campaigns.IsAtTip(block) ||
+                !reservations.IsAtTip(block) || !disputes.IsAtTip(block) || !nodes.IsAtTip(block))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto award = awards.Read(award_id);
+            if (!award) throw JSONRPCError(RPC_INVALID_PARAMETER, "Award unavailable");
+            const auto campaign = campaigns.Read(award->award.campaign_id);
+            const auto reservation = reservations.ReadRecord(block, award_id);
+            const auto dispute = disputes.ReadRecord(block, award_id);
+            const auto replacement_state = nodes.Read(replacement);
+            if (!campaign || !campaign->IsOpen() || !reservation || reservation->released ||
+                reservation->Outstanding() <= 0 || reservation->award_commitment != award->award.Commitment(genesis) ||
+                static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
+                (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
+                !replacement_state || static_cast<uint64_t>(now) > award->award.latest_ms)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Award or replacement not eligible");
+            if (!previous) {
+                delegation.award = award_id;
+                delegation.award_commitment = award->award.Commitment(genesis);
+                delegation.replacement = replacement;
+                delegation.anchor = block;
+                delegation.anchor_height = static_cast<uint32_t>(tip->nHeight);
+                delegation.operator_sequence = replacement_state->update_sequence;
+                delegation.starts_ms = std::max<uint64_t>(now, award->award.earliest_ms);
+                delegation.ends_ms = award->award.latest_ms;
+                std::copy(key->begin(), key->end(), delegation.replacement_key.begin());
+            }
+            const auto* anchor = tip->GetAncestor(static_cast<int>(delegation.anchor_height));
+            if (!anchor || anchor->GetBlockHash() != delegation.anchor ||
+                !delegation.Matches(genesis, award->award, *replacement_state, award->recorded_height))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Delegation anchor or registered service key mismatch");
+            const auto digest = delegation.Commitment(genesis);
+            const auto& other = role == "advertiser" ? delegation.publisher_signature : delegation.advertiser_signature;
+            const auto& other_key = role == "advertiser" ? award->award.publisher_key : campaign->campaign.advertiser_key;
+            if (previous && !adscoin::VerifyAdAwardSignature(digest, other_key, other))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Other party signature unavailable");
+            const CKeyID signer{role == "advertiser" ? campaign->campaign.advertiser_key : award->award.publisher_key};
+            auto& signature = role == "advertiser" ? delegation.advertiser_signature : delegation.publisher_signature;
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            if (!SignAdWalletAuthorization(*wallet, digest, signer, signature) ||
+                !adscoin::VerifyAdAwardSignature(digest, signer, signature))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Delegation signing failed");
+            DataStream wire{};
+            wire << delegation;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(wire));
+            result.pushKV("commitment", digest.GetHex());
+            result.pushKV("complete", delegation.Verify(genesis, award->award, *campaign, *replacement_state, award->recorded_height));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan publishadvertisingdisputeevidence()
 {
     return RPCHelpMan{"publishadvertisingdisputeevidence",

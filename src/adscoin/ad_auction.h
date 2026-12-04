@@ -72,6 +72,57 @@ inline uint256 AdDeliveryKeyCommitment(const AdDeliveryKey& key)
     return h.GetHash();
 }
 
+// A replacement is jointly authorized by advertiser and publisher, not
+// inferred from a missing heartbeat. It cannot change the award or price.
+struct AdDeliveryDelegation {
+    uint8_t version{1};
+    uint256 award, award_commitment, replacement, anchor;
+    uint32_t anchor_height{0}, operator_sequence{0};
+    uint64_t starts_ms{0}, ends_ms{0};
+    AdDeliveryKey replacement_key{};
+    std::array<uint8_t, 65> advertiser_signature{}, publisher_signature{};
+    static constexpr size_t WIRE_SIZE = 1 + 32 * 4 + 8 + 16 + 32 + 130;
+    SERIALIZE_METHODS(AdDeliveryDelegation, obj) {
+        READWRITE(obj.version, obj.award, obj.award_commitment, obj.replacement,
+            obj.anchor, obj.anchor_height, obj.operator_sequence, obj.starts_ms,
+            obj.ends_ms, obj.replacement_key, obj.advertiser_signature, obj.publisher_signature);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return version == 1 && !award.IsNull() && !award_commitment.IsNull() &&
+            !replacement.IsNull() && !anchor.IsNull() && anchor_height > 0 &&
+            starts_ms > 0 && ends_ms >= starts_ms &&
+            std::any_of(replacement_key.begin(), replacement_key.end(), [](uint8_t b) { return b != 0; });
+    }
+    [[nodiscard]] uint256 Commitment(const uint256& genesis) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Delivery/Delegation/v1"} << genesis << version
+          << award << award_commitment << replacement << anchor << anchor_height
+          << operator_sequence << starts_ms << ends_ms << replacement_key;
+        return h.GetHash();
+    }
+    [[nodiscard]] bool Matches(const uint256& genesis, const AdAuctionAward& original,
+        const AdNodeState& node, uint32_t recorded_height) const {
+        return !genesis.IsNull() && ValidShape() && original.ValidShape() &&
+            award == original.Id(genesis) && award_commitment == original.Commitment(genesis) &&
+            replacement != original.delivery_id && replacement != original.exchange_id &&
+            anchor_height >= recorded_height && starts_ms >= original.earliest_ms &&
+            ends_ms <= original.latest_ms && node.ValidShape() && node.IsActive() &&
+            node.registration.Id(genesis) == replacement &&
+            node.registration.role == static_cast<uint8_t>(AdNodeRole::DELIVERY) &&
+            node.registered_height <= anchor_height && node.updated_height <= anchor_height &&
+            node.update_sequence == operator_sequence &&
+            node.current_service_hash == AdDeliveryKeyCommitment(replacement_key);
+    }
+    [[nodiscard]] bool Verify(const uint256& genesis, const AdAuctionAward& original,
+        const AdCampaignState& campaign, const AdNodeState& node, uint32_t recorded_height) const {
+        if (!Matches(genesis, original, node, recorded_height) || !campaign.ValidShape() ||
+            !campaign.IsOpen() || campaign.campaign.Id(genesis) != original.campaign_id) return false;
+        const auto digest = Commitment(genesis);
+        return VerifyAdAwardSignature(digest, campaign.campaign.advertiser_key, advertiser_signature) &&
+            VerifyAdAwardSignature(digest, original.publisher_key, publisher_signature);
+    }
+};
+
 struct AdAwardContext {
     uint256 campaign_id;
     uint256 anchor;
