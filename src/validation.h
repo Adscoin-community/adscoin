@@ -52,6 +52,7 @@ class Chainstate;
 class CChainParams;
 class CMNHFManager;
 class CEvoDB;
+namespace adscoin { class AdPendingView; }
 class EvoChainState;
 class CTxMemPool;
 class TxValidationState;
@@ -506,6 +507,10 @@ protected:
     std::unique_ptr<CoinsViews> m_coins_views;
 
     CEvoDB& m_evoDb;
+    // Only confirmed-parent, actually held advertising prefixes are cached.
+    std::unique_ptr<adscoin::AdPendingView> m_ad_pending GUARDED_BY(cs_main);
+    uint256 m_ad_pending_tip GUARDED_BY(cs_main);
+    std::vector<uint256> m_ad_pending_prefix GUARDED_BY(cs_main);
 
     //! This toggle exists for use when doing background validation for UTXO
     //! snapshots.
@@ -636,7 +641,10 @@ public:
     }
 
     //! Destructs all objects related to accessing the UTXO set.
-    void ResetCoinsViews() { m_coins_views.reset(); }
+    void ResetCoinsViews();
+
+    bool CheckAdvertisingPending(const CTransactionRef& tx, const CTxMemPool& pool,
+                                 TxValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main, pool.cs);
 
     //! Does this chainstate have a UTXO set attached?
     bool HasCoinsViews() const { return (bool)m_coins_views; }
