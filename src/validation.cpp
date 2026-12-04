@@ -161,6 +161,20 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        std::vector<CScriptCheck>* pvChecks = nullptr)
                        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+static bool CheckInputScriptsInternal(const CTransaction& tx, TxValidationState& state,
+                       const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
+                       bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
+                       std::vector<CScriptCheck>* pvChecks, bool advertising_authorized)
+                       EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+static bool IsAdvertisingSpend(const CTransaction& tx)
+{
+    return tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_REFUND ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+        tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+}
+
 bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx)
 {
     AssertLockHeld(cs_main);
@@ -481,7 +495,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
 
-        if (IsProviderTx(tx) || adscoin::IsTreasuryTransaction(tx)) {
+        if (IsProviderTx(tx) || adscoin::IsTreasuryTransaction(tx) || adscoin::IsAdTransaction(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
@@ -870,10 +884,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false;
     }
 
-    // Until candidate-local reservation/conflict tracking exists in the pool,
-    // advertising transactions may only enter through fully validated blocks.
-    if (adscoin::IsAdTransaction(tx))
-        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "advertising-mempool-disabled");
+    // Conservative global conflict slot until independent advertising
+    // state transitions can be ordered cumulatively in block templates.
+    const bool advertising = adscoin::IsAdTransaction(tx);
+    if (advertising) {
+        for (const auto& held : m_pool.mapTx)
+            if (adscoin::IsAdTransaction(held.GetTx()))
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+    }
 
     if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         // quorum commitment is not allowed outside of blocks
@@ -1029,8 +1047,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(treasury_tip, m_active_chainstate.m_chainman), state))
             return false;
     }
+    if (advertising && !CheckSpecialTxForMempool(tx,
+            GetSpecialTxRules(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman), state))
+        return false;
     // The mempool holds txs for the next block, so pass height+1 to CheckTxInputs
-    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend)) {
+    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend, advertising && IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckTxInputs
     }
 
@@ -1131,7 +1152,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // mined
     // NOTE: we use UTXO here and do NOT allow mempool txes as masternode collaterals
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
-    if (!treasury_spend && !CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+    if (!treasury_spend && !advertising && !CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
     if (adscoin::IsTreasuryTransaction(tx)) {
         const auto& genesis = chainparams.GetConsensus().hashGenesisBlock;
@@ -1229,7 +1250,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
-    if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata)) {
+    if (!CheckInputScriptsInternal(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata, nullptr, IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckInputScripts
     }
 
@@ -1260,6 +1281,10 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     unsigned int currentBlockScriptVerifyFlags{GetBlockScriptFlags(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    if (IsAdvertisingSpend(tx)) {
+        return CheckInputScriptsInternal(tx, state, m_view, currentBlockScriptVerifyFlags,
+            true, false, ws.m_precomputed_txdata, nullptr, true);
+    }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
         LogPrintf("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s\n", hash.ToString(), state.ToString());
@@ -1507,6 +1532,8 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
     for (const auto& tx : package) {
         // Governance actions require single-transaction admission until
         // package-local conflict accounting and replacement are implemented.
+        if (package.size() > 1 && adscoin::IsAdTransaction(*tx))
+            return state.Invalid(PackageValidationResult::PCKG_POLICY, "advertising-single-admission");
         if (package.size() > 1 && adscoin::IsTreasuryTransaction(*tx))
             return state.Invalid(PackageValidationResult::PCKG_POLICY, "treasury-governance-single-admission");
         if (!tx->IsPlatformTransfer()) continue;
@@ -3700,7 +3727,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         std::vector<CTransactionRef> stale_treasury;
         for (const auto& entry : m_mempool->mapTx) {
             const auto& tx = entry.GetTx();
-            if (!adscoin::IsTreasuryTransaction(tx)) continue;
+            if (!adscoin::IsTreasuryTransaction(tx) && !adscoin::IsAdTransaction(tx)) continue;
             TxValidationState tx_state;
             if (!m_special_tx.CheckSpecialTx(tx, pindexNew, GetSpecialTxRules(pindexNew, m_chainman),
                                              CoinsTip(), /*check_sigs=*/true, tx_state)) {
