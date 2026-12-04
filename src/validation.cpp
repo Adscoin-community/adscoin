@@ -459,7 +459,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
 
-        if (IsProviderTx(tx)) {
+        if (IsProviderTx(tx) || adscoin::IsTreasuryGovernance(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
@@ -1098,6 +1098,20 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
     if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
+    if (adscoin::IsTreasuryGovernance(tx)) {
+        const auto& genesis = chainparams.GetConsensus().hashGenesisBlock;
+        const auto key = adscoin::GetTreasuryConflictKey(tx, genesis);
+        if (!key) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
+        // Conservative policy: no replacement of a pending governance action,
+        // even if its funding inputs differ. Both locks are already held.
+        for (const auto& held : m_pool.mapTx) {
+            if (adscoin::IsTreasuryGovernance(held.GetTx()) &&
+                adscoin::GetTreasuryConflictKey(held.GetTx(), genesis) == key) {
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "treasury-governance-conflict");
+            }
+        }
+    }
+
     if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
     }
@@ -1456,6 +1470,10 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
     if (!CheckPackage(package, state)) return false;
     std::unordered_set<uint64_t> withdrawal_indexes;
     for (const auto& tx : package) {
+        // Governance actions require single-transaction admission until
+        // package-local conflict accounting and replacement are implemented.
+        if (package.size() > 1 && adscoin::IsTreasuryGovernance(*tx))
+            return state.Invalid(PackageValidationResult::PCKG_POLICY, "treasury-governance-single-admission");
         if (!tx->IsPlatformTransfer()) continue;
         const auto payload = GetTxPayload<CAssetUnlockPayload>(*tx);
         if (payload && !withdrawal_indexes.emplace(payload->getIndex()).second) {
@@ -3540,6 +3558,22 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     }
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
+    if (m_mempool) {
+        LOCK(m_mempool->cs);
+        std::vector<CTransactionRef> stale_treasury;
+        for (const auto& entry : m_mempool->mapTx) {
+            const auto& tx = entry.GetTx();
+            if (!adscoin::IsTreasuryGovernance(tx)) continue;
+            TxValidationState tx_state;
+            if (!m_special_tx.CheckSpecialTx(tx, pindexNew, GetSpecialTxRules(pindexNew, m_chainman),
+                                             CoinsTip(), /*check_sigs=*/true, tx_state)) {
+                // A local DB error is not evidence that a transaction is invalid.
+                if (!tx_state.IsError()) stale_treasury.push_back(entry.GetSharedTx());
+            }
+        }
+        for (const auto& tx : stale_treasury)
+            m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+    }
     UpdateTip(pindexNew);
     if (this == &m_chainman.ActiveChainstate()) {
         m_special_tx.ResetPlatformBans(blockConnecting, *pindexNew);
