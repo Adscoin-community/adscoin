@@ -889,6 +889,8 @@ private:
     adscoin::AdPeerCache m_ad_peer_cache GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPeerStore m_ad_peer_store GUARDED_BY(g_msgproc_mutex);
     adscoin::AdBidBook m_ad_bid_book GUARDED_BY(g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_next_tick GUARDED_BY(g_msgproc_mutex){};
+    void TickAdvertising() EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
@@ -4479,7 +4481,6 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
         m_ad_peer_store.ResetTip(tip ? tip->GetBlockHash() : uint256{});
-        m_ad_bid_book.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         m_ad_peer_cache.ResetTip(tip ? tip->GetBlockHash() : uint256{});
         if (!tip || !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return;
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
@@ -4489,6 +4490,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
                 *tip, *policy, static_cast<uint64_t>(now));
             if (!validator.Ready()) return;
+            m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                static_cast<uint64_t>(now), policy->max_bids, validator);
             const auto accept = [&](const auto& message) {
                 if (!message) return;
                 const auto key = adscoin::AdPeerReplayKey(params.hashGenesisBlock, *message);
@@ -6479,6 +6482,45 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
     return true;
 }
 
+void PeerManagerImpl::TickAdvertising()
+{
+    AssertLockHeld(g_msgproc_mutex);
+    AssertLockHeld(cs_main);
+    const auto steady_now = std::chrono::steady_clock::now();
+    if (steady_now < m_ad_next_tick) return;
+    m_ad_next_tick = steady_now + std::chrono::milliseconds{100};
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (now <= 0 || !tip || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) {
+        m_ad_bid_book.ResetTip(uint256{});
+        m_ad_peer_store.ResetTip(uint256{});
+        m_ad_peer_cache.ResetTip(uint256{});
+        return;
+    }
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return;
+    try {
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+            *tip, *policy, static_cast<uint64_t>(now));
+        if (!validator.Ready()) return;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(now), policy->max_bids, validator);
+        m_ad_peer_cache.ResetTip(tip->GetBlockHash());
+        m_ad_peer_store.ResetTip(tip->GetBlockHash());
+        m_ad_peer_store.Prune(static_cast<uint64_t>(now));
+        const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
+            policy->max_clock_skew_ms, 32);
+        if (closed) LogPrint(BCLog::NET, "Generated %u unsigned advertising award proposals\n", closed);
+    } catch (const EvoDbInconsistencyError& e) {
+        m_ad_bid_book.ResetTip(uint256{});
+        LogPrint(BCLog::NET, "Advertising auction tick unavailable: %s\n", e.what());
+    }
+}
+
 bool PeerManagerImpl::SendMessages(CNode* pto)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6518,6 +6560,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     {
         LOCK(cs_main);
 
+        TickAdvertising();
         CNodeState &state = *State(pto->GetId());
 
         // Start block sync
