@@ -48,7 +48,7 @@
 namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(CAmount)>& reserve_fee);
+    const std::function<bool(const uint256&, CAmount)>& reserve_fee);
 bool TryAutomaticAdvertisingRecovery(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes,
     std::map<uint256, std::pair<uint32_t, std::chrono::steady_clock::time_point>>& deadlines);
@@ -58,7 +58,7 @@ bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes);
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
-    const std::function<bool(CAmount)>& reserve_fee);
+    const std::function<bool(const uint256&, CAmount)>& reserve_fee);
 
 namespace {
 struct AdvertisingPenaltyWorker {
@@ -150,7 +150,7 @@ struct AdvertisingPenaltyWorker {
             if (it != history.records.end()) { history.records.erase(it, history.records.end()); dirty = true; }
         }
         if (dirty && !Save(*selected, genesis, history)) return;
-        if (total >= budget) return;
+        if (total > budget) return;
         const auto evidence = node->peerman->ListAdvertisingEquivocationByDeadline(cursor, 32);
         if (!evidence) return;
         if (evidence->empty()) { cursor.reset(); return; }
@@ -183,19 +183,14 @@ struct AdvertisingPenaltyWorker {
             // Apply the durable intent's cooldown immediately, including
             // when a subsequent submission or history write fails.
             deadlines[state.node] = now + std::chrono::seconds{state.delay};
-            const auto reserve = [&](CAmount fee) {
+            const auto reserve = [&](const uint256& txid, CAmount fee) {
+                if (fee <= 0 || fee > max_fee) return false;
                 LOCK(selected->cs_wallet);
                 WalletBatch batch(selected->GetDatabase());
-                int64_t stored{0};
-                if (!batch.ReadAdPenaltyBudget(genesis, stored) || !MoneyRange(stored) ||
-                    stored < total || stored > budget || fee <= 0 ||
-                    fee > max_fee || fee > budget - stored) return false;
-                if (!batch.WriteAdPenaltyBudget(genesis, stored + fee)) return false;
-                total = stored + fee;
-                return true;
+                return batch.ReserveAdTransactionFee(genesis, txid, true, fee, budget, total);
             };
             const auto sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
-                std::min<CAmount>(max_fee, budget - total), reserve);
+                max_fee, reserve);
             if (sent) {
                 state.failures = 0;
                 state.txid = *sent;
@@ -349,18 +344,12 @@ struct AdvertisingSettlementWorker {
         return batch.WriteAdSettlementBudget(genesis, reserved_total);
     }
 
-    bool ReserveBudget(CWallet& wallet, CAmount limit, CAmount fee)
+    bool ReserveBudget(CWallet& wallet, const uint256& txid, CAmount limit, CAmount fee)
     {
         LOCK(wallet.cs_wallet);
         WalletBatch batch(wallet.GetDatabase());
-        const auto genesis = Params().GetConsensus().hashGenesisBlock;
-        int64_t stored{0};
-        if (!batch.ReadAdSettlementBudget(genesis, stored) || !MoneyRange(stored) ||
-            stored < reserved_total || stored > limit || fee <= 0 || fee > limit - stored) return false;
-        const auto total = stored + fee;
-        if (!batch.WriteAdSettlementBudget(genesis, total)) return false;
-        reserved_total = total;
-        return true;
+        return batch.ReserveAdTransactionFee(Params().GetConsensus().hashGenesisBlock,
+            txid, false, fee, limit, reserved_total);
     }
 
     static fs::path JournalPath(WalletContext& context, const std::string& name)
@@ -635,19 +624,17 @@ struct AdvertisingSettlementWorker {
                     }
                 } catch (const std::exception&) { continue; }
             }
-            if (reserved_total >= budget) return;
-            const auto remaining = budget - reserved_total;
-            const auto reserve = [&](CAmount fee) {
-                if (!budget_ready || fee <= 0 || fee > max_fee ||
-                    fee > budget - reserved_total) return false;
-                if (!ReserveBudget(*selected, budget, fee)) {
+            if (reserved_total > budget) return;
+            const auto reserve = [&](const uint256& txid, CAmount fee) {
+                if (!budget_ready || fee <= 0 || fee > max_fee) return false;
+                if (!ReserveBudget(*selected, txid, budget, fee)) {
                     budget_ready = false;
                     return false;
                 }
                 return true;
             };
             const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node,
-                state.payload, std::min(max_fee, remaining), reserve);
+                state.payload, max_fee, reserve);
             if (submitted) {
                 state.txid = *submitted;
                 state.failures = 0;

@@ -370,6 +370,39 @@ public:
         return true;
     }
 
+    // Atomically record a reservation by exact signed transaction ID and
+    // advance the independent lifetime budget. Replays of the same signed
+    // transaction do not consume a second allowance. Call under cs_wallet.
+    bool ReserveAdTransactionFee(const uint256& genesis, const uint256& txid,
+        bool penalty, int64_t fee, int64_t limit, int64_t& total)
+    {
+        if (genesis.IsNull() || txid.IsNull() || fee <= 0 || limit <= 0 ||
+            total < 0 || HasActiveTxn()) return false;
+        const auto budget_key = std::make_pair(std::string{penalty ?
+            "adpenaltybudgetv1" : "adsettlementbudgetv1"}, genesis);
+        const auto receipt_key = std::make_pair(std::string{penalty ?
+            "adpenaltyfeev1" : "adsettlementfeev1"}, std::make_pair(genesis, txid));
+        int64_t stored{0};
+        if (!m_batch->Read(budget_key, stored) || stored < total || stored > limit)
+            return false;
+        if (m_batch->Exists(receipt_key)) {
+            int64_t previous{0};
+            if (!m_batch->Read(receipt_key, previous) || previous != fee ||
+                previous > stored) return false;
+            total = stored;
+            return true;
+        }
+        if (fee > limit - stored || !TxnBegin()) return false;
+        if (!WriteIC(receipt_key, fee, false) ||
+            !WriteIC(budget_key, stored + fee, true)) {
+            TxnAbort();
+            return false;
+        }
+        if (!TxnCommit()) return false;
+        total = stored + fee;
+        return true;
+    }
+
     struct AdPenaltyHistoryRecord {
         uint256 node;
         uint256 evidence;
