@@ -118,12 +118,16 @@ struct AdNodeState {
     uint32_t slashed_height{0};
     CAmount slashed_amount{0};
     [[nodiscard]] bool IsSlashed() const { return !slash_txid.IsNull(); }
-    [[nodiscard]] bool IsActive() const { return !IsExited() && !IsSlashed(); }
+    uint256 retire_txid;
+    uint32_t retired_height{0};
+    [[nodiscard]] bool IsRetiring() const { return !retire_txid.IsNull(); }
+    [[nodiscard]] bool HasLockedBond() const { return !IsExited() && !IsSlashed(); }
+    [[nodiscard]] bool IsActive() const { return HasLockedBond() && !IsRetiring(); }
     SERIALIZE_METHODS(AdNodeState, obj) {
         READWRITE(obj.registration, obj.bond, obj.registered_height, obj.update_sequence,
                   obj.updated_height, obj.current_operator_key, obj.current_service_hash,
                   obj.exit_txid, obj.exited_height, obj.slash_txid, obj.slash_evidence,
-                  obj.slashed_height, obj.slashed_amount);
+                  obj.slashed_height, obj.slashed_amount, obj.retire_txid, obj.retired_height);
     }
     [[nodiscard]] bool ValidShape() const {
         if (!registration.ValidShape() || registered_height == 0 ||
@@ -132,14 +136,17 @@ struct AdNodeState {
             if (updated_height != 0 || current_operator_key != registration.operator_key ||
                 current_service_hash != registration.service_hash) return false;
         } else if (updated_height < registered_height) return false;
+        if (IsRetiring()) {
+            if (retired_height <= registered_height || retired_height < updated_height) return false;
+        } else if (retired_height != 0) return false;
         if (IsExited()) {
-            if (exited_height <= registered_height || exited_height < updated_height) return false;
+            if (!IsRetiring() || exited_height <= retired_height || exited_height < updated_height) return false;
         } else if (exited_height != 0) return false;
         const auto amount = AdNodeCollateral(registration.role);
         if (!amount) return false;
         if (IsSlashed()) {
             if (IsExited() || slash_evidence.IsNull() || slashed_height <= registered_height ||
-                slashed_height < updated_height || slashed_amount <= 0 ||
+                slashed_height < updated_height || slashed_height < retired_height || slashed_amount <= 0 ||
                 slashed_amount > *amount || registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER))
                 return false;
         } else if (!slash_evidence.IsNull() || slashed_height != 0 || slashed_amount != 0) return false;
@@ -178,7 +185,7 @@ inline std::optional<AdNodeState> BuildAdNodeState(const uint256& genesis,
             std::vector<unsigned char>(p->signature.begin(), p->signature.end())) ||
         !pub.IsFullyValid() || !pub.IsCompressed() || pub.GetID() != p->owner_key)
         return std::nullopt;
-    AdNodeState state{*p, bond, height, 0, 0, p->operator_key, p->service_hash, {}, 0, {}, {}, 0, 0};
+    AdNodeState state{*p, bond, height, 0, 0, p->operator_key, p->service_hash, {}, 0, {}, {}, 0, 0, {}, 0};
     if (!state.ValidShape()) return std::nullopt;
     return state;
 }
