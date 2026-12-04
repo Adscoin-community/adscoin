@@ -642,6 +642,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -6628,6 +6629,28 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingPoAD(const ui
     }
 }
 
+std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
+    const std::optional<uint256>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        return m_ad_poad_signing.CertifiedCommitments(params.hashGenesisBlock, after,
+            std::min<size_t>(limit, 256));
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
 bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -6884,17 +6907,19 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         if (!policy || !evo || !evo->evodb) return;
         try {
             if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
-            const auto saved = m_ad_poad_signing.Save(params.hashGenesisBlock);
-            for (const auto& entry : saved.batches) {
-                const auto commitment = entry.batch.Commitment(params.hashGenesisBlock);
-                if (peer.m_ad_poad_relay_cursor && !(*peer.m_ad_poad_relay_cursor < commitment)) continue;
+            const auto ids = m_ad_poad_signing.CertifiedCommitments(params.hashGenesisBlock,
+                peer.m_ad_poad_relay_cursor, 1);
+            if (!ids.empty()) {
+                const auto& commitment = ids.front();
                 const auto cert = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment);
-                if (!cert) continue;
-                settlement.emplace();
-                settlement->batch = entry.batch;
-                settlement->events = entry.events;
-                settlement->certificate = *cert;
-                break;
+                const auto* batch = m_ad_poad_signing.Batch(commitment);
+                const auto* events = m_ad_poad_signing.Events(commitment);
+                if (cert && batch && events) {
+                    settlement.emplace();
+                    settlement->batch = *batch;
+                    settlement->events = *events;
+                    settlement->certificate = *cert;
+                }
             }
         } catch (const EvoDbInconsistencyError& e) {
             LogPrint(BCLog::NET, "PoAD replay unavailable: %s\n", e.what());
