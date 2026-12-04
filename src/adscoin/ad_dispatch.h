@@ -16,7 +16,6 @@ struct AdDispatchPolicy {
     std::function<std::optional<AdNodeState>(const AdVerifierSlot&)> slash_assignment;
     std::function<std::optional<uint32_t>(const uint256&)> dispute_deadline;
     std::function<std::optional<AdQuorum>(const AdDisputeResolution&)> dispute_quorum;
-    std::function<std::optional<std::vector<AdDeliveryEvent>>(const AdSettlement&)> receipts;
     std::function<bool(const AdDeliveryKey&, const uint256&, const AdDeliverySignature&)> verify_delivery;
     std::function<bool(const AdPoADBatch&)> valid_batch_assignment;
 };
@@ -80,15 +79,14 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     }
     case TRANSACTION_ADSCOIN_AD_SETTLEMENT: {
         const auto p = DecodeAdSettlement(tx);
-        if (!p || !policy.receipts || !policy.verify_delivery ||
+        if (!p || !policy.verify_delivery ||
             !policy.valid_batch_assignment || !policy.valid_batch_assignment(p->batch) ||
             policy.max_events == 0 || p->batch.count > policy.max_events ||
             policy.min_verifier_age == 0 || policy.max_history_depth == 0) return false;
         const auto quorum = candidate.Quorum(p->batch.anchor_height, p->batch.anchor,
             p->batch.Assignment(genesis), policy.min_verifier_age, policy.max_history_depth);
         if (!quorum) return false;
-        const auto events = policy.receipts(*p);
-        return events && candidate.Market().Settle(tx, view, *events, *quorum,
+        return candidate.Market().Settle(tx, view, p->events, *quorum,
             policy.max_events, policy.fee_destination, policy.verify_delivery);
     }
     // Standalone escrow funding and award transport are not specified yet.
