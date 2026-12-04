@@ -5,6 +5,8 @@
 
 #include <common/args.h>
 #include <wallet/load.h>
+#include <wallet/rpc/util.h>
+#include <rpc/util.h>
 #include <node/context.h>
 #include <net_processing.h>
 #include <txmempool.h>
@@ -83,6 +85,7 @@ struct AdvertisingSettlementWorker {
         }
     };
     bool loaded{false};
+    bool journal_readable{true};
     bool dirty{false};
     bool budget_ready{false};
     CAmount reserved_total{0};
@@ -184,7 +187,12 @@ struct AdvertisingSettlementWorker {
         if (!fs::exists(path, ec) && !ec)
             path = context.args->GetDataDirNet() / "adsettlement.dat";
         AutoFile file{fsbridge::fopen(path, "rb")};
-        if (file.IsNull()) { loaded = true; return; }
+        if (file.IsNull()) {
+            std::error_code missing_error;
+            journal_readable = !fs::exists(path, missing_error) && !missing_error;
+            loaded = true;
+            return;
+        }
         try {
             Journal journal;
             HashVerifier verifier{file};
@@ -205,6 +213,7 @@ struct AdvertisingSettlementWorker {
         } catch (const std::exception& e) {
             LogPrintf("Ignoring automatic settlement journal: %s\n", e.what());
             retry.clear();
+            journal_readable = false;
         }
         loaded = true;
     }
@@ -256,6 +265,7 @@ struct AdvertisingSettlementWorker {
             }
         }
         if (!loaded) Load(context, name);
+        if (!journal_readable) return;
         auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
         if (!ids) return;
         const auto now = Clock::now();
@@ -384,6 +394,93 @@ struct AdvertisingSettlementWorker {
     }
 };
 } // namespace
+
+RPCHelpMan getadvertisingsettlementstatus()
+{
+    return RPCHelpMan{"getadvertisingsettlementstatus",
+        "Read the wallet's durable automatic advertising settlement budget and saved history. "
+        "Does not initialize a ledger or spend funds. History reflects the last successful journal write.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive commitment cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum history records (1-256)"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "configured", "This wallet is configured for automatic settlement"},
+            {RPCResult::Type::BOOL, "budget_initialized", "Wallet database contains a budget ledger"},
+            {RPCResult::Type::AMOUNT, "reserved", "Lifetime reserved miner fees"},
+            {RPCResult::Type::AMOUNT, "budget", "Configured lifetime limit, zero when not configured"},
+            {RPCResult::Type::AMOUNT, "remaining", "Remaining reservation allowance"},
+            {RPCResult::Type::NUM, "history_count", "Saved history entries"},
+            {RPCResult::Type::ARR, "history", "Paginated saved entries", {
+                {RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::STR_HEX, "commitment", "PoAD commitment"},
+                    {RPCResult::Type::STR_HEX, "txid", "Last known settlement transaction, zero if unknown"},
+                    {RPCResult::Type::NUM, "confirmed_height", "Last reconciled confirmation height, zero if unconfirmed"},
+                    {RPCResult::Type::NUM, "failures", "Retry failure count"},
+                    {RPCResult::Type::BOOL, "archived", "Certified payload retained"},
+                    {RPCResult::Type::BOOL, "in_mempool", "Known transaction currently in mempool"},
+                }},
+            }},
+        }},
+        RPCExamples{HelpExampleCli("getadvertisingsettlementstatus", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto& context = EnsureWalletContext(request.context);
+            if (!context.args) throw JSONRPCError(RPC_MISC_ERROR, "Wallet arguments unavailable");
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const int limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256) throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto& name = wallet->GetName();
+            const auto configured_budget = ParseMoney(context.args->GetArg("-adsettlementbudget", ""));
+            const auto max_fee = ParseMoney(context.args->GetArg("-adsettlementmaxfee", ""));
+            const bool configured = context.args->IsArgSet("-adsettlementwallet") &&
+                context.args->GetArg("-adsettlementwallet", "") == name &&
+                configured_budget && MoneyRange(*configured_budget) && *configured_budget > 0 &&
+                max_fee && MoneyRange(*max_fee) && *max_fee > 0;
+            int64_t total{0};
+            bool initialized;
+            {
+                LOCK(wallet->cs_wallet);
+                WalletBatch batch(wallet->GetDatabase());
+                const auto genesis = Params().GetConsensus().hashGenesisBlock;
+                initialized = batch.HasAdSettlementBudget(genesis);
+                if (initialized && (!batch.ReadAdSettlementBudget(genesis, total) || !MoneyRange(total)))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Unreadable settlement budget");
+            }
+            AdvertisingSettlementWorker snapshot;
+            snapshot.Load(context, name);
+            if (!snapshot.journal_readable)
+                throw JSONRPCError(RPC_WALLET_ERROR, "Unreadable settlement history");
+            const CAmount budget = configured ? *configured_budget : 0;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("configured", configured);
+            result.pushKV("budget_initialized", initialized);
+            result.pushKV("reserved", ValueFromAmount(total));
+            result.pushKV("budget", ValueFromAmount(budget));
+            result.pushKV("remaining", ValueFromAmount(initialized ? std::max<CAmount>(0, budget - total) : 0));
+            result.pushKV("history_count", static_cast<int>(snapshot.retry.size()));
+            UniValue history{UniValue::VARR};
+            auto it = after ? snapshot.retry.upper_bound(*after) : snapshot.retry.begin();
+            for (int i = 0; i < limit && it != snapshot.retry.end(); ++i, ++it) {
+                const auto& [commitment, state] = *it;
+                UniValue row{UniValue::VOBJ};
+                row.pushKV("commitment", commitment.GetHex());
+                row.pushKV("txid", state.txid.GetHex());
+                row.pushKV("confirmed_height", static_cast<int64_t>(state.confirmed_height));
+                row.pushKV("failures", static_cast<int>(state.failures));
+                row.pushKV("archived", !state.payload.empty());
+                const auto* node = context.node_context;
+                row.pushKV("in_mempool", node && node->mempool && !state.txid.IsNull() &&
+                    bool(node->mempool->get(state.txid)));
+                history.push_back(row);
+            }
+            result.pushKV("history", history);
+            return result;
+        },
+    };
+}
 
 bool VerifyWallets(WalletContext& context)
 {
