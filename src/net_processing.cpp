@@ -4760,15 +4760,20 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(request.assembled.data() + offset), static_cast<size_t>(count)});
         request.received |= bit;
         request.chunk_requests.erase(asked);
+        adscoin::AdCreativeStore checkpoint(gArgs.GetDataDirNet());
+        checkpoint.SavePartial(hash, request.received, request.assembled);
         const uint32_t chunks = (total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES;
         if (request.received == (uint32_t{1} << chunks) - 1) {
             if (adscoin::AdCreativeStore::Digest(request.assembled) == hash) {
                 request.verified = true;
                 request.chunk_requests.clear();
                 request.save_retry = now + std::chrono::seconds{10};
-                if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Put(hash, request.assembled, /*cache=*/true))
+                if (checkpoint.Put(hash, request.assembled, /*cache=*/true)) {
+                    checkpoint.DropPartial(hash);
                     m_ad_creative_requests.erase(pending);
+                }
             } else {
+                checkpoint.DropPartial(hash);
                 // A mixed hash failure cannot identify a dishonest peer.
                 // Switch to independently verifiable whole-object responses.
                 request.assembled.clear();
@@ -4846,6 +4851,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 return;
             }
             if (store.Put(hash, bytes, /*cache=*/true)) {
+                store.DropPartial(hash);
                 m_ad_creative_requests.erase(pending);
             } else {
                 auto& request = pending->second;
@@ -7183,16 +7189,39 @@ bool PeerManagerImpl::RequestAdvertisingCreative(const uint256& hash)
     if (m_ad_creative_requests.size() >= 16) return false;
     CreativeRequest request{now + std::chrono::minutes{3}, {}};
     request.retry = now + std::chrono::seconds{6};
+    adscoin::AdCreativeStore checkpoint(gArgs.GetDataDirNet());
+    if (auto partial = checkpoint.LoadPartial(hash)) {
+        request.received = partial->received;
+        request.total = static_cast<uint32_t>(partial->bytes.size());
+        request.assembled = std::move(partial->bytes);
+        const auto chunks = (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES;
+        if (request.received == (uint32_t{1} << chunks) - 1) {
+            if (adscoin::AdCreativeStore::Digest(request.assembled) == hash) {
+                request.verified = true;
+                request.save_retry = now;
+                m_ad_creative_requests.emplace(hash, std::move(request));
+                return true;
+            }
+            checkpoint.DropPartial(hash);
+            request.assembled.clear();
+            request.total = request.received = 0;
+            request.whole_fallback = true;
+        }
+    }
     m_connman.ForEachNode([&](CNode* target) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
         if (request.peers.size() >= 4 || !target->fSuccessfullyConnected ||
             target->fDisconnect || target->fPauseSend || target->IsBlockOnlyConn() ||
             target->IsFeelerConn() || target->IsAddrFetchConn() || RejectIncomingTxs(*target)) return;
         const auto remote = GetPeerRef(target->GetId());
         if (!remote || remote->m_ad_protocol != adscoin::AD_PEER_PROTOCOL_VERSION) return;
-        if (remote->m_ad_chunk_support) {
-            if (!m_ad_peer_cache.AdmitOutbound(36)) return;
-            MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, uint32_t{0});
-            request.chunk_requests.emplace(target->GetId(), 0);
+        if (remote->m_ad_chunk_support && !request.whole_fallback) {
+            const auto chunks = request.total ? (request.total + AD_CHUNK_BYTES - 1) / AD_CHUNK_BYTES : 1;
+            uint32_t i{0};
+            while (i < chunks && (request.received & (uint32_t{1} << i))) ++i;
+            if (i == chunks || !m_ad_peer_cache.AdmitOutbound(36)) return;
+            const auto offset = i * AD_CHUNK_BYTES;
+            MakeAndPushMessage(*target, NetMsgType::ADGETCHUNK, hash, offset);
+            request.chunk_requests.emplace(target->GetId(), offset);
         } else {
             if (!m_ad_peer_cache.AdmitOutbound(32)) return;
             MakeAndPushMessage(*target, NetMsgType::ADGETCREATIVE, hash);
@@ -7217,6 +7246,7 @@ void PeerManagerImpl::PumpCreativeChunks()
             if (now >= request.save_retry) {
                 request.save_retry = now + std::chrono::seconds{10};
                 if (adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Put(hash, request.assembled, /*cache=*/true)) {
+                    adscoin::AdCreativeStore(gArgs.GetDataDirNet()).DropPartial(hash);
                     it = m_ad_creative_requests.erase(it);
                     continue;
                 }

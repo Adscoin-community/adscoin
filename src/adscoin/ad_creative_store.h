@@ -117,6 +117,98 @@ public:
             if (!fs::remove(candidate.path, ec) || ec) return;
         }
     }
+    // Checkpoints are untrusted local transfer hints, never served as creatives.
+    // A separate bounded directory avoids consuming the permanent store quota.
+    struct Partial { uint32_t received; std::vector<uint8_t> bytes; };
+    static constexpr uint32_t CHUNK_BYTES = 64 * 1024;
+    static constexpr uint64_t PARTIAL_LIMIT = 32 * 1024 * 1024;
+    static bool ValidPartial(uint32_t mask, size_t size) {
+        if (!size || size > MAX_BYTES || !mask) return false;
+        const auto chunks = (size + CHUNK_BYTES - 1) / CHUNK_BYTES;
+        return (mask >> chunks) == 0;
+    }
+    [[nodiscard]] std::optional<Partial> LoadPartial(const uint256& hash) const {
+        LOCK(mutex);
+        if (hash.IsNull()) return std::nullopt;
+        const auto dir = fs::path(root.parent_path()) / "adcreative-partials";
+        const auto path = fs::path(dir) / fs::u8path(hash.GetHex());
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(dir, ec)) || ec ||
+            !fs::is_regular_file(fs::symlink_status(path, ec)) || ec) return std::nullopt;
+        const auto size = fs::file_size(path, ec);
+        if (ec || size <= 36 || size > MAX_BYTES + 36) return std::nullopt;
+        const auto modified = fs::last_write_time(path, ec);
+        if (ec || modified < fs::file_time_type::clock::now() - std::chrono::hours{24})
+            return std::nullopt;
+        std::vector<uint8_t> raw(static_cast<size_t>(size));
+        FILE* file = fsbridge::fopen(path, "rb");
+        if (!file) return std::nullopt;
+        const bool ok = std::fread(raw.data(), 1, raw.size(), file) == raw.size() &&
+            std::fgetc(file) == EOF && !std::ferror(file);
+        const bool closed = std::fclose(file) == 0;
+        if (!ok || !closed) return std::nullopt;
+        uint256 checksum;
+        CSHA256().Write(raw.data(), raw.size() - 32).Finalize(checksum.begin());
+        if (!std::equal(checksum.begin(), checksum.end(), raw.end() - 32)) return std::nullopt;
+        uint32_t mask{0};
+        for (size_t i = 0; i < 4; ++i) mask |= uint32_t{raw[i]} << (8 * i);
+        if (!ValidPartial(mask, raw.size() - 36)) return std::nullopt;
+        return Partial{mask, std::vector<uint8_t>(raw.begin() + 4, raw.end() - 32)};
+    }
+    void DropPartial(const uint256& hash) {
+        LOCK(mutex);
+        if (hash.IsNull()) return;
+        const auto dir = fs::path(root.parent_path()) / "adcreative-partials";
+        const auto path = fs::path(dir) / fs::u8path(hash.GetHex());
+        std::error_code ec;
+        if (fs::is_directory(fs::symlink_status(dir, ec)) && !ec &&
+            fs::is_regular_file(fs::symlink_status(path, ec)) && !ec)
+            fs::remove(path, ec);
+    }
+    void SavePartial(const uint256& hash, uint32_t mask, const std::vector<uint8_t>& bytes) {
+        if (hash.IsNull() || !ValidPartial(mask, bytes.size())) return;
+        LOCK(mutex);
+        const auto dir = fs::path(root.parent_path()) / "adcreative-partials";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec || !fs::is_directory(fs::symlink_status(dir, ec)) || ec) return;
+        const auto path = dir / fs::u8path(hash.GetHex());
+        const auto temp = dir / ".checkpoint.tmp";
+        // One writer under the store mutex; discard a crash-left temporary file.
+        const auto status = fs::symlink_status(temp, ec);
+        if (fs::exists(status)) {
+            if (ec || !fs::is_regular_file(status) || !fs::remove(temp, ec) || ec) return;
+        }
+        ec.clear();
+        uint64_t used{0};
+        const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours{24};
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto st = it->symlink_status(ec);
+            if (ec || !fs::is_regular_file(st)) return;
+            const auto name = fs::path(it->path().filename()).utf8string();
+            const auto modified = it->last_write_time(ec);
+            if (ec) return;
+            if (name.size() == 64 && IsHexName(name, 0, 64) && modified < cutoff) {
+                if (!fs::remove(it->path(), ec) || ec) return;
+                continue;
+            }
+            const auto size = it->file_size(ec);
+            if (ec || size > PARTIAL_LIMIT - used) return;
+            used += size;
+        }
+        if (ec || bytes.size() + 36 > PARTIAL_LIMIT - used) return;
+        std::vector<uint8_t> raw;
+        raw.reserve(bytes.size() + 36);
+        for (size_t i = 0; i < 4; ++i) raw.push_back(static_cast<uint8_t>(mask >> (8 * i)));
+        raw.insert(raw.end(), bytes.begin(), bytes.end());
+        uint256 checksum = Digest(raw);
+        raw.insert(raw.end(), checksum.begin(), checksum.end());
+        FILE* file = fsbridge::fopen(temp, "wb");
+        if (!file) return;
+        const bool written = std::fwrite(raw.data(), 1, raw.size(), file) == raw.size() && FileCommit(file);
+        const bool closed = std::fclose(file) == 0;
+        if (!(written && closed && RenameOver(temp, path))) fs::remove(temp, ec);
+    }
     [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes, bool cache = false) {
         if (hash.IsNull() || bytes.empty() || bytes.size() > MAX_BYTES || Digest(bytes) != hash)
             return false;
