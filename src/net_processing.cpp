@@ -7109,6 +7109,17 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     }
                 }
             };
+            const auto capture_prepare_conflicts = [&](const adscoin::AdQuorum& quorum,
+                    const adscoin::AdPoADPrepareMessage& message) {
+                const auto proof = m_ad_poad_prepare.Conflicts(params.hashGenesisBlock, quorum, message);
+                if (!proof || m_ad_equivocation.size() >= 4096) return;
+                const auto id = proof->Id(params.hashGenesisBlock);
+                if (m_ad_equivocation.try_emplace(id, *proof).second) {
+                    m_ad_poad_dirty = true;
+                    accepted_evidence.push_back(*proof);
+                    LogPrintf("Authenticated same-round PoAD equivocation: %s\n", id.GetHex());
+                }
+            };
             if (msg_type == NetMsgType::ADEQUIVOCATION) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto proof = adscoin::DecodeAdPeerPayload<adscoin::AdEquivocationProof>(
@@ -7174,8 +7185,11 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 auto candidate = state.Begin(*tip);
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
-                if (!validated || !m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message))
-                    return false;
+                if (!validated) return false;
+                capture_prepare_conflicts(validated->quorum, *message);
+                if (!m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message)) {
+                    if (accepted_evidence.empty()) return false;
+                } else {
                 m_ad_poad_dirty = true;
                 if (m_ad_poad_proposals.size() < 256 && !adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, message->prepare.commitment))
                     m_ad_poad_proposals.try_emplace(message->prepare.commitment, message->proposal);
@@ -7186,6 +7200,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                         message->prepare.commitment, message->prepare.round))
                     LogPrint(BCLog::NET, "PoAD prepare certificate available: %s round %u\n",
                         message->prepare.commitment.GetHex(), message->prepare.round);
+                }
             } else if (msg_type == NetMsgType::ADPOADPROP) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
@@ -7224,6 +7239,10 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 for (const auto& vote : message->certificate.signatures)
                     capture_conflicts(message->batch, validated->quorum, vote);
                 capture_conflicts(message->batch, validated->quorum, message->fourth);
+                for (const auto& vote : message->prepare.signatures)
+                    capture_prepare_conflicts(validated->quorum, adscoin::AdPoADPrepareMessage{
+                        proposal, adscoin::AdPoADPrepare{1, message->prepare.round,
+                            message->prepare.commitment, vote}});
                 // Stage both bounded pools before publishing either change.
                 auto prepares = m_ad_poad_prepare;
                 auto signing = m_ad_poad_signing;
