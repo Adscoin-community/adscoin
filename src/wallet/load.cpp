@@ -131,17 +131,21 @@ struct AdvertisingPenaltyWorker {
                 }
             }
         }
-        // Retain recently confirmed history for reorg reconciliation; prune
-        // only old confirmed records when the bounded ledger is full.
+        // Retain recent records for reorg reconciliation and retry suppression.
+        // A full journal must not permanently block new offences simply because
+        // old attempts never confirmed. Keep any live mempool transaction and
+        // never reclaim records while the chain is within the history horizon.
         if (history.records.size() >= 4096) {
-            const auto depth = Params().GetConsensus().adscoinAdHistoryDepth;
+            const auto& consensus = Params().GetConsensus();
+            const auto depth = std::max<uint64_t>(consensus.adscoinAdHistoryDepth,
+                consensus.adscoinAdChallengeBlocks);
             auto it = std::remove_if(history.records.begin(), history.records.end(), [&](const Record& record) {
-                if (record.confirmed_height && height > record.confirmed_height &&
-                    height - record.confirmed_height > depth) {
-                    deadlines.erase(record.node);
-                    return true;
-                }
-                return false;
+                const auto reference_height = std::max(record.confirmed_height, record.last_height);
+                if (depth == 0 || reference_height == 0 || height <= reference_height ||
+                    uint64_t{height} - reference_height <= depth) return false;
+                if (!record.txid.IsNull() && node->mempool->get(record.txid)) return false;
+                deadlines.erase(record.node);
+                return true;
             });
             if (it != history.records.end()) { history.records.erase(it, history.records.end()); dirty = true; }
         }
