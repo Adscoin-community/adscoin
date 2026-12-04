@@ -30,25 +30,27 @@ class AdCampaignDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_campaign_v3"}, id);
+        return std::make_pair(std::string{"ads_ad_campaign_v4"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_undo_v3"}, block);
+        return std::make_pair(std::string{"ads_ad_undo_v4"}, block);
     }
     static bool ValidTransition(const AdCampaignState& previous, const AdCampaignState& next) {
         if (!previous.IsOpen() || previous.registered_height != next.registered_height ||
             next.settled < previous.settled || next.remaining >= previous.remaining ||
-            next.last_settlement_height < previous.last_settlement_height) return false;
+            next.last_settlement_height < previous.last_settlement_height ||
+            next.settlement_sequence < previous.settlement_sequence) return false;
         if (next.settled == previous.settled) {
             return next.IsRefunded() && next.refunded == previous.remaining &&
+                next.settlement_sequence == previous.settlement_sequence &&
                 next.last_settlement_height == previous.last_settlement_height &&
                 next.last_settlement_txid == previous.last_settlement_txid;
         }
         // Settlement precedes expiry; refund cannot share its candidate block.
-        return !next.IsRefunded() && next.last_settlement_txid != previous.last_settlement_txid &&
+        return !next.IsRefunded() && next.settlement_sequence > previous.settlement_sequence && next.last_settlement_txid != previous.last_settlement_txid &&
             next.escrow != previous.escrow;
     }
-    static std::string TipKey() { return "ads_ad_tip_v3"; }
+    static std::string TipKey() { return "ads_ad_tip_v4"; }
 
 public:
     AdCampaignDb(CEvoDB& database, const uint256& genesis_hash)
