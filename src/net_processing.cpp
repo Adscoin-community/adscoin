@@ -416,6 +416,8 @@ struct Peer {
     bool m_getsporks_recvd GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
+    std::optional<uint256> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_evidence_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::optional<uint256> m_ad_poad_vote_commitment GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::optional<uint8_t> m_ad_poad_vote_index GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -7220,6 +7222,39 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         node.IsFeelerConn() || node.IsAddrFetchConn() || RejectIncomingTxs(node) ||
         m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
     const auto now = std::chrono::steady_clock::now();
+    // Small evidence messages have an independent paced cursor, so a busy
+    // PoAD queue cannot delay a penalty report until its challenge expires.
+    if (now >= peer.m_ad_evidence_next) {
+        peer.m_ad_evidence_next = now + std::chrono::seconds{5};
+        std::optional<adscoin::AdEquivocationProof> evidence;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (tip && evo && evo->evodb && adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy && RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) {
+                        auto it = peer.m_ad_evidence_cursor
+                            ? m_ad_equivocation.upper_bound(*peer.m_ad_evidence_cursor)
+                            : m_ad_equivocation.begin();
+                        if (it != m_ad_equivocation.end()) evidence = it->second;
+                        else {
+                            peer.m_ad_evidence_cursor.reset();
+                            peer.m_ad_evidence_next = now + std::chrono::seconds{30};
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "Advertising evidence replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (evidence && m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*evidence))) {
+            MakeAndPushMessage(node, NetMsgType::ADEQUIVOCATION, *evidence);
+            peer.m_ad_evidence_cursor = evidence->Id(m_chainparams.GetConsensus().hashGenesisBlock);
+        }
+    }
     if (now < peer.m_ad_poad_relay_next) return;
     peer.m_ad_poad_relay_next = now + std::chrono::seconds{10};
     std::optional<adscoin::AdSettlement> settlement;
