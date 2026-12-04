@@ -1305,8 +1305,9 @@ void StartWallets(WalletContext& context)
             }
         }
     }, 2s);
-    // Monitor only locally journaled publisher requests. No unlocked wallet,
-    // private key or spending authority is needed to produce suggestions.
+    // Monitor locally journaled publisher requests. Locked wallets retain
+    // unsigned suggestions; unlocked publisher wallets can authorize and relay
+    // a replacement without granting spending authority.
     struct FailoverObservation {
         uint256 anchor, original, replacement;
         std::chrono::steady_clock::time_point first, last;
@@ -1348,6 +1349,8 @@ void StartWallets(WalletContext& context)
                         scan = {}; continue;
                     }
                 }
+                std::vector<adscoin::AdDeliveryDelegation> outgoing;
+                {
                 LOCK(cs_main);
                 const auto* tip = node->chainman->ActiveChain().Tip();
                 auto* evo = node->chainman->ActiveEvoIfLoaded();
@@ -1417,7 +1420,60 @@ void StartWallets(WalletContext& context)
                     const std::vector<uint8_t> payload(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
                     LOCK(wallet->cs_wallet);
                     WalletBatch journal(wallet->GetDatabase());
-                    (void)journal.WriteAdFailoverSuggestion(genesis, id, payload);
+                    if (!journal.WriteAdFailoverSuggestion(genesis, id, payload)) continue;
+                    const CKeyID signer{award.publisher_key};
+                    std::vector<uint8_t> saved;
+                    if (!journal.ReadAdDelegationDecision(genesis, id, signer, 2, saved)) continue;
+                    adscoin::AdDeliveryDelegation certificate;
+                    if (!saved.empty()) {
+                        if (saved.size() != adscoin::AdDeliveryDelegation::WIRE_SIZE) continue;
+                        DataStream previous{Span<const uint8_t>{saved}};
+                        previous >> certificate;
+                        if (!previous.empty()) continue;
+                    } else {
+                        if (wallet->IsLocked() || wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                        const auto state = nodes.Read(candidate);
+                        if (!state) continue;
+                        certificate.award = id;
+                        certificate.award_commitment = award.Commitment(genesis);
+                        certificate.replacement = candidate;
+                        certificate.anchor = block;
+                        certificate.anchor_height = static_cast<uint32_t>(tip->nHeight);
+                        certificate.operator_sequence = state->update_sequence;
+                        certificate.starts_ms = static_cast<uint64_t>(wall);
+                        certificate.ends_ms = award.latest_ms;
+                        certificate.replacement_key = live->at(candidate);
+                        if (!certificate.Matches(genesis, award, *state, record->recorded_height)) continue;
+                        if (!SignAdWalletAuthorization(*wallet, certificate.Commitment(genesis), signer,
+                            certificate.publisher_signature) ||
+                            !adscoin::VerifyAdAwardSignature(certificate.Commitment(genesis), signer,
+                                certificate.publisher_signature)) continue;
+                        DataStream signed_wire{};
+                        signed_wire << certificate;
+                        saved.assign(UCharCast(signed_wire.data()), UCharCast(signed_wire.data()) + signed_wire.size());
+                        if (!journal.RecordAdDelegationDecision(genesis, id, signer, 2, saved)) continue;
+                    }
+                    const auto state = nodes.Read(certificate.replacement);
+                    const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
+                    if (!state || !policy || certificate.anchor_height > static_cast<uint32_t>(tip->nHeight) ||
+                        static_cast<uint32_t>(tip->nHeight) - certificate.anchor_height > policy->epochs.max_history_depth ||
+                        certificate.ends_ms <= static_cast<uint64_t>(wall) ||
+                        !live->count(certificate.replacement) ||
+                        live->at(certificate.replacement) != certificate.replacement_key ||
+                        !certificate.Matches(genesis, award, *state, record->recorded_height) ||
+                        !adscoin::VerifyAdAwardSignature(certificate.Commitment(genesis), signer,
+                            certificate.publisher_signature)) continue;
+                    const auto* signed_anchor = tip->GetAncestor(static_cast<int>(certificate.anchor_height));
+                    if (!signed_anchor || signed_anchor->GetBlockHash() != certificate.anchor) continue;
+                    outgoing.push_back(std::move(certificate));
+                }
+                }
+                // SubmitAdvertising takes the peer-message and chain locks.
+                // Never call it while holding either chain or wallet locks.
+                for (const auto& certificate : outgoing) {
+                    DataStream output{};
+                    output << certificate;
+                    (void)node->peerman->SubmitAdvertising(NetMsgType::ADDELEGATE, output);
                 }
                 scan.cursor = more && !records.empty() ? records.back().first : uint256{};
             } catch (const std::exception& e) {
