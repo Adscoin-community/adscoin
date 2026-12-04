@@ -1278,6 +1278,7 @@ RPCHelpMan signrawtransactionwithwallet();
 // signmessage
 RPCHelpMan signmessage();
 RPCHelpMan signadvertising();
+RPCHelpMan signadvertisingresolution();
 RPCHelpMan requestadvertising();
 RPCHelpMan getadvertisingrequest();
 RPCHelpMan recoveradvertisingrequest();
@@ -1372,6 +1373,7 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &setwalletflag},
         {"wallet", &signmessage},
         {"wallet", &signadvertising},
+        {"wallet", &signadvertisingresolution},
         {"wallet", &requestadvertising},
         {"wallet", &getadvertisingrequest},
         {"wallet", &recoveradvertisingrequest},

@@ -687,6 +687,103 @@ RPCHelpMan recoveradvertisingrequest()
     };
 }
 
+RPCHelpMan signadvertisingresolution()
+{
+    return RPCHelpMan{"signadvertisingresolution",
+        "Sign an explicitly reviewed dispute decision as an assigned verifier. The wallet permanently refuses a conflicting decision in the same verifier slot.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award with confirmed pending dispute"},
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node ID"},
+            {"findings", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Commitment to reviewed findings"},
+            {"verdict", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 uphold award, 2 cancel award"},
+            {"reviewed", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Explicit confirmation of evidence review"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "commitment", "Resolution commitment"},
+            {RPCResult::Type::STR_HEX, "anchor", "Opening block hash"},
+            {RPCResult::Type::STR_HEX, "assignment", "Verifier assignment"},
+            {RPCResult::Type::NUM, "member_index", "Assigned quorum member index"},
+            {RPCResult::Type::STR_HEX, "signature", "Compact verifier signature"},
+            {RPCResult::Type::STR_HEX, "vote", "Serialized AdQuorumSignature"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            adscoin::AdDisputeResolution resolution;
+            resolution.award_id = ParseHashV(request.params[0], "award");
+            const auto id = ParseHashV(request.params[1], "node");
+            resolution.findings = ParseHashV(request.params[2], "findings");
+            const int verdict = request.params[3].getInt<int>();
+            if (resolution.award_id.IsNull() || id.IsNull() || resolution.findings.IsNull() ||
+                (verdict != 1 && verdict != 2) || !request.params[4].get_bool())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Valid resolution and explicit evidence review required");
+            resolution.verdict = static_cast<uint8_t>(verdict);
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            LOCK(cs_main);
+            const auto* tip = node->chainman->ActiveChain().Tip();
+            auto* evo = node->chainman->ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            const auto block = tip->GetBlockHash();
+            if (!policy || !disputes.IsAtTip(block) || !nodes.IsAtTip(block))
+                throw JSONRPCError(RPC_MISC_ERROR, "Dispute databases unavailable");
+            const auto state = disputes.ReadRecord(block, resolution.award_id);
+            const auto height = static_cast<uint32_t>(tip->nHeight) + 1;
+            if (!state || !state->Pending() || height <= state->opened_height || height > state->resolve_by)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "No pending dispute within resolution deadline");
+            const auto* anchor = tip->GetAncestor(static_cast<int>(state->opened_height));
+            if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "Dispute anchor unavailable");
+            const auto quorum = adscoin::ResolveAdQuorum(nodes, genesis, *tip, state->opened_height,
+                anchor->GetBlockHash(), state->Assignment(genesis), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) throw JSONRPCError(RPC_MISC_ERROR, "Dispute quorum unavailable");
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == id; });
+            if (member == quorum->members.end())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned dispute verifier");
+            resolution.dispute_commitment = state->opening.Commitment(genesis);
+            const auto commitment = resolution.Commitment(genesis);
+            const adscoin::AdVerifierSlot slot{quorum->anchor, quorum->assignment, member->id,
+                quorum->anchor_height, member->sequence};
+            adscoin::AdQuorumSignature vote;
+            vote.member_index = static_cast<uint8_t>(member - quorum->members.begin());
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            WalletBatch journal(wallet->GetDatabase());
+            const auto journal_key = adscoin::AdVerifierJournalKey(genesis, slot);
+            uint256 previous;
+            if (!journal.ReadAdVerifierDecision(journal_key, previous) ||
+                (!previous.IsNull() && previous != commitment))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Conflicting irreversible verifier decision");
+            if (!SignAdWalletAuthorization(*wallet, adscoin::AdVerifierDecisionHash(genesis, slot, commitment),
+                    CKeyID{member->operator_key}, vote.signature) ||
+                !adscoin::VerifyAdVerifierDecision(genesis, slot,
+                    adscoin::AdVerifierDecision{commitment, vote.signature}, member->operator_key))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Assigned operator signature unavailable");
+            if (!journal.ReserveAdVerifierDecision(journal_key, commitment))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Verifier decision journal commit failed");
+            DataStream wire{};
+            wire << vote;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("commitment", commitment.GetHex());
+            result.pushKV("anchor", quorum->anchor.GetHex());
+            result.pushKV("assignment", quorum->assignment.GetHex());
+            result.pushKV("member_index", static_cast<int>(vote.member_index));
+            result.pushKV("signature", HexStr(vote.signature));
+            result.pushKV("vote", HexStr(wire));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertising()
 {
     return RPCHelpMan{"signadvertising",
