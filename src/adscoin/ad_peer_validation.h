@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_PEER_VALIDATION_H
 
 #include <adscoin/ad_p2p.h>
+#include <adscoin/ad_auction_db.h>
 #include <tuple>
 #include <adscoin/ad_consensus_policy.h>
 
@@ -26,6 +27,7 @@ class AdPeerValidation {
     AdCampaignDb campaigns;
     AdNodeDb nodes;
     AdReservationDb reservations;
+    AdAwardDb awards;
     uint64_t now;
     [[nodiscard]] bool Request(const AdPeerRequest& p, bool closed, bool signed_request = true) const {
         const auto& r = p.opportunity;
@@ -60,13 +62,16 @@ public:
     AdPeerValidation(CEvoDB& db, const uint256& chain_genesis, const CBlockIndex& tip,
                      const AdDispatchPolicy& rules, uint64_t now_ms)
         : genesis(chain_genesis), parent(tip), policy(rules), campaigns(db, genesis),
-          nodes(db, genesis), reservations(db, genesis), now(now_ms) {}
+          nodes(db, genesis), reservations(db, genesis), awards(db, genesis), now(now_ms) {}
     [[nodiscard]] bool Ready() const {
         const auto tip = parent.GetBlockHash();
-        return campaigns.IsAtTip(tip) && nodes.IsAtTip(tip) && reservations.IsAtTip(tip);
+        return campaigns.IsAtTip(tip) && nodes.IsAtTip(tip) && reservations.IsAtTip(tip) && awards.IsAtTip(tip);
+    }
+    [[nodiscard]] bool OpportunityAvailable(const AdOpportunity& r) const {
+        return Ready() && !awards.OpportunityUsed(r.Id(genesis));
     }
     [[nodiscard]] bool Revalidate(const AdPeerRequest& p) const {
-        if (!Request(p, now >= p.opportunity.closes_ms)) return false;
+        if (!Request(p, now >= p.opportunity.closes_ms) || !OpportunityAvailable(p.opportunity)) return false;
         const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
         return snapshot && Eligible(p.opportunity, *snapshot);
     }
@@ -155,7 +160,8 @@ public:
         return Eligible(r, *snapshot);
     }
     [[nodiscard]] bool CanSign(const AdPeerRequest& p, const uint160& key) const {
-        if (p.opportunity.publisher_key != key || !Request(p, false, false)) return false;
+        if (p.opportunity.publisher_key != key || !Request(p, false, false) ||
+            !OpportunityAvailable(p.opportunity)) return false;
         const auto snapshot = nodes.ReadAt(parent, p.opportunity.anchor_height, policy.epochs.max_history_depth);
         return snapshot && Eligible(p.opportunity, *snapshot);
     }
@@ -172,7 +178,8 @@ public:
     struct AwardSigners { uint160 advertiser; uint160 exchange; };
     [[nodiscard]] std::optional<AwardSigners> ResolveAwardSigners(const AdAwardPayload& p) const {
         if (!p.ValidShape() || p.bids.size() > policy.max_bids ||
-            !Request(AdPeerRequest{1, p.request, p.placement_nonce}, true)) return std::nullopt;
+            !Request(AdPeerRequest{1, p.request, p.placement_nonce}, true) ||
+            !OpportunityAvailable(p.request)) return std::nullopt;
         const auto snapshot = nodes.ReadAt(parent, p.request.anchor_height, policy.epochs.max_history_depth);
         if (!snapshot || !Eligible(p.request, *snapshot)) return std::nullopt;
         std::map<uint256, const AdCampaignTerms*> terms;

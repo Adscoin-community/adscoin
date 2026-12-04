@@ -211,6 +211,10 @@ RPCHelpMan requestadvertising()
                 r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
                 r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
                 const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, r.opens_ms);
+                if (!validator.Ready())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising database unavailable");
+                if (!validator.OpportunityAvailable(r))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Opportunity already has a confirmed award; do not reissue this placement event");
                 if ((auto_exchange || auto_delivery || auto_key) && !validator.SelectAssignment(r, keys, active_delivery, active_exchange, load.first, load.second, /*require_live_auto=*/true))
                     throw JSONRPCError(RPC_MISC_ERROR, "No eligible assignment with known delivery public key and required live heartbeat");
                 if (!validator.Ready() || !validator.CanSign(message, key))
