@@ -52,7 +52,7 @@ inline bool CheckAdRefund(const uint256& genesis, const CTransaction& tx,
                           const CCoinsViewCache& view)
 {
     const auto refund = DecodeAdRefund(tx);
-    if (!refund || genesis.IsNull() || !state.ValidShape() ||
+    if (!refund || genesis.IsNull() || !state.ValidShape() || state.IsRefunded() ||
         refund->campaign_id != state.campaign.Id(genesis) ||
         height < state.campaign.expiry_height || tx.IsCoinBase() ||
         tx.vin.size() != 1 || tx.vout.size() != 1 ||
@@ -76,6 +76,19 @@ inline bool CheckAdRefund(const uint256& genesis, const CTransaction& tx,
     return pub.RecoverCompact(AdRefundSigningHash(genesis, tx, *refund),
         std::vector<unsigned char>(refund->signature.begin(), refund->signature.end())) &&
         pub.IsFullyValid() && pub.IsCompressed() && pub.GetID() == key;
+}
+inline bool AdCampaignOverlay::Refund(const uint256& genesis, const CTransaction& tx,
+                                      uint32_t height, const CCoinsViewCache& view)
+{
+    const auto refund = DecodeAdRefund(tx);
+    if (!refund) return false;
+    auto state = Read(refund->campaign_id);
+    if (!state || !CheckAdRefund(genesis, tx, *state, height, view)) return false;
+    state->refund_txid = tx.GetHash().ToUint256();
+    state->refunded_height = height;
+    if (!state->ValidShape() || !state->IsRefunded()) return false;
+    changes.insert_or_assign(refund->campaign_id, *state);
+    return true;
 }
 }
 #endif
