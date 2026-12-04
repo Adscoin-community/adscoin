@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_NODE_DB_H
 #include <adscoin/ad_node_state.h>
 #include <evo/evodb.h>
+#include <chain.h>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,7 @@ class AdNodeDb {
     static auto BondKey(const COutPoint& bond) {
         return std::make_pair(std::string{"ads_ad_node_bond_v4"}, bond);
     }
+    static std::string RegistryKey() { return "ads_ad_node_registry_v4"; }
     // Compare the immutable registration bytes, including the original signature.
     static bool SameRegistration(const AdNodeState& a, const AdNodeState& b) {
         DataStream left{}, right{};
@@ -86,19 +88,71 @@ public:
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
             db.Exists(TipKey())) return false;
+        if (db.Exists(RegistryKey())) return false;
+        db.Write(RegistryKey(), std::set<uint256>{});
         db.Write(TipKey(), parent);
         return true;
+    }
+    // Reconstruct an ancestor snapshot without modifying the database.
+    // The caller holds cs_main. Missing undo is local corruption, not an
+    // invalid candidate. Bound the walk using a consensus-defined horizon.
+    [[nodiscard]] std::optional<std::map<uint256, AdNodeState>> ReadAt(
+        const CBlockIndex& parent, uint32_t height, uint32_t max_depth) const {
+        if (parent.nHeight < 0 || height == 0 ||
+            height > static_cast<uint32_t>(parent.nHeight) ||
+            static_cast<uint32_t>(parent.nHeight) - height > max_depth) return std::nullopt;
+        if (!IsAtTip(parent.GetBlockHash()))
+            throw EvoDbInconsistencyError("Advertising registry parent mismatch");
+        std::set<uint256> ids;
+        if (!db.Read(RegistryKey(), ids))
+            throw EvoDbInconsistencyError("Missing advertising registry index");
+        std::map<uint256, AdNodeState> snapshot;
+        for (const auto& id : ids) {
+            const auto value = Read(id);
+            if (!value || id.IsNull())
+                throw EvoDbInconsistencyError("Invalid advertising registry index");
+            snapshot.emplace(id, *value);
+        }
+        for (auto cursor = &parent; static_cast<uint32_t>(cursor->nHeight) > height;
+             cursor = cursor->pprev) {
+            AdNodeBlockUndo undo;
+            if (!cursor->pprev || !db.Read(UndoKey(cursor->GetBlockHash()), undo) ||
+                undo.parent != cursor->pprev->GetBlockHash())
+                throw EvoDbInconsistencyError("Missing advertising historical undo");
+            std::set<uint256> seen;
+            for (const auto& entry : undo.entries) {
+                const auto current = snapshot.find(entry.id);
+                if (!seen.insert(entry.id).second || current == snapshot.end())
+                    throw EvoDbInconsistencyError("Invalid advertising historical undo");
+                if (entry.existed) {
+                    if (!entry.previous.ValidShape() ||
+                        entry.previous.registration.Id(genesis) != entry.id ||
+                        !ValidUpdate(entry.previous, current->second))
+                        throw EvoDbInconsistencyError("Invalid advertising historical revision");
+                    current->second = entry.previous;
+                } else {
+                    if (current->second.registered_height != static_cast<uint32_t>(cursor->nHeight))
+                        throw EvoDbInconsistencyError("Invalid advertising historical registration");
+                    snapshot.erase(current);
+                }
+            }
+        }
+        return snapshot;
     }
     [[nodiscard]] bool Connect(const uint256& parent, const uint256& block,
                               const std::map<uint256, AdNodeState>& changes) {
         if (!db.HasActiveTransaction() || genesis.IsNull() || block.IsNull() ||
             block == parent || !IsAtTip(parent) || db.Exists(UndoKey(block))) return false;
+        std::set<uint256> ids;
+        if (!db.Read(RegistryKey(), ids)) throw EvoDbInconsistencyError("Missing advertising registry index");
         AdNodeBlockUndo undo{parent, {}};
         std::set<COutPoint> bonds;
         for (const auto& [id, value] : changes) {
             if (id.IsNull() || !value.ValidShape() || value.registration.Id(genesis) != id)
                 return false;
             const auto previous = Read(id);
+            if (ids.count(id) != previous.has_value()) throw EvoDbInconsistencyError("Advertising registry index mismatch");
+            ids.insert(id);
             if (previous && !ValidUpdate(*previous, value)) return false;
             if (!previous && !value.IsActive()) return false;
             if (!value.bond.IsNull() && !bonds.insert(value.bond).second) return false;
@@ -112,6 +166,7 @@ public:
             db.Write(RecordKey(id), value);
             if (!value.bond.IsNull()) db.Write(BondKey(value.bond), id);
         }
+        db.Write(RegistryKey(), ids);
         db.Write(UndoKey(block), undo);
         db.Write(TipKey(), block);
         return true;
@@ -122,16 +177,19 @@ public:
         if (!db.HasActiveTransaction() || !IsAtTip(block) || parent.IsNull() ||
             parent == block || !db.Read(UndoKey(block), undo) || undo.parent != parent)
             return false;
+        std::set<uint256> ids;
+        if (!db.Read(RegistryKey(), ids)) throw EvoDbInconsistencyError("Missing advertising registry index");
         std::map<uint256, AdNodeState> current;
         for (const auto& entry : undo.entries) {
             const auto state = Read(entry.id);
-            if (entry.id.IsNull() || !state ||
+            if (entry.id.IsNull() || !ids.count(entry.id) || !state ||
                 !current.emplace(entry.id, *state).second) return false;
             if (!entry.existed && !state->IsActive()) return false;
             if (entry.existed && (first_block || !entry.previous.ValidShape() ||
                 entry.previous.registration.Id(genesis) != entry.id ||
                 !ValidUpdate(entry.previous, *state))) return false;
         }
+        if (first_block && ids.size() != undo.entries.size()) return false;
         for (const auto& entry : undo.entries) {
             const auto& state = current.at(entry.id);
             if (entry.existed) {
@@ -139,11 +197,12 @@ public:
             } else {
                 if (!state.bond.IsNull()) db.Erase(BondKey(state.bond));
                 db.Erase(RecordKey(entry.id));
+                ids.erase(entry.id);
             }
         }
         db.Erase(UndoKey(block));
-        if (first_block) db.Erase(TipKey());
-        else db.Write(TipKey(), parent);
+        if (first_block) { db.Erase(TipKey()); db.Erase(RegistryKey()); }
+        else { db.Write(TipKey(), parent); db.Write(RegistryKey(), ids); }
         return true;
     }
 };
