@@ -1469,6 +1469,138 @@ std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<C
     return std::nullopt;
 }
 
+RPCHelpMan slashadvertisingverifier()
+{
+    return RPCHelpMan{"slashadvertisingverifier",
+        "Construct a penalty transaction from independently verified equivocation evidence. "
+        "The verifier bond funds only the prescribed burn and owner refund; an ordinary wallet input funds the miner fee.",
+        {
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized equivocation proof"},
+            {"fee_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed ordinary wallet input transaction"},
+            {"fee_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Fee input output index"},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Miner fee"},
+            {"broadcast", RPCArg::Type::BOOL, RPCArg::Default{false}, "Submit signed penalty transaction"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "penalty", "Bond amount burned"},
+            {RPCResult::Type::AMOUNT, "refund", "Bond amount returned to owner"},
+            {RPCResult::Type::AMOUNT, "fee", "Ordinary wallet miner fee"},
+            {RPCResult::Type::BOOL, "broadcast", "Whether submitted"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman || !node->mempool || !node->peerman)
+                throw JSONRPCError(RPC_MISC_ERROR, "Chainstate or mempool unavailable");
+            const auto& hex = request.params[0].get_str();
+            if (hex.size() != 2 * adscoin::AdEquivocationProof::WIRE_SIZE)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proof size");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proof hex");
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+            tx.vExtraPayload = *bytes;
+            const auto proof = adscoin::DecodeAdNodeSlash(CTransaction{tx});
+            if (!proof) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed proof");
+            const auto index = request.params[2].getInt<int64_t>();
+            if (index < 0 || index >= COutPoint::NULL_INDEX)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid fee input index");
+            const COutPoint fee_input{ParseHashV(request.params[1], "fee_txid"), static_cast<uint32_t>(index)};
+            const auto fee = AmountFromValue(request.params[3]);
+            if (fee <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid miner fee");
+            const bool broadcast = !request.params[4].isNull() && request.params[4].get_bool();
+            wallet->BlockUntilSyncedToCurrentChain();
+            UniValue result{UniValue::VOBJ};
+            {
+                LOCK(cs_main);
+                auto& chainman = *node->chainman;
+                const auto* tip = chainman.ActiveChain().Tip();
+                const auto& params = Params().GetConsensus();
+                auto* evo = chainman.ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                    !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising policy or database unavailable");
+                auto candidate = state.Begin(*tip);
+                const auto current = candidate->Nodes().Read(proof->slot.node_id);
+                const auto penalty = adscoin::DeriveAdSlashPolicy(policy->epochs, policy->liability, *proof);
+                if (!current || !penalty || fee_input == current->bond ||
+                    !adscoin::VerifyAdEquivocation(params.hashGenesisBlock, *proof,
+                        candidate->Height(), penalty->challenge_end, [&](const adscoin::AdVerifierSlot& slot) {
+                            return adscoin::ResolveAdSlashAssignment(*candidate, params.hashGenesisBlock,
+                                policy->epochs, policy->min_verifier_age, slot, proof->context);
+                        }))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid or expired equivocation proof");
+                auto& view = chainman.ActiveChainstate().CoinsTip();
+                if (!adscoin::CheckAdSlashBond(params.hashGenesisBlock, *proof, *current, view) ||
+                    node->mempool->isSpent(current->bond) || node->mempool->isSpent(fee_input))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Bond or fee input unavailable");
+                const auto bond = view.AccessCoin(current->bond).out.nValue;
+                if (penalty->penalty > bond) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid penalty");
+                const auto refund = bond - penalty->penalty;
+                const auto evidence = proof->Id(params.hashGenesisBlock);
+                tx.vin.emplace_back(current->bond);
+                tx.vout.emplace_back(penalty->penalty, CScript{} << OP_RETURN <<
+                    std::vector<unsigned char>(evidence.begin(), evidence.end()));
+                if (refund > 0) {
+                    const auto& owner = current->registration.owner_key;
+                    tx.vout.emplace_back(refund, CScript{} << OP_DUP << OP_HASH160 <<
+                        std::vector<unsigned char>(owner.begin(), owner.end()) << OP_EQUALVERIFY << OP_CHECKSIG);
+                }
+                LOCK(wallet->cs_wallet);
+                EnsureWalletIsUnlocked(*wallet);
+                if (fee > wallet->m_default_max_tx_fee)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee exceeds wallet maximum");
+                const auto coin = view.AccessCoin(fee_input);
+                if (coin.IsSpent() || !MoneyRange(coin.out.nValue) || coin.out.nValue < fee ||
+                    adscoin::AdEscrowCampaign(coin.out.scriptPubKey) || adscoin::AdNodeBondId(coin.out.scriptPubKey) ||
+                    wallet->IsSpent(fee_input) || !wallet->IsMine(fee_input))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary wallet fee input");
+                tx.vin.emplace_back(fee_input);
+                if (coin.out.nValue > fee) {
+                    tx.vout.emplace_back(coin.out.nValue - fee, coin.out.scriptPubKey);
+                    if (IsDust(tx.vout.back(), wallet->chain().relayDustFee()))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee change would be dust");
+                }
+                std::map<COutPoint, Coin> coins{{fee_input, coin}};
+                std::map<int, bilingual_str> errors;
+                const bool complete = wallet->SignTransaction(tx, coins, SIGHASH_ALL, errors);
+                if ((!complete && (errors.size() != 1 || !errors.count(0))) ||
+                    tx.vin[1].scriptSig.empty() || !tx.vin[0].scriptSig.empty())
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Ordinary input signing failed");
+                const CTransaction signed_tx{tx};
+                const auto size = GetSerializeSize(signed_tx);
+                if (fee < GetRequiredFee(*wallet, size) || fee < wallet->chain().mempoolMinFee().GetFee(size))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee too low");
+                adscoin::AdPendingView pending(*evo->evodb, params, *tip, view);
+                if (!pending.Ready() || !pending.Apply(signed_tx))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Penalty rejected by confirmed advertising state");
+                result.pushKV("hex", EncodeHexTx(signed_tx));
+                result.pushKV("txid", signed_tx.GetHash().GetHex());
+                result.pushKV("penalty", ValueFromAmount(penalty->penalty));
+                result.pushKV("refund", ValueFromAmount(refund));
+                result.pushKV("fee", ValueFromAmount(fee));
+            }
+            if (broadcast) {
+                bilingual_str error;
+                const auto err = BroadcastTransaction(*node, MakeTransactionRef(std::move(tx)),
+                    error, fee, /*relay=*/true, /*wait_callback=*/true);
+                if (err != TransactionError::OK) throw JSONRPCTransactionError(err, error.original);
+            }
+            result.pushKV("broadcast", broadcast);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan settleadvertising()
 {
     return RPCHelpMan{"settleadvertising",
