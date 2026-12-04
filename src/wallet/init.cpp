@@ -84,6 +84,9 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
     argsman.AddArg("-walletbackupsdir=<dir>", "Specify full path to directory for automatic wallet backups (must exist)", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifierwallet=<name>", "Wallet authorized to automatically sign PoAD proposals for -adverifiernode", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adverifiernode=<hex>", "Registered advertising verifier node ID for automatic PoAD voting", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltywallet=<name>", "Wallet explicitly authorized to fund automatic advertising verifier penalties", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltymaxfee=<amt>", "Maximum miner fee per automatic advertising penalty", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
+    argsman.AddArg("-adpenaltybudget=<amt>", "Lifetime cumulative miner fee reservation limit for automatic advertising penalties; no automatic reset", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adsettlementwallet=<name>", "Wallet authorized to automatically settle its own advertising campaigns; requires -adsettlementmaxfee", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adsettlementbudget=<amt>", "Lifetime cumulative miner fee reservation limit for automatic advertising settlement on this network; required, no automatic reset", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
     argsman.AddArg("-adsettlementmaxfee=<amt>", "Maximum miner fee per automatic advertising settlement; zero disables automatic spending", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::WALLET);
