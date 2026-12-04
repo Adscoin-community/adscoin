@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 
 namespace Consensus {
 
@@ -638,6 +639,14 @@ constexpr bool ValidAdsCoinQuorum(const LLMQParams& p)
            p.recoveryMembers > 0 && p.recoveryMembers <= p.size;
 }
 static_assert([] {
+    for (std::size_t i = 0; i < available_llmqs.size(); ++i) {
+        const auto& a = available_llmqs[i];
+        if (a.type == LLMQType::LLMQ_NONE || a.name.empty()) return false;
+        for (std::size_t j = i + 1; j < available_llmqs.size(); ++j) {
+            const auto& b = available_llmqs[j];
+            if (a.type == b.type || a.name == b.name) return false;
+        }
+    }
     for (const auto& p : available_llmqs) {
         if (IsAdsCoinQuorum(p.type) && !ValidAdsCoinQuorum(p)) return false;
     }
