@@ -18,6 +18,7 @@
 #include <wallet/rpc/util.h>
 #include <wallet/spend.h>
 #include <wallet/ad_transaction.h>
+#include <adscoin/ad_poad_proposal.h>
 #include <wallet/context.h>
 #include <node/context.h>
 #include <evo/evochainstate.h>
@@ -1267,6 +1268,118 @@ RPCHelpMan exitadvertisingnode()
             result.pushKV("txid", signed_tx.GetHash().GetHex());
             result.pushKV("fee", ValueFromAmount(fee));
             result.pushKV("collateral", ValueFromAmount(*collateral));
+            return result;
+        },
+    };
+}
+
+RPCHelpMan settleadvertising()
+{
+    return RPCHelpMan{"settleadvertising",
+        "Construct an advertising settlement from a certified PoAD payload. "
+        "Payouts and escrow rollover are derived from confirmed state; a separate wallet input funds fees. Does not broadcast.",
+        {
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Certified settlement payload from getadvertisingpoad"},
+            {"fee_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed ordinary wallet input"},
+            {"fee_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Fee input output index"},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Miner fee"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed settlement transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Miner fee"},
+            {RPCResult::Type::AMOUNT, "gross", "Advertising charges"},
+            {RPCResult::Type::AMOUNT, "protocol_fee", "Advertising protocol fee"},
+            {RPCResult::Type::AMOUNT, "remaining", "Escrow rollover"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto& hex = request.params[0].get_str();
+            constexpr size_t limit = adscoin::AdSettlement::HEADER_SIZE + 3 + adscoin::AdSettlement::MAX_EVENTS * 330;
+            if (hex.empty() || hex.size() > 2 * limit || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid settlement payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid settlement hex");
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_SETTLEMENT;
+            tx.vExtraPayload = *bytes;
+            const auto settlement = adscoin::DecodeAdSettlement(CTransaction{tx});
+            if (!settlement) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed certified settlement");
+            const auto fee_id = ParseHashV(request.params[1], "fee_txid");
+            const auto index = request.params[2].getInt<int64_t>();
+            const auto fee = AmountFromValue(request.params[3]);
+            if (index < 0 || index >= COutPoint::NULL_INDEX || fee <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid fee input or amount");
+            const COutPoint fee_input{fee_id, static_cast<uint32_t>(index)};
+            auto& chainman = *node->chainman;
+            wallet->BlockUntilSyncedToCurrentChain();
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+            if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising policy or database unavailable");
+            auto candidate = state.Begin(*tip);
+            adscoin::AdPoADProposal proposal;
+            proposal.batch = settlement->batch;
+            proposal.events = settlement->events;
+            const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, proposal);
+            if (!validated || settlement->certificate.commitment != proposal.batch.Commitment(params.hashGenesisBlock) ||
+                !adscoin::VerifyAdQuorumCertificate(params.hashGenesisBlock, validated->quorum, settlement->certificate))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoAD certificate or receipts");
+            const auto campaign = candidate->Market().ReadCampaign(proposal.batch.campaign_id);
+            if (!campaign || !campaign->IsOpen() || fee_input == campaign->escrow)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid campaign escrow");
+            auto& view = chainman.ActiveChainstate().CoinsTip();
+            const auto coin = view.AccessCoin(fee_input);
+            if (coin.IsSpent() || !MoneyRange(coin.out.nValue) || coin.out.nValue < fee ||
+                adscoin::AdEscrowCampaign(coin.out.scriptPubKey) || adscoin::AdNodeBondId(coin.out.scriptPubKey))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary fee input");
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            if (!wallet->IsMine(fee_input))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Fee input does not belong to wallet");
+            tx.vin.emplace_back(campaign->escrow);
+            tx.vin.emplace_back(fee_input);
+            const auto& amounts = validated->amounts;
+            for (const auto& [script, value] : amounts.payouts)
+                tx.vout.emplace_back(value, script);
+            if (amounts.remaining > 0)
+                tx.vout.emplace_back(amounts.remaining, adscoin::AdEscrowScript(proposal.batch.campaign_id));
+            if (coin.out.nValue > fee) {
+                tx.vout.emplace_back(coin.out.nValue - fee, coin.out.scriptPubKey);
+                if (IsDust(tx.vout.back(), wallet->chain().relayDustFee()))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee change would be dust");
+            }
+            std::map<COutPoint, Coin> coins{{fee_input, coin}};
+            std::map<int, bilingual_str> errors;
+            const bool complete = wallet->SignTransaction(tx, coins, SIGHASH_ALL, errors);
+            if ((!complete && (errors.size() != 1 || !errors.count(0))) ||
+                tx.vin[1].scriptSig.empty() || !tx.vin[0].scriptSig.empty())
+                throw JSONRPCError(RPC_WALLET_ERROR, "Ordinary input signing failed");
+            const CTransaction signed_tx{tx};
+            if (fee < GetRequiredFee(*wallet, GetSerializeSize(signed_tx)))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Miner fee too low");
+            adscoin::AdPendingView pending(*evo->evodb, params, *tip, view);
+            if (!pending.Ready() || !pending.Apply(signed_tx))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Settlement rejected by confirmed advertising state");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("hex", EncodeHexTx(signed_tx));
+            result.pushKV("txid", signed_tx.GetHash().GetHex());
+            result.pushKV("fee", ValueFromAmount(fee));
+            result.pushKV("gross", ValueFromAmount(amounts.gross));
+            result.pushKV("protocol_fee", ValueFromAmount(amounts.protocol_fee));
+            result.pushKV("remaining", ValueFromAmount(amounts.remaining));
             return result;
         },
     };
