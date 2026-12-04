@@ -5,6 +5,11 @@
 
 #include <common/args.h>
 #include <wallet/load.h>
+#include <node/context.h>
+#include <net_processing.h>
+#include <util/moneystr.h>
+#include <map>
+#include <optional>
 
 #include <coinjoin/client.h>
 #include <coinjoin/options.h>
@@ -26,6 +31,59 @@
 #include <system_error>
 
 namespace wallet {
+bool TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
+    node::NodeContext& node, const uint256& commitment, CAmount max_fee);
+
+namespace {
+struct AdvertisingSettlementWorker {
+    using Clock = std::chrono::steady_clock;
+    std::optional<uint256> cursor;
+    struct Retry {
+        Clock::time_point next;
+        unsigned failures{0};
+    };
+    std::map<uint256, Retry> retry;
+
+    void Tick(WalletContext& context, const std::string& name, CAmount max_fee)
+    {
+        auto* node = context.node_context;
+        if (!node || !node->peerman || !node->chainman || !node->mempool) return;
+        std::shared_ptr<CWallet> selected;
+        for (const auto& wallet : GetWallets(context)) {
+            if (wallet->GetName() == name) { selected = wallet; break; }
+        }
+        if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions()) return;
+        const auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
+        if (!ids) return;
+        const auto now = Clock::now();
+        for (auto it = retry.begin(); it != retry.end();) {
+            if (std::find(ids->begin(), ids->end(), it->first) == ids->end()) it = retry.erase(it);
+            else ++it;
+        }
+        if (ids->empty()) { cursor.reset(); return; }
+        auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
+        if (it == ids->end()) it = ids->begin();
+        for (size_t scanned = 0; scanned < ids->size(); ++scanned) {
+            const auto commitment = *it;
+            cursor = commitment;
+            if (++it == ids->end()) it = ids->begin();
+            auto& state = retry[commitment];
+            if (now < state.next) continue;
+            const bool submitted = TryAutomaticAdvertisingSettlement(selected, *node, commitment, max_fee);
+            if (submitted) {
+                state.failures = 0;
+                state.next = now + std::chrono::minutes{10};
+            } else {
+                state.failures = std::min(state.failures + 1, 6U);
+                state.next = now + std::chrono::seconds{30 * (1U << state.failures)};
+            }
+            // One attempted transaction per scheduler tick.
+            return;
+        }
+    }
+};
+} // namespace
+
 bool VerifyWallets(WalletContext& context)
 {
     interfaces::Chain& chain = *context.chain;
@@ -156,6 +214,19 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
+    if (context.args->IsArgSet("-adsettlementwallet") &&
+        context.args->IsArgSet("-adsettlementmaxfee")) {
+        const auto max_fee = ParseMoney(context.args->GetArg("-adsettlementmaxfee", ""));
+        if (max_fee && MoneyRange(*max_fee) && *max_fee > 0) {
+            const auto name = context.args->GetArg("-adsettlementwallet", "");
+            auto worker = std::make_shared<AdvertisingSettlementWorker>();
+            context.scheduler->scheduleEvery([&context, name, max_fee, worker] {
+                worker->Tick(context, name, *max_fee);
+            }, 30s);
+        } else {
+            LogPrintf("Automatic advertising settlement disabled: invalid fee cap\n");
+        }
+    }
 }
 
 void FlushWallets(WalletContext& context)
