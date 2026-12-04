@@ -113,10 +113,17 @@ struct AdNodeState {
     uint256 exit_txid;
     uint32_t exited_height{0};
     [[nodiscard]] bool IsExited() const { return !exit_txid.IsNull(); }
+    uint256 slash_txid;
+    uint256 slash_evidence;
+    uint32_t slashed_height{0};
+    CAmount slashed_amount{0};
+    [[nodiscard]] bool IsSlashed() const { return !slash_txid.IsNull(); }
+    [[nodiscard]] bool IsActive() const { return !IsExited() && !IsSlashed(); }
     SERIALIZE_METHODS(AdNodeState, obj) {
         READWRITE(obj.registration, obj.bond, obj.registered_height, obj.update_sequence,
                   obj.updated_height, obj.current_operator_key, obj.current_service_hash,
-                  obj.exit_txid, obj.exited_height);
+                  obj.exit_txid, obj.exited_height, obj.slash_txid, obj.slash_evidence,
+                  obj.slashed_height, obj.slashed_amount);
     }
     [[nodiscard]] bool ValidShape() const {
         if (!registration.ValidShape() || registered_height == 0 ||
@@ -129,7 +136,14 @@ struct AdNodeState {
             if (exited_height <= registered_height || exited_height < updated_height) return false;
         } else if (exited_height != 0) return false;
         const auto amount = AdNodeCollateral(registration.role);
-        return amount && (*amount == 0 ? bond.IsNull() :
+        if (!amount) return false;
+        if (IsSlashed()) {
+            if (IsExited() || slash_evidence.IsNull() || slashed_height <= registered_height ||
+                slashed_height < updated_height || slashed_amount <= 0 ||
+                slashed_amount > *amount || registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER))
+                return false;
+        } else if (!slash_evidence.IsNull() || slashed_height != 0 || slashed_amount != 0) return false;
+        return (*amount == 0 ? bond.IsNull() :
             (!bond.hash.IsNull() && bond.n != COutPoint::NULL_INDEX));
     }
 };
@@ -164,7 +178,7 @@ inline std::optional<AdNodeState> BuildAdNodeState(const uint256& genesis,
             std::vector<unsigned char>(p->signature.begin(), p->signature.end())) ||
         !pub.IsFullyValid() || !pub.IsCompressed() || pub.GetID() != p->owner_key)
         return std::nullopt;
-    AdNodeState state{*p, bond, height, 0, 0, p->operator_key, p->service_hash, {}, 0};
+    AdNodeState state{*p, bond, height, 0, 0, p->operator_key, p->service_hash, {}, 0, {}, {}, 0, 0};
     if (!state.ValidShape()) return std::nullopt;
     return state;
 }
