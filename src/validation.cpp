@@ -5117,15 +5117,23 @@ bool Chainstate::LoadChainTip()
     assert(!coins_cache.GetBestBlock().IsNull()); // Never called when the coins view is empty
     const CBlockIndex* tip = m_chain.Tip();
 
-    if (tip && tip->GetBlockHash() == coins_cache.GetBestBlock()) {
-        return true;
-    }
-
-    // Load pointer to end of best chain
+    // Load pointer to end of best chain, checking auxiliary state even when
+    // replay has already populated the in-memory chain pointer.
     CBlockIndex* pindex = m_blockman.LookupBlockIndex(coins_cache.GetBestBlock());
     if (!pindex) {
         return false;
     }
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    if (adscoin::TreasuryScheduledAt(pindex->nHeight, m_chainman.GetConsensus())) {
+        if (!treasury_db.IsAtTip(pindex->GetBlockHash())) {
+            LogError("LoadChainTip(): Treasury state mismatch; reindex required\n");
+            return false;
+        }
+    } else if (treasury_db.HasTip()) {
+        LogError("LoadChainTip(): unexpected pre-activation treasury state; reindex required\n");
+        return false;
+    }
+    if (tip && tip->GetBlockHash() == coins_cache.GetBestBlock()) return true;
     m_chain.SetTip(*pindex);
     m_last_flushed_block = pindex;
     PruneBlockIndexCandidates();
@@ -6328,6 +6336,14 @@ bool ChainstateManager::ActivateSnapshot(
         const SnapshotMetadata& metadata,
         bool in_memory)
 {
+    // AssumeUTXO metadata does not yet commit to treasury proposal/undo state.
+    // Disable snapshot activation on any chain with a scheduled treasury.
+    const auto& treasury_params = GetConsensus();
+    if (treasury_params.adscoinTreasuryHeight > 0 &&
+        treasury_params.adscoinTreasuryHeight != std::numeric_limits<int>::max()) {
+        LogPrintf("[snapshot] Treasury state is not covered by snapshot metadata\n");
+        return false;
+    }
     uint256 base_blockhash = metadata.m_base_blockhash;
 
     if (this->SnapshotBlockhash()) {
