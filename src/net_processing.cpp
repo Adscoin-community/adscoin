@@ -936,7 +936,7 @@ private:
     std::map<uint256, adscoin::AdPoADProposal> m_ad_poad_proposals GUARDED_BY(g_msgproc_mutex);
     // Local observation deadlines do not change consensus assignments or
     // permit a verifier to replace a durable decision.
-    std::map<uint256, std::chrono::steady_clock::time_point> m_ad_poad_first_seen GUARDED_BY(g_msgproc_mutex);
+
     std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdEquivocationProof> m_ad_equivocation GUARDED_BY(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
@@ -6818,60 +6818,24 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal
         adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
         if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
         auto candidate = state.Begin(*tip);
-        // Stagger initiation by quorum rank. A known authenticated vote
-        // may be joined immediately; without one, backup members wait.
-        // These local deadlines are not a consensus round or unlock proof.
-        const auto now = std::chrono::steady_clock::now();
-        std::set<uint256> active_assignments;
-        for (const auto& [id, proposal] : m_ad_poad_proposals) {
-            const auto assignment = proposal.batch.Assignment(params.hashGenesisBlock);
-            active_assignments.insert(assignment);
-            m_ad_poad_first_seen.try_emplace(assignment, now);
-        }
-        for (auto it = m_ad_poad_first_seen.begin(); it != m_ad_poad_first_seen.end();) {
-            if (!active_assignments.count(it->first)) it = m_ad_poad_first_seen.erase(it);
-            else ++it;
-        }
-        std::map<std::pair<uint256, uint32_t>, uint256> preferred;
-        for (const auto& [id, proposal] : m_ad_poad_proposals) {
-            const auto& batch = proposal.batch;
+        for (auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
+             it != m_ad_poad_proposals.end(); ++it) {
+            const auto& batch = it->second.batch;
             if (m_ad_poad_signing.HasCertifiedSequence(batch.campaign_id, batch.sequence)) continue;
-            const auto quorum = candidate->Quorum(batch.anchor_height, batch.anchor,
-                batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
-                policy->epochs.max_history_depth);
-            if (!quorum) continue;
-            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+            const auto checked = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, it->second);
+            if (!checked) continue;
+            const auto& quorum = checked->quorum;
+            const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
                 [&](const auto& m) { return m.id == verifier; });
-            if (member == quorum->members.end()) continue;
-            const auto index = static_cast<uint8_t>(member - quorum->members.begin());
-            if (m_ad_poad_signing.HasVote(id, index)) continue;
-            const auto assignment = batch.Assignment(params.hashGenesisBlock);
-            const auto elapsed = now - m_ad_poad_first_seen.at(assignment);
-            const auto votes = m_ad_poad_signing.VoteCount(id);
-            // Allow the next ranked available member to initiate after a
-            // staggered wait. Existing votes remain valid and immutable.
-            if (!votes && elapsed < std::chrono::seconds{30 + 60 * index}) continue;
-            const auto key = std::make_pair(batch.campaign_id, batch.sequence);
-            auto [it, inserted] = preferred.try_emplace(key, id);
-            if (!inserted) {
-                const auto previous = it->second;
-                const auto& other = m_ad_poad_proposals.at(previous).batch;
-                const auto rank = [&](const uint256& commitment, const adscoin::AdPoADBatch& b) {
-                    return std::make_tuple(
-                        adscoin::AD_QUORUM_SIZE - m_ad_poad_signing.VoteCount(commitment),
-                        !m_ad_poad_signing.HasVote(commitment, 0),
-                        b.anchor_height, commitment);
-                };
-                if (rank(id, batch) < rank(previous, other)) it->second = id;
-            }
-        }
-        auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
-        for (; it != m_ad_poad_proposals.end(); ++it) {
-            const auto key = std::make_pair(it->second.batch.campaign_id, it->second.batch.sequence);
-            const auto chosen = preferred.find(key);
-            if (chosen == preferred.end() || chosen->second != it->first) continue;
+            if (member == quorum.members.end() ||
+                m_ad_poad_signing.HasVote(it->first, static_cast<uint8_t>(member - quorum.members.begin())))
+                continue;
+            const auto cert = m_ad_poad_prepare.Complete(params.hashGenesisBlock, quorum, it->first, 0);
+            if (!cert) continue;
+            adscoin::AdPoADPreparedProposal prepared{it->second, *cert};
             DataStream stream{};
-            stream << it->second;
+            stream << prepared;
             commitment = it->first;
             return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
         }
@@ -7244,7 +7208,6 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_poad_signing.ResetTip(uint256{});
         m_ad_poad_proposals.clear();
         m_ad_poad_prepare.Clear();
-        m_ad_poad_first_seen.clear();
         m_ad_receipts.clear();
         m_ad_peer_store.ResetTip(uint256{});
         m_ad_peer_cache.ResetTip(uint256{});
