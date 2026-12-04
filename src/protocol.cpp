@@ -94,6 +94,7 @@ static_assert(std::ranges::all_of(std::array{
     NetMsgType::ADREQUEST,
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
+    NetMsgType::ADAWARDSIG,
 }, [](std::string_view msg_type) { return msg_type.size() <= CMessageHeader::COMMAND_SIZE; }),
               "NetMsgType message types cannot be longer than COMMAND_SIZE");
 
@@ -105,7 +106,9 @@ static_assert(std::ranges::all_of(std::array{
  */
 const static std::string netMessageTypesViolateBlocksOnly[] = {
     NetMsgType::ADAWARD,
+    NetMsgType::ADAWARDSIG,
     NetMsgType::ADBID,
+    NetMsgType::ADHELLO,
     NetMsgType::ADREQUEST,
     NetMsgType::DSACCEPT,
     NetMsgType::DSCOMPLETE,
