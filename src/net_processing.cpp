@@ -6696,6 +6696,7 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
     const auto now = std::chrono::steady_clock::now();
     std::map<uint256, uint64_t> active;
     std::optional<std::set<uint256>> reclaim;
+    uint256 reclaim_tip;
     try {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
@@ -6725,12 +6726,15 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
         size_t blocks{0};
         while (visited < 128 && blocks < 16) {
             const auto* index = tip->GetAncestor(static_cast<int>(m_ad_creative_scan_height));
-            if (!index) break;
+            if (!index) throw std::runtime_error("Missing advertising award ancestor");
             const auto ids = awards.AwardsInBlock(index->GetBlockHash(), m_ad_creative_scan_height);
             while (m_ad_creative_scan_offset < ids.size() && visited < 128) {
-                const auto record = awards.Read(ids[m_ad_creative_scan_offset++]);
+                const auto record = awards.Read(ids[m_ad_creative_scan_offset]);
+                if (!record || record->recorded_height != m_ad_creative_scan_height)
+                    throw std::runtime_error("Missing indexed advertising award");
+                ++m_ad_creative_scan_offset;
                 ++visited;
-                if (!record || record->award.delivery_id != delivery ||
+                if (record->award.delivery_id != delivery ||
                     record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
                 active.emplace(record->award.creative_hash, record->award.latest_ms);
                 if (m_ad_creative_scan_protected.size() >= 65536 &&
@@ -6747,6 +6751,7 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
                 m_ad_creative_scan_height = height;
                 if (!m_ad_creative_scan_overflow && now >= m_ad_creative_reclaim_next) {
                     reclaim = std::move(m_ad_creative_scan_protected);
+                    reclaim_tip = tip->GetBlockHash();
                     m_ad_creative_reclaim_next = now + std::chrono::minutes{5};
                 }
                 m_ad_creative_scan_protected.clear();
@@ -6756,11 +6761,27 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
             --m_ad_creative_scan_height;
         }
     } catch (const std::exception& e) {
+        m_ad_creative_scan_tip.SetNull();
+        m_ad_creative_scan_offset = 0;
+        m_ad_creative_scan_protected.clear();
+        m_ad_creative_scan_overflow = false;
         LogPrint(BCLog::NET, "Creative prefetch discovery deferred: %s\n", e.what());
         return;
     }
-    // Never perform disk reads or network sends while holding cs_main.
-    if (reclaim) adscoin::AdCreativeStore(gArgs.GetDataDirNet()).ReclaimCache(*reclaim);
+    // Plan directory traversal outside cs_main. Serialize only the bounded
+    // deletion batch with chain activation so stale snapshots cannot evict.
+    if (reclaim) {
+        adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+        const auto candidates = store.PlanCacheReclaim(*reclaim);
+        if (!candidates.empty()) {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            if (tip && tip->GetBlockHash() == reclaim_tip)
+                store.ApplyCacheReclaim(candidates);
+            else
+                m_ad_creative_reclaim_next = now;
+        }
+    }
     for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {
         if (it->second + std::chrono::minutes{5} < now) it = m_ad_creative_retry.erase(it);
         else ++it;
