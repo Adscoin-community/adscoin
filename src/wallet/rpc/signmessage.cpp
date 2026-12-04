@@ -5,6 +5,11 @@
 #include <key_io.h>
 #include <adscoin/ad_award_signing.h>
 #include <chainparams.h>
+#include <evo/evochainstate.h>
+#include <node/context.h>
+#include <validation.h>
+#include <wallet/context.h>
+#include <util/time.h>
 #include <util/strencodings.h>
 #include <rpc/util.h>
 #include <util/message.h>
@@ -112,6 +117,25 @@ RPCHelpMan signadvertising()
             uint256 digest;
             const std::array<uint8_t, 65> empty{};
             std::string wire_command = command;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+            auto& chainman = *node->chainman;
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || now <= 0 || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising is not active on the synchronized chain");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!policy || !evo || !evo->evodb)
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chain policy unavailable");
+            const adscoin::AdPeerValidation validator(*evo->evodb, genesis, *tip, *policy,
+                static_cast<uint64_t>(now));
+            if (!validator.Ready())
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising database unavailable");
             LOCK(wallet->cs_wallet);
             EnsureWalletIsUnlocked(*wallet);
             const auto sign = [&](const uint256& hash, std::array<uint8_t, 65>& signature) {
@@ -127,7 +151,8 @@ RPCHelpMan signadvertising()
                 auto p = adscoin::DecodeAdPeerRequest(input);
                 if (!p || p->opportunity.signature != empty || p->opportunity.publisher_key != keyid ||
                     p->opportunity.publisher_id != adscoin::AdPublisherId(genesis, keyid) ||
-                    p->opportunity.placement_id != adscoin::AdPlacementId(genesis, p->opportunity.publisher_id, p->placement_nonce))
+                    p->opportunity.placement_id != adscoin::AdPlacementId(genesis, p->opportunity.publisher_id, p->placement_nonce) ||
+                    !validator.CanSign(*p, keyid))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned publisher request");
                 sign(p->opportunity.Commitment(genesis), p->opportunity.signature);
                 output << *p;
@@ -135,7 +160,7 @@ RPCHelpMan signadvertising()
                 auto p = adscoin::DecodeAdPeerBid(input);
                 if (!p || p->bid.signature != empty || !p->request.Verify(genesis) ||
                     p->bid.request != p->request.opportunity.Commitment(genesis) ||
-                    !p->terms.Allows(p->request.opportunity, p->bid))
+                    !p->terms.Allows(p->request.opportunity, p->bid) || !validator.CanSign(*p, keyid))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned advertising bid");
                 sign(p->bid.Commitment(genesis), p->bid.signature);
                 output << *p;
@@ -154,6 +179,9 @@ RPCHelpMan signadvertising()
                     if (p->bids[i].request != p->request.Commitment(genesis) ||
                         !p->terms[i].Allows(p->request, p->bids[i]))
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid award bid terms");
+                const auto signers = validator.ResolveAwardSigners(*p);
+                if (!signers || (command == "advertiseraward" ? signers->advertiser : signers->exchange) != keyid)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Wallet key is not the authorized award signer");
                 adscoin::AdAwardSignatureMessage message;
                 message.role = command == "advertiseraward" ? 1 : 2;
                 message.proposal = std::move(*p);
