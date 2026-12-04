@@ -41,7 +41,7 @@ public:
             throw EvoDbInconsistencyError("Advertising market parent mismatch");
         disputes.Expire(height);
     }
-    AdMarketBlock(const AdMarketBlock&) = delete;
+    AdMarketBlock(const AdMarketBlock&) = default;
     AdMarketBlock& operator=(const AdMarketBlock&) = delete;
 
     [[nodiscard]] bool Register(const CTransaction& tx) {
