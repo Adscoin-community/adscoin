@@ -388,6 +388,22 @@ public:
             "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work)));
     }
 
+    // Remove only replay bytes. The lifetime budget and fee receipt must
+    // survive compaction, including subsequent retries of the same txid.
+    bool EraseAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
+    {
+        if (genesis.IsNull() || work.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{penalty ?
+            "adpenaltysignedv1" : "adsettlementsignedv1"}, std::make_pair(genesis, work));
+        if (!m_batch->Exists(key)) return true;
+        if (!TxnBegin()) return false;
+        if (!EraseIC(key)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool ReadAdReservedTransaction(const uint256& genesis, const uint256& work,
         bool penalty, std::pair<int64_t, CMutableTransaction>& saved)
     {

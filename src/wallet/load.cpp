@@ -120,6 +120,21 @@ static AdReplayResult ReplayReservedAdTransaction(CWallet& wallet,
     return {};
 }
 
+// Inspect the saved transaction itself, not only the last journal txid:
+// a crash after reservation can leave a newer funded transaction in the DB.
+static bool CompactReservedAdTransaction(CWallet& wallet, node::NodeContext& node,
+    const uint256& genesis, const uint256& work, bool penalty)
+{
+    if (work.IsNull()) return true;
+    LOCK(wallet.cs_wallet);
+    WalletBatch batch(wallet.GetDatabase());
+    if (!batch.HasAdReservedTransaction(genesis, work, penalty)) return true;
+    std::pair<int64_t, CMutableTransaction> saved;
+    if (!batch.ReadAdReservedTransaction(genesis, work, penalty, saved)) return false;
+    if (node.mempool->get(CTransaction{saved.second}.GetHash())) return false;
+    return batch.EraseAdReservedTransaction(genesis, work, penalty);
+}
+
 struct AdvertisingPenaltyWorker {
     using Clock = std::chrono::steady_clock;
     std::optional<std::pair<uint32_t, uint256>> cursor;
@@ -194,7 +209,7 @@ struct AdvertisingPenaltyWorker {
         // A full journal must not permanently block new offences simply because
         // old attempts never confirmed. Keep any live mempool transaction and
         // never reclaim records while the chain is within the history horizon.
-        if (history.records.size() >= 4096) {
+        {
             const auto& consensus = Params().GetConsensus();
             const auto depth = std::max<uint64_t>(consensus.adscoinAdHistoryDepth,
                 consensus.adscoinAdChallengeBlocks);
@@ -203,6 +218,10 @@ struct AdvertisingPenaltyWorker {
                 if (depth == 0 || reference_height == 0 || height <= reference_height ||
                     uint64_t{height} - reference_height <= depth) return false;
                 if (!record.txid.IsNull() && node->mempool->get(record.txid)) return false;
+                if (!CompactReservedAdTransaction(*selected, *node, genesis, record.evidence, true))
+                    return false;
+                // Preserve old confirmed metadata until capacity pressure.
+                if (record.confirmed_height && history.records.size() < 4096) return false;
                 deadlines.erase(record.node);
                 return true;
             });
@@ -571,7 +590,9 @@ struct AdvertisingSettlementWorker {
         // window. Deeply confirmed entries retain claim and transaction IDs.
         for (auto& [commitment, state] : retry) {
             if (state.confirmed_height && state.confirmed_height <= compact_before &&
-                !state.payload.empty()) {
+                !state.payload.empty() &&
+                CompactReservedAdTransaction(*selected, *node,
+                    Params().GetConsensus().hashGenesisBlock, commitment, false)) {
                 std::vector<uint8_t>{}.swap(state.payload);
                 dirty = true;
             }
@@ -599,7 +620,8 @@ struct AdvertisingSettlementWorker {
                 } catch (const std::exception&) {
                     // An unreadable record is not evidence of expiry.
                 }
-                if (expired) {
+                if (expired && CompactReservedAdTransaction(*selected, *node,
+                    Params().GetConsensus().hashGenesisBlock, it->first, false)) {
                     it = retry.erase(it);
                     dirty = true;
                 } else {
@@ -618,6 +640,8 @@ struct AdvertisingSettlementWorker {
             std::sort(old.begin(), old.end());
             for (const auto& [height, commitment] : old) {
                 if (retry.size() < MAX_HISTORY - 256) break;
+                if (!CompactReservedAdTransaction(*selected, *node,
+                    Params().GetConsensus().hashGenesisBlock, commitment, false)) continue;
                 retry.erase(commitment);
                 dirty = true;
             }
