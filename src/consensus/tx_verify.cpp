@@ -161,8 +161,10 @@ unsigned int GetTransactionSigOpCount(const CTransaction& tx, const CCoinsViewCa
     return nSigOps;
 }
 
-bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee)
+bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, const CCoinsViewCache& inputs, int nSpendHeight, CAmount& txfee, bool treasury_authorized)
 {
+    if (treasury_authorized && (!tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_ADSCOIN_TREASURY_SPEND))
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-treasury-authorization-context");
     if (bool isAssetUnlockTx = (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_ASSET_UNLOCK); isAssetUnlockTx) {
         return GetAssetUnlockFee(tx, txfee, state);
     }
@@ -179,7 +181,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
         const Coin& coin = inputs.AccessCoin(prevout);
         assert(!coin.IsSpent());
 
-        if (adscoin::IsTreasuryScript(coin.out.scriptPubKey)) {
+        if (adscoin::IsTreasuryScript(coin.out.scriptPubKey) != treasury_authorized) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-spend-disabled");
         }
 
