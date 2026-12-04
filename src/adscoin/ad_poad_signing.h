@@ -228,6 +228,50 @@ public:
         return result;
     }
 
+    // Caller supplies a verified prepare certificate separately. Validate
+    // every final signature before changing the pool, preserving old votes.
+    bool AcceptFour(const uint256& genesis, const AdPoADBatch& batch,
+        const AdQuorum& quorum, const AdQuorumCertificate& cert,
+        const AdQuorumSignature& fourth, const std::vector<AdDeliveryEvent>& events) {
+        if (tip.IsNull() || !batch.ValidShape() || batch.count != events.size() ||
+            events.size() > 256 || batch.anchor != quorum.anchor ||
+            batch.anchor_height != quorum.anchor_height || batch.Assignment(genesis) != quorum.assignment ||
+            cert.commitment != batch.Commitment(genesis) ||
+            !VerifyAdQuorumCertificate(genesis, quorum, cert) ||
+            fourth.member_index >= AD_QUORUM_SIZE ||
+            fourth.member_index <= cert.signatures.back().member_index) return false;
+        const auto& member = quorum.members[fourth.member_index];
+        const AdVerifierSlot slot{quorum.anchor, quorum.assignment, member.id,
+            quorum.anchor_height, member.sequence};
+        if (!VerifyAdVerifierDecision(genesis, slot,
+                AdVerifierDecision{cert.commitment, fourth.signature}, member.operator_key)) return false;
+        auto it = pending.find(cert.commitment);
+        auto victim = pending.end();
+        if (it == pending.end() && pending.size() >= MAX_PENDING) {
+            for (auto p = pending.begin(); p != pending.end(); ++p) {
+                if (p->second.votes.size() >= 4) continue;
+                if (victim == pending.end() || p->second.votes.size() < victim->second.votes.size())
+                    victim = p;
+            }
+            if (victim == pending.end()) return false;
+        }
+        Pending entry{batch, events, quorum, {}};
+        if (it != pending.end()) {
+            for (size_t i = 0; i < AD_QUORUM_SIZE; ++i) {
+                const auto& a = it->second.quorum.members[i];
+                const auto& b = quorum.members[i];
+                if (a.id != b.id || a.sequence != b.sequence || a.operator_key != b.operator_key)
+                    return false;
+            }
+            entry.votes = it->second.votes;
+        }
+        for (const auto& vote : cert.signatures) entry.votes.insert_or_assign(vote.member_index, vote);
+        entry.votes.insert_or_assign(fourth.member_index, fourth);
+        pending.insert_or_assign(cert.commitment, std::move(entry));
+        if (victim != pending.end()) pending.erase(victim);
+        return true;
+    }
+
     [[nodiscard]] const AdQuorum* Quorum(const uint256& commitment) const {
         const auto it = pending.find(commitment);
         return it == pending.end() ? nullptr : &it->second.quorum;
