@@ -13,6 +13,7 @@
 #include <adscoin/treasury.h>
 #include <adscoin/ad_escrow.h>
 #include <adscoin/ad_node.h>
+#include <adscoin/ad_consensus_policy.h>
 #include <adscoin/treasury_block.h>
 
 #include <arith_uint256.h>
@@ -2655,9 +2656,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     }
     m_chainman.num_blocks_total++;
 
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, params.GetConsensus());
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus());
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)))
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-advertising-disabled");
         if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params.GetConsensus())) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
@@ -2678,6 +2680,25 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
         treasury_context.emplace(treasury_db, *pindex->pprev, params.GetConsensus().hashGenesisBlock,
             m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
+    }
+
+    adscoin::AdChainState advertising_db{m_evoDb, params.GetConsensus().hashGenesisBlock};
+    std::unique_ptr<adscoin::AdChainState::Candidate> advertising_candidate;
+    std::optional<adscoin::AdDispatchPolicy> advertising_policy;
+    if (advertising_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params.GetConsensus(), Consensus::DEPLOYMENT_DIP0003))
+            return state.Error("Advertising requires an EvoDB block transaction and DIP3");
+        advertising_policy = adscoin::BuildAdConsensusPolicy(params.GetConsensus(), *pindex->pprev);
+        if (!advertising_policy) return state.Error("Invalid advertising consensus configuration");
+        try {
+            if (pindex->nHeight == params.GetConsensus().adscoinAdvertisingHeight &&
+                !advertising_db.Initialize(*pindex->pprev))
+                return state.Error("Advertising DB initialization failed");
+            advertising_candidate = advertising_db.Begin(*pindex->pprev);
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
     }
 
     // Special case for the genesis block, skipping connection of its transactions
@@ -2831,6 +2852,20 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
         nInputs += tx.vin.size();
 
+        bool advertising_authorized = false;
+        if (advertising_candidate) {
+            try {
+                if (!adscoin::ProcessAdTransaction(*advertising_candidate, tx, view,
+                        params.GetConsensus().hashGenesisBlock, *advertising_policy))
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-advertising-state");
+                advertising_authorized = tx.nType == TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_REFUND ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_EXIT ||
+                    tx.nType == TRANSACTION_ADSCOIN_AD_NODE_SLASH;
+            } catch (const EvoDbInconsistencyError& e) {
+                return state.Error(e.what());
+            }
+        }
         if (!tx.IsCoinBase())
         {
             CAmount txfee = 0;
@@ -2846,7 +2881,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     return state.Error(e.what());
                 }
             }
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, treasury_spend)) {
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, treasury_spend, advertising_authorized)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 LogError("%s: Consensus::CheckTxInputs: %s, %s\n", __func__, tx.GetHash().ToString(), tx_state.ToString());
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
@@ -2900,7 +2935,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             std::vector<CScriptCheck> vChecks;
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             TxValidationState tx_state;
-            if (fScriptChecks && !CheckInputScripts(tx, tx_state, view, flags, fCacheResults, fCacheResults, txsdata[i], parallel_script_checks ? &vChecks : nullptr)) {
+            if ((fScriptChecks || advertising_authorized) && !CheckInputScriptsInternal(tx, tx_state, view, flags, fCacheResults, fCacheResults, txsdata[i], parallel_script_checks ? &vChecks : nullptr, advertising_authorized)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                               tx_state.GetRejectReason(), tx_state.GetDebugMessage());
@@ -3037,6 +3072,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (fJustCheck)
         return true;
 
+    if (advertising_candidate) {
+        try {
+            if (!advertising_candidate->Stage(*pindex)) return state.Error("Advertising state staging failed");
+        } catch (const EvoDbInconsistencyError& e) {
+            return state.Error(e.what());
+        }
+    }
     if (treasury_context) {
         try {
             if (!treasury_context->Stage(block_hash)) return state.Error("Treasury state staging failed");
