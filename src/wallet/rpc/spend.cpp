@@ -1287,7 +1287,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     const std::function<bool(CAmount)>& reserve_fee = {})
 {
     if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
-    constexpr size_t limit = adscoin::AdSettlement::HEADER_SIZE + 3 + adscoin::AdSettlement::MAX_EVENTS * 330;
+    constexpr size_t limit = adscoin::AdSettlement::MAX_WIRE_BYTES;
     if (hex.empty() || hex.size() > 2 * limit || hex.size() % 2)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid settlement payload length");
     const auto bytes = TryParseHex<unsigned char>(hex);
@@ -1319,7 +1319,7 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     proposal.events = settlement->events;
     const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock, *candidate, *policy, proposal);
     if (!validated || settlement->certificate.commitment != proposal.batch.Commitment(params.hashGenesisBlock) ||
-        !adscoin::VerifyAdQuorumCertificate(params.hashGenesisBlock, validated->quorum, settlement->certificate))
+        !adscoin::VerifyAdSettlementCertificate(params.hashGenesisBlock, validated->quorum, *settlement))
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoAD certificate or receipts");
     const auto campaign = candidate->Market().ReadCampaign(proposal.batch.campaign_id);
     if (!campaign || !campaign->IsOpen() || fee_input == campaign->escrow)
