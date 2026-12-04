@@ -28,14 +28,7 @@ struct TreasuryProposal {
     {
         READWRITE(obj.version, obj.nonce, obj.description_hash, obj.snapshot_height,
                   obj.vote_end_height, obj.expiry_height, obj.max_fee);
-        // Reject excessive vector counts before allocation. Wire encoding is
-        // unchanged: CompactSize count followed by serialized CTxOut items.
-        uint64_t count{0};
-        SER_WRITE(obj, count = obj.payouts.size());
-        READWRITE(COMPACTSIZE(count));
-        if (count > MAX_PAYOUTS) throw std::ios_base::failure("Too many treasury payouts");
-        SER_READ(obj, obj.payouts.resize(static_cast<size_t>(count)));
-        for (auto& output : obj.payouts) READWRITE(output);
+        READWRITE(Using<LimitedVectorFormatter<MAX_PAYOUTS>>(obj.payouts));
     }
 
     [[nodiscard]] bool ValidShape() const
