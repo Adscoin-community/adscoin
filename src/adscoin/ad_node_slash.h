@@ -33,26 +33,40 @@ struct AdVerifierDecision {
     }
 };
 
+// Assignment preimage is authenticated by reconstructing its chain-derived hash.
+struct AdSlashAssignment {
+    uint8_t kind{0};
+    uint256 subject;
+    uint32_t epoch{0};
+    SERIALIZE_METHODS(AdSlashAssignment, obj) {
+        READWRITE(obj.kind, obj.subject, obj.epoch);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return !subject.IsNull() && (kind == 1 || (kind == 2 && epoch == 0));
+    }
+};
+
 struct AdEquivocationProof {
-    uint8_t version{1};
+    uint8_t version{2};
     AdVerifierSlot slot;
+    AdSlashAssignment context;
     AdVerifierDecision first;
     AdVerifierDecision second;
-    static constexpr size_t WIRE_SIZE = 1 + 32 * 3 + 4 * 2 + (32 + 65) * 2;
+    static constexpr size_t WIRE_SIZE = 1 + 32 * 3 + 4 * 2 + 1 + 32 + 4 + (32 + 65) * 2;
     SERIALIZE_METHODS(AdEquivocationProof, obj) {
-        READWRITE(obj.version, obj.slot, obj.first, obj.second);
+        READWRITE(obj.version, obj.slot, obj.context, obj.first, obj.second);
     }
     [[nodiscard]] bool ValidShape() const {
         // Strict ordering gives one encoding for either ordering of the votes.
-        return version == 1 && slot.ValidShape() &&
+        return version == 2 && slot.ValidShape() && context.ValidShape() &&
             !first.commitment.IsNull() && !second.commitment.IsNull() &&
             first.commitment < second.commitment;
     }
     [[nodiscard]] uint256 Id(const uint256& genesis) const {
         HashWriter h;
         // Signature malleability cannot produce a different evidence ID.
-        h << std::string_view{"AdsCoin/AdVerifier/Equivocation/v1"} << genesis
-          << version << slot << first.commitment << second.commitment;
+        h << std::string_view{"AdsCoin/AdVerifier/Equivocation/v2"} << genesis
+          << version << slot << context << first.commitment << second.commitment;
         return h.GetHash();
     }
 };
