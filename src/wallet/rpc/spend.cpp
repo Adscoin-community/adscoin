@@ -18,6 +18,7 @@
 #include <wallet/rpc/util.h>
 #include <wallet/spend.h>
 #include <wallet/ad_transaction.h>
+#include <adscoin/ad_dispute_db.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <wallet/context.h>
 #include <node/context.h>
@@ -872,6 +873,94 @@ RPCHelpMan createadvertisingcampaign()
                 });
             result.pushKV("campaign", id.GetHex());
             result.pushKV("terms", c.terms_hash.GetHex());
+            return result;
+        },
+    };
+}
+
+RPCHelpMan createadvertisingdispute()
+{
+    return RPCHelpMan{"createadvertisingdispute",
+        "Fund and sign a pre-settlement advertising dispute using confirmed award state and an explicit evidence commitment. Does not broadcast or cancel the award by itself.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed opportunity ID"},
+            {"evidence", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Commitment to actual dispute evidence"},
+            {"party", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 advertiser, 2 publisher"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output amount returned to the authorized party"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed dispute transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::STR_HEX, "award", "Confirmed award ID"},
+            {RPCResult::Type::STR_HEX, "dispute", "Signed dispute commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto opportunity = ParseHashV(request.params[0], "opportunity");
+            const auto evidence = ParseHashV(request.params[1], "evidence");
+            const int party = request.params[2].getInt<int>();
+            const auto amount = AmountFromValue(request.params[3]);
+            if (opportunity.IsNull() || evidence.IsNull() || (party != 1 && party != 2) || amount <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid opportunity, evidence, party or output");
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            adscoin::AdDispute dispute;
+            dispute.evidence = evidence;
+            dispute.party = static_cast<uint8_t>(party);
+            uint160 signer;
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                adscoin::AdAwardDb awards(*evo->evodb, genesis);
+                adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                const auto block = tip->GetBlockHash();
+                if (!policy || !awards.IsAtTip(block) || !reservations.IsAtTip(block) ||
+                    !disputes.IsAtTip(block) || !campaigns.IsAtTip(block))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising databases unavailable");
+                const auto record = awards.ReadOpportunity(opportunity);
+                if (!record) throw JSONRPCError(RPC_INVALID_PARAMETER, "No confirmed award");
+                const auto& award = record->award;
+                dispute.award_id = award.Id(genesis);
+                dispute.award_commitment = award.Commitment(genesis);
+                const auto reservation = reservations.ReadRecord(block, dispute.award_id);
+                const auto campaign = campaigns.Read(award.campaign_id);
+                const auto height = static_cast<uint32_t>(tip->nHeight) + 1;
+                if (!reservation || !campaign || !campaign->IsOpen() ||
+                    reservation->campaign != award.campaign_id ||
+                    reservation->award_commitment != dispute.award_commitment ||
+                    reservation->released || reservation->consumed || !reservation->Outstanding() ||
+                    disputes.ReadRecord(block, dispute.award_id) ||
+                    height <= record->recorded_height ||
+                    !adscoin::AdDisputeDeadline(policy->epochs, height, reservation->expires_height))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Award is not eligible for a pre-settlement dispute");
+                signer = party == 1 ? campaign->campaign.advertiser_key : award.publisher_key;
+            }
+            const CKeyID key{signer};
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_DISPUTE;
+            SetAdWalletPayload(tx, dispute);
+            auto result = FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{amount, GetScriptForDestination(PKHash(key))}, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet, dispute.Commitment(genesis), key, dispute.signature))
+                        return false;
+                    SetAdWalletPayload(funded, dispute);
+                    return true;
+                });
+            result.pushKV("award", dispute.award_id.GetHex());
+            result.pushKV("dispute", dispute.Commitment(genesis).GetHex());
             return result;
         },
     };
