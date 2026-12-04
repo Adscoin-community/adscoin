@@ -7,18 +7,24 @@
 #include <map>
 #include <utility>
 
+class CCoinsViewCache;
+
 namespace adscoin {
 struct AdCampaignState {
     AdCampaign campaign;
     COutPoint escrow;
     uint32_t registered_height{0};
+    uint256 refund_txid;
+    uint32_t refunded_height{0};
+    [[nodiscard]] bool IsRefunded() const { return !refund_txid.IsNull(); }
     SERIALIZE_METHODS(AdCampaignState, obj) {
-        READWRITE(obj.campaign, obj.escrow, obj.registered_height);
+        READWRITE(obj.campaign, obj.escrow, obj.registered_height, obj.refund_txid, obj.refunded_height);
     }
     [[nodiscard]] bool ValidShape() const {
         return campaign.ValidShape() && !escrow.hash.IsNull() &&
             escrow.n != COutPoint::NULL_INDEX && registered_height > 0 &&
-            registered_height < campaign.expiry_height;
+            registered_height < campaign.expiry_height &&
+            (IsRefunded() ? refunded_height >= campaign.expiry_height : refunded_height == 0);
     }
 };
 
@@ -34,7 +40,7 @@ inline std::optional<AdCampaignState> BuildAdCampaignState(
         if (AdEscrowCampaign(tx.vout[i].scriptPubKey) != id) continue;
         if (i >= COutPoint::NULL_INDEX) return std::nullopt;
         AdCampaignState state{payload->campaign,
-            COutPoint{tx.GetHash().ToUint256(), static_cast<uint32_t>(i)}, height};
+            COutPoint{tx.GetHash().ToUint256(), static_cast<uint32_t>(i)}, height, {}, 0};
         if (!state.ValidShape()) return std::nullopt;
         return state;
     }
@@ -64,6 +70,9 @@ public:
         if (id.IsNull() || Read(id)) return false;
         return changes.emplace(id, *state).second;
     }
+    // Defined in ad_refund.h alongside the complete authorization checker.
+    [[nodiscard]] bool Refund(const uint256& genesis, const CTransaction& tx,
+                              uint32_t height, const CCoinsViewCache& view);
     [[nodiscard]] const std::map<uint256, AdCampaignState>& Changes() const {
         return changes;
     }
