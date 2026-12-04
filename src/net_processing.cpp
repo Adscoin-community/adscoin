@@ -7247,19 +7247,25 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 auto prepares = m_ad_poad_prepare;
                 auto signing = m_ad_poad_signing;
                 auto views = m_ad_poad_view;
-                if (message->prepare.round && !views.AcceptCertificate(params.hashGenesisBlock,
-                        validated->quorum, proposal, message->view)) return false;
-                if (!prepares.AcceptCertificate(params.hashGenesisBlock, validated->quorum,
+                if ((message->prepare.round && !views.AcceptCertificate(params.hashGenesisBlock,
+                        validated->quorum, proposal, message->view)) ||
+                    !prepares.AcceptCertificate(params.hashGenesisBlock, validated->quorum,
                         proposal, message->prepare) ||
                     !signing.AcceptFour(params.hashGenesisBlock, message->batch, validated->quorum,
-                        message->certificate, message->fourth, message->events)) return false;
-                m_ad_poad_prepare = std::move(prepares);
-                m_ad_poad_signing = std::move(signing);
-                m_ad_poad_view = std::move(views);
-                m_ad_poad_dirty = true;
-                completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
-                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
-                if (!completed_poad) return false;
+                        message->certificate, message->fourth, message->events)) {
+                    if (accepted_evidence.empty()) return false;
+                } else {
+                    completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                        signing, prepares, views, commitment);
+                    if (!completed_poad) {
+                        if (accepted_evidence.empty()) return false;
+                    } else {
+                        m_ad_poad_prepare = std::move(prepares);
+                        m_ad_poad_signing = std::move(signing);
+                        m_ad_poad_view = std::move(views);
+                        m_ad_poad_dirty = true;
+                    }
+                }
             } else if (msg_type == NetMsgType::ADPOADVOTE) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto message = adscoin::DecodeAdPeerPayload<adscoin::AdPoADVoteMessage>(
@@ -7278,18 +7284,24 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     *candidate, *policy, message->proposal);
                 const bool was_complete = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment).has_value();
                 if (validated) capture_conflicts(message->proposal.batch, validated->quorum, message->vote);
-                if (!validated || !m_ad_poad_signing.Accept(params.hashGenesisBlock,
-                        message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) return false;
-                // The pool also deduplicates votes; cache saturation does not
-                // invalidate a vote already admitted by the bounded pool.
-                (void)m_ad_peer_cache.Remember(key);
-                m_ad_poad_dirty = true;
-                if (m_ad_poad_proposals.size() < 256)
-                    m_ad_poad_proposals.try_emplace(commitment, message->proposal);
-                accepted_vote = *message;
-                if (!was_complete) {
-                    const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
-                    if (cert) completed_poad = *cert;
+                if (!validated) return false;
+                if (!m_ad_poad_signing.Accept(params.hashGenesisBlock,
+                        message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) {
+                    // A rejected conflicting vote can still prove equivocation.
+                    // Relay the authenticated proof, never the rejected vote.
+                    if (accepted_evidence.empty()) return false;
+                } else {
+                    // The pool also deduplicates votes; cache saturation does not
+                    // invalidate a vote already admitted by the bounded pool.
+                    (void)m_ad_peer_cache.Remember(key);
+                    m_ad_poad_dirty = true;
+                    if (m_ad_poad_proposals.size() < 256)
+                        m_ad_poad_proposals.try_emplace(commitment, message->proposal);
+                    accepted_vote = *message;
+                    if (!was_complete) {
+                        const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
+                        if (cert) completed_poad = *cert;
+                    }
                 }
             } else {
             const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
