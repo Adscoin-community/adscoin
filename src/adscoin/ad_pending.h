@@ -24,6 +24,18 @@ public:
             candidate = db.Begin(parent);
     }
     [[nodiscard]] bool Ready() const { return bool(candidate); }
+    // Admission probes never publish the unaccepted transaction into the
+    // cached prefix. The confirmed-state owner remains unchanged.
+    [[nodiscard]] bool Probe(const CTransaction& tx) {
+        if (!Ready()) return false;
+        auto previous = candidate->Fork();
+        if (!previous) return false;
+        auto previous_spent = spent;
+        const bool valid = Apply(tx);
+        candidate = std::move(previous);
+        spent = std::move(previous_spent);
+        return valid;
+    }
     [[nodiscard]] bool ApplyPackage(const std::vector<CTransactionRef>& actions) {
         if (!Ready()) return false;
         auto previous = candidate->Fork();
