@@ -966,6 +966,91 @@ RPCHelpMan createadvertisingdispute()
     };
 }
 
+RPCHelpMan createadvertisingresolution()
+{
+    return RPCHelpMan{"createadvertisingresolution",
+        "Fund a dispute resolution backed by a valid three-member verifier certificate. Does not broadcast.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID with a confirmed pending dispute"},
+            {"findings", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Commitment to reviewed findings"},
+            {"verdict", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 uphold award, 2 cancel award"},
+            {"certificate", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized AdQuorumCertificate"},
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Ordinary funding output address"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output amount"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed resolution transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::STR_HEX, "resolution", "Certified resolution commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            adscoin::AdDisputeResolution resolution;
+            resolution.award_id = ParseHashV(request.params[0], "award");
+            resolution.findings = ParseHashV(request.params[1], "findings");
+            const int verdict = request.params[2].getInt<int>();
+            const auto& hex = request.params[3].get_str();
+            constexpr size_t cert_size = 1 + 32 + adscoin::AD_QUORUM_THRESHOLD * (1 + 65);
+            if (resolution.award_id.IsNull() || resolution.findings.IsNull() ||
+                (verdict != 1 && verdict != 2) || hex.size() != 2 * cert_size)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid resolution or certificate size");
+            resolution.verdict = static_cast<uint8_t>(verdict);
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid certificate encoding");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            input >> resolution.certificate;
+            if (!input.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Trailing certificate bytes");
+            const auto dest = DecodeDestination(request.params[4].get_str());
+            const auto amount = AmountFromValue(request.params[5]);
+            if (!IsValidDestination(dest) || amount <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary output");
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+                const auto block = tip->GetBlockHash();
+                if (!policy || !disputes.IsAtTip(block) || !nodes.IsAtTip(block))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Dispute databases unavailable");
+                const auto state = disputes.ReadRecord(block, resolution.award_id);
+                const auto height = static_cast<uint32_t>(tip->nHeight) + 1;
+                if (!state || !state->Pending() || height <= state->opened_height || height > state->resolve_by)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "No pending dispute within resolution deadline");
+                const auto* anchor = tip->GetAncestor(static_cast<int>(state->opened_height));
+                if (!anchor) throw JSONRPCError(RPC_MISC_ERROR, "Dispute anchor unavailable");
+                const auto quorum = adscoin::ResolveAdQuorum(nodes, genesis, *tip, state->opened_height,
+                    anchor->GetBlockHash(), state->Assignment(genesis), policy->min_verifier_age,
+                    policy->epochs.max_history_depth);
+                resolution.dispute_commitment = state->opening.Commitment(genesis);
+                if (!quorum || !resolution.ValidShape() ||
+                    resolution.certificate.commitment != resolution.Commitment(genesis) ||
+                    !adscoin::VerifyAdQuorumCertificate(genesis, *quorum, resolution.certificate))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid dispute quorum certificate");
+            }
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_RESOLUTION;
+            SetAdWalletPayload(tx, resolution);
+            auto result = FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{amount, GetScriptForDestination(dest)}, *node,
+                [](CMutableTransaction&) { return true; });
+            result.pushKV("resolution", resolution.Commitment(genesis).GetHex());
+            return result;
+        },
+    };
+}
+
 RPCHelpMan createadvertisingawardtx()
 {
     return RPCHelpMan{"createadvertisingawardtx",
