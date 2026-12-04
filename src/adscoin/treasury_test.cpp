@@ -6,6 +6,15 @@
 #include <adscoin/treasury_overlay.h>
 #include <adscoin/treasury_value.h>
 #include <streams.h>
+#include <util/translation.h>
+
+#include <functional>
+#include <string>
+
+// Standalone executables linking bitcoin_util must define the translation
+// function referenced by clientversion.cpp (same pattern as bitcoin-util.cpp).
+const std::function<std::string(const char*)> G_TRANSLATION_FUN = nullptr;
+
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
 int main()
 {
