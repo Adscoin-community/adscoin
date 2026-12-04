@@ -437,6 +437,41 @@ public:
         if (!m_batch->Exists(key)) return true;
         return m_batch->Read(key, payload) && !payload.empty() && payload.size() <= 2048;
     }
+    // Enumerate only the selected chain's journal prefix. The cursor token
+    // is the last raw serialized opportunity key, not a numeric offset.
+    bool ListAdRequestJournal(const uint256& genesis, const uint256& after,
+        size_t limit, std::vector<std::pair<uint256, std::vector<uint8_t>>>& records,
+        bool& more)
+    {
+        records.clear();
+        more = false;
+        if (genesis.IsNull() || !limit || limit > 256) return false;
+        DataStream prefix{};
+        prefix << std::string{"adrequestjournalv1"} << genesis;
+        auto cursor = m_batch->GetNewPrefixCursor(prefix);
+        if (!cursor) return false;
+        try {
+            while (true) {
+                DataStream key{}, value{};
+                const auto status = cursor->Next(key, value);
+                if (status == DatabaseCursor::Status::DONE) return true;
+                if (status != DatabaseCursor::Status::MORE) return false;
+                std::string type;
+                uint256 chain, id;
+                key >> type >> chain >> id;
+                if (!key.empty() || type != "adrequestjournalv1" || chain != genesis || id.IsNull())
+                    return false;
+                if (!after.IsNull() && !std::lexicographical_compare(after.begin(), after.end(), id.begin(), id.end()))
+                    continue;
+                if (records.size() == limit) { more = true; return true; }
+                const auto size = ReadCompactSize(value);
+                if (!size || size > 2048 || size != value.size()) return false;
+                std::vector<uint8_t> payload(static_cast<size_t>(size));
+                value.read(Span<std::byte>{reinterpret_cast<std::byte*>(payload.data()), payload.size()});
+                records.emplace_back(id, std::move(payload));
+            }
+        } catch (const std::exception&) { return false; }
+    }
     bool WriteAdRequestJournal(const uint256& genesis, const uint256& opportunity,
         const std::vector<uint8_t>& expected, const std::vector<uint8_t>& payload)
     {
