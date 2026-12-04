@@ -1734,6 +1734,114 @@ void StartWallets(WalletContext& context)
             }, 2s);
         } else LogPrintf("Automatic advertising award signing: invalid signer or role\n");
     }
+    // The configured advertiser may co-sign authenticated publisher requests
+    // only while the original delivery route is absent from the live view.
+    if (context.args->IsArgSet("-adawardwallet") &&
+        context.args->GetArg("-adawardrole", "") == "advertiser") {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        if (const auto* pk = std::get_if<PKHash>(&dest)) {
+            const CKeyID key = ToKeyID(*pk);
+            auto cursor = std::make_shared<std::optional<std::pair<uint256, uint256>>>();
+            context.scheduler->scheduleEvery([&context, name, key, cursor] {
+                auto* node = context.node_context;
+                if (!node || !node->peerman || !node->chainman || node->chainman->IsInitialBlockDownload()) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    try {
+                        const auto live = node->peerman->LiveAdvertisingDeliveryKeys();
+                        if (!live || live->empty()) return;
+                        const auto page = node->peerman->ListAdvertisingDelegationWork(key, *cursor, 16);
+                        if (page.empty()) { cursor->reset(); return; }
+                        for (const auto& [id, bytes] : page) {
+                            *cursor = id;
+                            if (bytes.size() != adscoin::AdDeliveryDelegation::WIRE_SIZE) continue;
+                            DataStream input{Span<const uint8_t>{bytes}};
+                            adscoin::AdDeliveryDelegation certificate;
+                            input >> certificate;
+                            if (!input.empty() || !certificate.ValidShape()) continue;
+                            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+                            if (certificate.award != id.first || certificate.Commitment(genesis) != id.second) continue;
+                            {
+                                LOCK(cs_main);
+                                const auto* tip = node->chainman->ActiveChain().Tip();
+                                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                                const auto now = GetTime<std::chrono::milliseconds>().count();
+                                if (!tip || !evo || !evo->evodb || now <= 0) return;
+                                const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
+                                if (!policy || certificate.anchor_height > static_cast<uint32_t>(tip->nHeight) ||
+                                    static_cast<uint32_t>(tip->nHeight) - certificate.anchor_height > policy->epochs.max_history_depth ||
+                                    certificate.ends_ms <= static_cast<uint64_t>(now)) continue;
+                                const auto* anchor = tip->GetAncestor(static_cast<int>(certificate.anchor_height));
+                                if (!anchor || anchor->GetBlockHash() != certificate.anchor) continue;
+                                const auto block = tip->GetBlockHash();
+                                adscoin::AdAwardDb awards(*evo->evodb, genesis);
+                                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                                adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+                                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+                                adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+                                adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+                                if (!awards.IsAtTip(block) || !campaigns.IsAtTip(block) || !reservations.IsAtTip(block) ||
+                                    !disputes.IsAtTip(block) || !delegations.IsAtTip(block) || !nodes.IsAtTip(block)) return;
+                                if (delegations.Read(certificate.award)) continue;
+                                const auto award = awards.Read(certificate.award);
+                                if (!award) continue;
+                                const auto campaign = campaigns.Read(award->award.campaign_id);
+                                const auto reservation = reservations.ReadRecord(block, certificate.award);
+                                const auto dispute = disputes.ReadRecord(block, certificate.award);
+                                const auto state = nodes.Read(certificate.replacement);
+                                if (!campaign || !campaign->ValidShape() || !campaign->IsOpen() ||
+                                    campaign->campaign.Id(genesis) != award->award.campaign_id ||
+                                    campaign->campaign.advertiser_key != key ||
+                                    static_cast<uint64_t>(tip->nHeight) + 1 >= campaign->campaign.expiry_height ||
+                                    !reservation || reservation->released || reservation->Outstanding() <= 0 ||
+                                    reservation->award_commitment != certificate.award_commitment ||
+                                    static_cast<uint64_t>(tip->nHeight) + 1 > reservation->expires_height ||
+                                    (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) ||
+                                    !state || !certificate.Matches(genesis, award->award, *state, award->recorded_height) ||
+                                    !live->count(certificate.replacement) || live->at(certificate.replacement) != certificate.replacement_key ||
+                                    (live->count(award->award.delivery_id) && live->at(award->award.delivery_id) == award->award.delivery_key) ||
+                                    !adscoin::VerifyAdAwardSignature(id.second, award->award.publisher_key, certificate.publisher_signature)) continue;
+                                const auto history = nodes.ReadAt(*tip, certificate.anchor_height, policy->epochs.max_history_depth);
+                                if (!history) continue;
+                                const auto historical = history->find(certificate.replacement);
+                                if (historical == history->end() ||
+                                    !certificate.Matches(genesis, award->award, historical->second, award->recorded_height)) continue;
+                                LOCK(wallet->cs_wallet);
+                                WalletBatch journal(wallet->GetDatabase());
+                                std::vector<uint8_t> saved;
+                                if (!journal.ReadAdDelegationDecision(genesis, certificate.award, key, 1, saved)) continue;
+                                if (!saved.empty()) {
+                                    if (saved.size() != adscoin::AdDeliveryDelegation::WIRE_SIZE) continue;
+                                    DataStream previous{Span<const uint8_t>{saved}};
+                                    adscoin::AdDeliveryDelegation decision;
+                                    previous >> decision;
+                                    if (!previous.empty() || decision.Commitment(genesis) != id.second ||
+                                        !adscoin::VerifyAdAwardSignature(id.second, key, decision.advertiser_signature)) continue;
+                                    certificate.advertiser_signature = decision.advertiser_signature;
+                                } else {
+                                    if (wallet->IsLocked()) continue;
+                                    if (!SignAdWalletAuthorization(*wallet, id.second, key, certificate.advertiser_signature) ||
+                                        !certificate.Verify(genesis, award->award, *campaign, *state, award->recorded_height)) continue;
+                                    DataStream signed_wire{};
+                                    signed_wire << certificate;
+                                    saved.assign(UCharCast(signed_wire.data()), UCharCast(signed_wire.data()) + signed_wire.size());
+                                    if (!journal.RecordAdDelegationDecision(genesis, certificate.award, key, 1, saved)) continue;
+                                }
+                                if (!certificate.Verify(genesis, award->award, *campaign, *state, award->recorded_height)) continue;
+                            }
+                            DataStream output{};
+                            output << certificate;
+                            (void)node->peerman->SubmitAdvertising(NetMsgType::ADDELEGATE, output);
+                        }
+                    } catch (const std::exception& e) {
+                        LogPrint(BCLog::NET, "Automatic delegation signing deferred: %s\\n", e.what());
+                    }
+                    return;
+                }
+            }, 2s);
+        }
+    }
     // Only the explicitly configured advertiser funds its jointly signed
     // awards. The ordinary output returns to its own signer address.
     if (context.args->IsArgSet("-adawardwallet") &&
