@@ -55,7 +55,7 @@ public:
         return bytes > 0 && Charge(outbound, now, bytes, 2048, 8 * 1024 * 1024);
     }
     [[nodiscard]] bool Admit(int64_t peer, size_t bytes, Time now = Clock::now()) {
-        if (!bytes || bytes > 256 + 256 * 330 + 67) return false;
+        if (!bytes || bytes > 512 + 256 * 330) return false;
         if (!Charge(global, now, bytes, 1024, 4 * 1024 * 1024)) return false;
         auto it = peers.find(peer);
         if (it == peers.end()) {
