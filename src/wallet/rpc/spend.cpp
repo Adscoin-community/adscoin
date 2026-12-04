@@ -1626,24 +1626,24 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     return result;
 }
 
-bool TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
+std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(CAmount)>& reserve_fee)
 {
     if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
         !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||
-        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return std::nullopt;
     try {
         const auto result = BuildAdvertisingPenalty(wallet, &node, HexStr(payload),
             COutPoint{}, true, 0, true, false, max_fee, reserve_fee);
         LogPrint(BCLog::NET, "Automatic advertising penalty submitted: %s\n", result["txid"].get_str());
-        return true;
+        return ParseHashV(result["txid"], "txid");
     } catch (const UniValue& error) {
         LogPrint(BCLog::NET, "Automatic advertising penalty deferred: %s\n", error.write());
     } catch (const std::exception& e) {
         LogPrint(BCLog::NET, "Automatic advertising penalty deferred: %s\n", e.what());
     }
-    return false;
+    return std::nullopt;
 }
 
 RPCHelpMan slashadvertisingverifier()
