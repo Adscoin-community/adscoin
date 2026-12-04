@@ -23,21 +23,34 @@ struct AdNodeBlockUndo {
     SERIALIZE_METHODS(AdNodeBlockUndo, obj) { READWRITE(obj.parent, obj.entries); }
 };
 
-// Registration-only registry. The owner must hold cs_main and the
+// Registration and service revision registry. The owner must hold cs_main and the
 // enclosing EvoDB block transaction, rolling back on any failure.
 class AdNodeDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_node_v1"}, id);
+        return std::make_pair(std::string{"ads_ad_node_v2"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_node_undo_v1"}, block);
+        return std::make_pair(std::string{"ads_ad_node_undo_v2"}, block);
     }
     static auto BondKey(const COutPoint& bond) {
-        return std::make_pair(std::string{"ads_ad_node_bond_v1"}, bond);
+        return std::make_pair(std::string{"ads_ad_node_bond_v2"}, bond);
     }
-    static std::string TipKey() { return "ads_ad_node_tip_v1"; }
+    // Compare the immutable registration bytes, including the original signature.
+    static bool SameRegistration(const AdNodeState& a, const AdNodeState& b) {
+        DataStream left{}, right{};
+        left << a.registration;
+        right << b.registration;
+        return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin()) &&
+            a.bond == b.bond && a.registered_height == b.registered_height;
+    }
+    static bool ValidUpdate(const AdNodeState& previous, const AdNodeState& next) {
+        return SameRegistration(previous, next) &&
+            next.update_sequence > previous.update_sequence &&
+            next.updated_height >= previous.updated_height;
+    }
+    static std::string TipKey() { return "ads_ad_node_tip_v2"; }
 
 public:
     AdNodeDb(CEvoDB& database, const uint256& genesis_hash)
@@ -77,12 +90,16 @@ public:
         AdNodeBlockUndo undo{parent, {}};
         std::set<COutPoint> bonds;
         for (const auto& [id, value] : changes) {
-            if (id.IsNull() || !value.ValidShape() || value.registration.Id(genesis) != id ||
-                Read(id)) return false;
-            if (!value.bond.IsNull() &&
-                (!bonds.insert(value.bond).second || db.Exists(BondKey(value.bond))))
+            if (id.IsNull() || !value.ValidShape() || value.registration.Id(genesis) != id)
                 return false;
-            undo.entries.push_back(AdNodeUndoEntry{id, false, {}});
+            const auto previous = Read(id);
+            if (previous && !ValidUpdate(*previous, value)) return false;
+            if (!value.bond.IsNull() && !bonds.insert(value.bond).second) return false;
+            if (!previous && !value.bond.IsNull() && db.Exists(BondKey(value.bond)))
+                return false;
+            AdNodeUndoEntry entry{id, previous.has_value(), {}};
+            if (previous) entry.previous = *previous;
+            undo.entries.push_back(std::move(entry));
         }
         for (const auto& [id, value] : changes) {
             db.Write(RecordKey(id), value);
@@ -101,12 +118,20 @@ public:
         std::map<uint256, AdNodeState> current;
         for (const auto& entry : undo.entries) {
             const auto state = Read(entry.id);
-            if (entry.id.IsNull() || entry.existed || !state ||
+            if (entry.id.IsNull() || !state ||
                 !current.emplace(entry.id, *state).second) return false;
+            if (entry.existed && (first_block || !entry.previous.ValidShape() ||
+                entry.previous.registration.Id(genesis) != entry.id ||
+                !ValidUpdate(entry.previous, *state))) return false;
         }
-        for (const auto& [id, state] : current) {
-            if (!state.bond.IsNull()) db.Erase(BondKey(state.bond));
-            db.Erase(RecordKey(id));
+        for (const auto& entry : undo.entries) {
+            const auto& state = current.at(entry.id);
+            if (entry.existed) {
+                db.Write(RecordKey(entry.id), entry.previous);
+            } else {
+                if (!state.bond.IsNull()) db.Erase(BondKey(state.bond));
+                db.Erase(RecordKey(entry.id));
+            }
         }
         db.Erase(UndoKey(block));
         if (first_block) db.Erase(TipKey());
