@@ -9,6 +9,8 @@
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
 #include <limits>
+#include <random.h>
+#include <hash.h>
 #include <adscoin/ad_award_signing.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <wallet/walletdb.h>
@@ -156,6 +158,59 @@ RPCHelpMan getadvertisingcreative()
 
 // Resolve the opportunity against the confirmed chain both before and after
 // disk/network work. Merely reading bytes is never a billable delivery event.
+namespace {
+struct AdDeliverySession {
+    adscoin::AdDeliveryEvent event;
+    uint160 publisher_key;
+    adscoin::AdDeliveryKey delivery_key;
+    uint64_t expires{0};
+    bool submitting{false};
+    bool accepted{false};
+};
+Mutex g_ad_session_mutex;
+std::map<uint256, AdDeliverySession> g_ad_sessions GUARDED_BY(g_ad_session_mutex);
+std::map<uint256, uint256> g_ad_session_claims GUARDED_BY(g_ad_session_mutex);
+
+uint256 AdSessionEvidenceDigest(const uint256& genesis, const uint256& token,
+    const uint256& claim, const uint256& evidence)
+{
+    HashWriter h;
+    h << std::string_view{"AdsCoin/Delivery/SessionEvidence/v1"} << genesis << token << claim << evidence;
+    return h.GetHash();
+}
+
+std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAuctionAward& award,
+    uint8_t type, uint64_t now)
+{
+    LOCK(g_ad_session_mutex);
+    for (auto it = g_ad_sessions.begin(); it != g_ad_sessions.end();) {
+        if (it->second.expires < now && !it->second.submitting) {
+            g_ad_session_claims.erase(it->second.event.ClaimKey(genesis));
+            it = g_ad_sessions.erase(it);
+        } else ++it;
+    }
+    adscoin::AdDeliveryEvent event;
+    event.auction_id = award.Id(genesis);
+    event.campaign_id = award.campaign_id;
+    event.publisher_id = award.publisher_id;
+    event.placement_id = award.placement_id;
+    event.creative_hash = award.creative_hash;
+    event.delivery_node_id = award.delivery_id;
+    event.event_type = type;
+    const auto claim = event.ClaimKey(genesis);
+    const auto existing = g_ad_session_claims.find(claim);
+    if (existing != g_ad_session_claims.end()) return existing->second;
+    if (g_ad_sessions.size() >= 4096 || now > award.latest_ms) return std::nullopt;
+    const auto token = GetRandHash();
+    if (token.IsNull() || g_ad_sessions.count(token)) return std::nullopt;
+    event.nonce = token;
+    g_ad_sessions.emplace(token, AdDeliverySession{event, award.publisher_key,
+        award.delivery_key, award.latest_ms});
+    g_ad_session_claims.emplace(claim, token);
+    return token;
+}
+} // namespace
+
 RPCHelpMan serveadvertising()
 {
     return RPCHelpMan{"serveadvertising",
@@ -173,6 +228,8 @@ RPCHelpMan serveadvertising()
             {RPCResult::Type::STR_HEX, "creative", true, "Creative hash"},
             {RPCResult::Type::NUM, "expires_ms", true, "Delivery deadline"},
             {RPCResult::Type::STR_HEX, "data", true, "Verified raw creative bytes when ready"},
+            {RPCResult::Type::STR_HEX, "session", true, "Delivery session token"},
+            {RPCResult::Type::STR_HEX, "claim", true, "Claim identifier for publisher evidence authorization"},
         }},
         RPCExamples{""},
         [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
@@ -240,8 +297,18 @@ RPCHelpMan serveadvertising()
                         result.pushKV("status", current ? "unavailable" : current_status);
                         return result;
                     }
+                    const auto now = GetTime<std::chrono::milliseconds>().count();
+                    const auto session = now > 0 ? OpenAdSession(genesis, award,
+                        static_cast<uint8_t>(event), static_cast<uint64_t>(now)) : std::nullopt;
+                    if (!session) { result.pushKV("status", "unavailable"); return result; }
+                    adscoin::AdDeliveryEvent claim;
+                    claim.auction_id = award.Id(genesis);
+                    claim.campaign_id = award.campaign_id;
+                    claim.event_type = static_cast<uint8_t>(event);
                     result.pushKV("status", "ready");
                     result.pushKV("data", HexStr(*bytes));
+                    result.pushKV("session", session->GetHex());
+                    result.pushKV("claim", claim.ClaimKey(genesis).GetHex());
                 }
                 result.pushKV("auction", award.Id(genesis).GetHex());
                 result.pushKV("creative", award.creative_hash.GetHex());
@@ -250,6 +317,127 @@ RPCHelpMan serveadvertising()
             } catch (const EvoDbInconsistencyError&) {
                 throw JSONRPCError(RPC_MISC_ERROR, "Advertising state inconsistent");
             }
+        },
+    };
+}
+
+RPCHelpMan prepareadvertisingevent()
+{
+    return RPCHelpMan{"prepareadvertisingevent",
+        "Authorize an observed delivery event with a publisher signature and construct the exact receipt for the delivery signer. Does not charge or submit.",
+        {
+            {"session", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Session token"},
+            {"evidence", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of actual event evidence"},
+            {"signature", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Publisher compact signature over SessionEvidence/v1 digest"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Unsigned delivery event"},
+            {RPCResult::Type::STR_HEX, "digest", "Raw 32-byte event ID in uint256 hex representation"},
+            {RPCResult::Type::STR_HEX, "claim", "Stable claim identifier"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto token = ParseHashV(request.params[0], "session");
+            const auto evidence = ParseHashV(request.params[1], "evidence");
+            const auto signature = TryParseHex<unsigned char>(request.params[2].get_str());
+            if (evidence.IsNull() || !signature || signature->size() != 65)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid publisher evidence authorization");
+            std::array<uint8_t, 65> compact{};
+            std::copy(signature->begin(), signature->end(), compact.begin());
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            LOCK(g_ad_session_mutex);
+            const auto it = g_ad_sessions.find(token);
+            if (it == g_ad_sessions.end() || now <= 0 || static_cast<uint64_t>(now) > it->second.expires)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown or expired delivery session");
+            auto& session = it->second;
+            const auto claim = session.event.ClaimKey(genesis);
+            if (!adscoin::VerifyAdAwardSignature(AdSessionEvidenceDigest(genesis, token, claim, evidence),
+                session.publisher_key, compact))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Publisher authorization rejected");
+            if (!session.event.evidence_hash.IsNull() && session.event.evidence_hash != evidence)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting session evidence");
+            if (session.event.evidence_hash.IsNull()) {
+                session.event.evidence_hash = evidence;
+                session.event.timestamp_ms = static_cast<uint64_t>(now);
+            }
+            auto unsigned_event = session.event;
+            unsigned_event.delivery_signature = {};
+            DataStream wire{};
+            wire << unsigned_event;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(wire));
+            result.pushKV("digest", unsigned_event.Id(genesis).GetHex());
+            result.pushKV("claim", claim.GetHex());
+            return result;
+        },
+    };
+}
+
+RPCHelpMan submitadvertisingevent()
+{
+    return RPCHelpMan{"submitadvertisingevent",
+        "Attach the registered delivery signer's Ed25519 signature to a prepared session and submit it to the existing PoAD receipt collector.",
+        {
+            {"session", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Session token"},
+            {"signature", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "64-byte delivery signature"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::BOOL, "accepted", "Receipt accepted locally"},
+            {RPCResult::Type::STR_HEX, "claim", "Stable claim identifier"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto token = ParseHashV(request.params[0], "session");
+            const auto signature = TryParseHex<unsigned char>(request.params[1].get_str());
+            if (!signature || signature->size() != 64)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery signature");
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            adscoin::AdDeliveryEvent event;
+            {
+                LOCK(g_ad_session_mutex);
+                const auto it = g_ad_sessions.find(token);
+                if (it == g_ad_sessions.end() || !it->second.event.ValidShape() || it->second.submitting)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Session not prepared or busy");
+                auto& session = it->second;
+                if (session.accepted) {
+                    if (!std::equal(signature->begin(), signature->end(), session.event.delivery_signature.begin()))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting delivery signature");
+                    UniValue result{UniValue::VOBJ};
+                    result.pushKV("accepted", true);
+                    result.pushKV("claim", session.event.ClaimKey(genesis).GetHex());
+                    return result;
+                }
+                event = session.event;
+                std::copy(signature->begin(), signature->end(), event.delivery_signature.begin());
+                const auto digest = event.Id(genesis);
+                if (!adscoin::VerifyEd25519Strict(session.delivery_key,
+                    std::span<const uint8_t>{digest.begin(), digest.size()}, event.delivery_signature))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery signature rejected");
+                session.submitting = true;
+            }
+            bool accepted{false};
+            try {
+                DataStream wire{};
+                wire << event;
+                accepted = !node->peerman->SubmitAdvertising("adreceipt", wire);
+            } catch (...) {
+                LOCK(g_ad_session_mutex);
+                g_ad_sessions.at(token).submitting = false;
+                throw;
+            }
+            {
+                LOCK(g_ad_session_mutex);
+                auto& session = g_ad_sessions.at(token);
+                session.submitting = false;
+                if (accepted) { session.event = event; session.accepted = true; }
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("accepted", accepted);
+            result.pushKV("claim", event.ClaimKey(genesis).GetHex());
+            return result;
         },
     };
 }
