@@ -946,7 +946,7 @@ private:
         for (const auto& id : m_ad_poad_signing.FourVoteCommitments(std::nullopt)) {
             const auto* batch = m_ad_poad_signing.Batch(id);
             if (batch && batch->campaign_id == campaign && batch->sequence == sequence &&
-                adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, id))
+                adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id))
                 return true;
         }
         return false;
@@ -6666,14 +6666,14 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
                 m_ad_poad_view.Restore(genesis, saved.views, validate);
                 for (const auto& proposal : saved.proposals) {
                     const auto id = proposal.batch.Commitment(genesis);
-                    if (proposal.ValidShape() && !adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, id) &&
+                    if (proposal.ValidShape() && !adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id) &&
                         validate(proposal.batch, proposal.events))
                         m_ad_poad_proposals.try_emplace(id, proposal);
                 }
                 for (const auto& batch : saved.signing.batches) {
                     if (m_ad_poad_proposals.size() >= 256) break;
                     const auto id = batch.batch.Commitment(genesis);
-                    if (!m_ad_poad_signing.Batch(id) || adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, id)) continue;
+                    if (!m_ad_poad_signing.Batch(id) || adscoin::CompleteAdPoADSettlement(genesis, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id)) continue;
                     adscoin::AdPoADProposal proposal;
                     proposal.batch = batch.batch;
                     proposal.events = batch.events;
@@ -6721,7 +6721,7 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingPoAD(const ui
     if (!policy || !evo || !evo->evodb) return std::nullopt;
     try {
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
-        const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, commitment);
+        const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
         if (!cert) return std::nullopt;
         DataStream stream{};
         stream << *cert;
@@ -6749,7 +6749,7 @@ std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
         std::vector<uint256> result;
         for (const auto& id : m_ad_poad_signing.FourVoteCommitments(after)) {
             if (result.size() >= std::min<size_t>(limit, 256)) break;
-            if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, id))
+            if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id))
                 result.push_back(id);
         }
         return result;
@@ -6887,7 +6887,17 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal
             if (member == quorum.members.end() ||
                 m_ad_poad_signing.HasVote(it->first, static_cast<uint8_t>(member - quorum.members.begin())))
                 continue;
-            const auto cert = m_ad_poad_prepare.Complete(params.hashGenesisBlock, quorum, it->first, 0);
+            std::optional<adscoin::AdPoADPrepareCertificate> cert;
+            for (const auto round : m_ad_poad_prepare.CertifiedRounds(it->first)) {
+                if (round) {
+                    const auto view = m_ad_poad_view.Complete(params.hashGenesisBlock, quorum, round);
+                    if (!view) continue;
+                    const auto choice = adscoin::VerifyAdPoADViewCertificate(params.hashGenesisBlock, quorum, *view);
+                    if (!choice || (!choice->commitment.IsNull() && choice->commitment != it->first)) continue;
+                }
+                cert = m_ad_poad_prepare.Complete(params.hashGenesisBlock, quorum, it->first, round);
+                if (cert) break;
+            }
             if (!cert) continue;
             adscoin::AdPoADPreparedProposal prepared{it->second, *cert};
             DataStream stream{};
@@ -7041,6 +7051,8 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 if (m_ad_poad_proposals.size() < 256 && !HasPreparedPoADSequence(message->proposal.batch.campaign_id, message->proposal.batch.sequence))
                     m_ad_poad_proposals.try_emplace(id, message->proposal);
                 accepted_view = *message;
+                completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id);
                 if (m_ad_poad_view.Complete(params.hashGenesisBlock, validated->quorum, message->change.next_round))
                     LogPrint(BCLog::NET, "PoAD view certificate available: %s round %u\n",
                         validated->quorum.assignment.GetHex(), message->change.next_round);
@@ -7057,11 +7069,11 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 if (!validated || !m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message))
                     return false;
                 m_ad_poad_dirty = true;
-                if (m_ad_poad_proposals.size() < 256 && !adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, message->prepare.commitment))
+                if (m_ad_poad_proposals.size() < 256 && !adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, message->prepare.commitment))
                     m_ad_poad_proposals.try_emplace(message->prepare.commitment, message->proposal);
                 accepted_prepare = *message;
                 completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
-                    m_ad_poad_signing, m_ad_poad_prepare, message->prepare.commitment);
+                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, message->prepare.commitment);
                 if (m_ad_poad_prepare.Complete(params.hashGenesisBlock, validated->quorum,
                         message->prepare.commitment, message->prepare.round))
                     LogPrint(BCLog::NET, "PoAD prepare certificate available: %s round %u\n",
@@ -7072,7 +7084,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     vRecv, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
                 if (!proposal || !proposal->ValidShape()) return false;
                 const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
-                if (m_ad_poad_proposals.count(id) || adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, id) ||
+                if (m_ad_poad_proposals.count(id) || adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id) ||
                     m_ad_poad_proposals.size() >= 256) return false;
                 adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
                 if (!state.IsAtTip(tip->GetBlockHash())) return false;
@@ -7089,7 +7101,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 if (!message) return false;
                 const auto commitment = message->batch.Commitment(params.hashGenesisBlock);
                 if (message->certificate.commitment != commitment ||
-                    adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, commitment)) return false;
+                    adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment)) return false;
                 adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
                 if (!state.IsAtTip(tip->GetBlockHash())) return false;
                 auto candidate = state.Begin(*tip);
@@ -7107,15 +7119,19 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 // Stage both bounded pools before publishing either change.
                 auto prepares = m_ad_poad_prepare;
                 auto signing = m_ad_poad_signing;
+                auto views = m_ad_poad_view;
+                if (message->prepare.round && !views.AcceptCertificate(params.hashGenesisBlock,
+                        validated->quorum, proposal, message->view)) return false;
                 if (!prepares.AcceptCertificate(params.hashGenesisBlock, validated->quorum,
                         proposal, message->prepare) ||
                     !signing.AcceptFour(params.hashGenesisBlock, message->batch, validated->quorum,
                         message->certificate, message->fourth, message->events)) return false;
                 m_ad_poad_prepare = std::move(prepares);
                 m_ad_poad_signing = std::move(signing);
+                m_ad_poad_view = std::move(views);
                 m_ad_poad_dirty = true;
                 completed_poad = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
-                    m_ad_poad_signing, m_ad_poad_prepare, commitment);
+                    m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
                 if (!completed_poad) return false;
             } else if (msg_type == NetMsgType::ADPOADVOTE) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
@@ -7133,7 +7149,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 auto candidate = state.Begin(*tip);
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
-                const bool was_complete = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, commitment).has_value();
+                const bool was_complete = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment).has_value();
                 if (validated) capture_conflicts(message->proposal.batch, validated->quorum, message->vote);
                 if (!validated || !m_ad_poad_signing.Accept(params.hashGenesisBlock,
                         message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) return false;
@@ -7145,7 +7161,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     m_ad_poad_proposals.try_emplace(commitment, message->proposal);
                 accepted_vote = *message;
                 if (!was_complete) {
-                    const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, commitment);
+                    const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
                     if (cert) completed_poad = *cert;
                 }
             } else {
@@ -7490,7 +7506,7 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
             if (!vote) {
             std::vector<uint256> ids;
             for (const auto& id : m_ad_poad_signing.FourVoteCommitments(peer.m_ad_poad_relay_cursor)) {
-                if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, id)) {
+                if (adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id)) {
                     ids.push_back(id);
                     break;
                 }
@@ -7505,7 +7521,7 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
                 proposal = pending->second;
             } else if (!ids.empty()) {
                 const auto& commitment = ids.front();
-                const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, commitment);
+                const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment);
                 if (cert) settlement = *cert;
             }
             } // no pending vote
