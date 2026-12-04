@@ -109,6 +109,7 @@ RPCHelpMan requestadvertising()
             {"reserve", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Minimum bid"},
             {"auction_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Auction duration in milliseconds"},
             {"delivery_ms", RPCArg::Type::NUM, RPCArg::Optional::NO, "Delivery window after close in milliseconds"},
+            {"previous_payload", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Signed previous request for recovery of the same opportunity after its consensus award window has expired"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "opportunity", "Stable opportunity identifier"},
@@ -135,6 +136,21 @@ RPCHelpMan requestadvertising()
             message.placement_nonce = ParseHashV(request.params[1], "placement_nonce");
             auto& r = message.opportunity;
             r.nonce = ParseHashV(request.params[2], "nonce");
+            std::optional<adscoin::AdPeerRequest> previous;
+            if (!request.params[10].isNull()) {
+                const auto hex = request.params[10].get_str();
+                if (hex.empty() || hex.size() > 4096)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid previous advertising payload size");
+                const auto bytes = TryParseHex<unsigned char>(hex);
+                if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid previous advertising payload");
+                DataStream input{*bytes};
+                previous = adscoin::DecodeAdPeerRequest(input);
+                if (!previous || !previous->Verify(Params().GetConsensus().hashGenesisBlock) ||
+                    previous->opportunity.publisher_key != key ||
+                    previous->opportunity.nonce != r.nonce ||
+                    previous->placement_nonce != message.placement_nonce)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Previous signed request does not match publisher, placement and nonce");
+            }
             const bool auto_exchange = request.params[3].get_str() == "auto";
             const bool auto_delivery = request.params[4].get_str() == "auto";
             const bool auto_key = request.params[5].get_str() == "auto";
@@ -207,6 +223,20 @@ RPCHelpMan requestadvertising()
                 r.publisher_key = key;
                 r.publisher_id = adscoin::AdPublisherId(params.hashGenesisBlock, key);
                 r.placement_id = adscoin::AdPlacementId(params.hashGenesisBlock, r.publisher_id, message.placement_nonce);
+                if (previous) {
+                    const auto& old = previous->opportunity;
+                    if (old.Id(params.hashGenesisBlock) != r.Id(params.hashGenesisBlock) ||
+                        old.event_type != r.event_type || old.reserve != r.reserve)
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Recovery must preserve opportunity identity, event type and reserve");
+                    // Wall clock and heartbeat loss cannot revoke an old
+                    // signature. The consensus award window uses parent MTP.
+                    if (*epoch < old.epoch || (*epoch == old.epoch &&
+                        (policy->median_ms <= old.closes_ms ||
+                         policy->median_ms - old.closes_ms <= policy->max_clock_skew_ms)))
+                        throw JSONRPCError(RPC_MISC_ERROR, "Previous request can still authorize an award; wait for consensus expiry");
+                    if (static_cast<uint64_t>(now) <= old.delivery_end_ms)
+                        throw JSONRPCError(RPC_MISC_ERROR, "Previous delivery window has not ended");
+                }
                 r.opens_ms = static_cast<uint64_t>(now);
                 r.closes_ms = r.opens_ms + static_cast<uint64_t>(auction_ms);
                 r.delivery_end_ms = r.closes_ms + static_cast<uint64_t>(delivery_ms);
