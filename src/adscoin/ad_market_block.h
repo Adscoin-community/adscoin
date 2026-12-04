@@ -79,6 +79,51 @@ public:
         reservations.ReplaceWith(std::move(trial));
         return true;
     }
+    // Read-only preflight for verifier signing and settlement construction.
+    // No reservation, claim or campaign transition is published.
+    template <typename StrictVerifier>
+    [[nodiscard]] std::optional<AdSettlementAmounts> PreviewPoAD(
+        const AdPoADBatch& batch, const std::vector<AdDeliveryEvent>& events,
+        uint32_t max_events, const CScript& fee_destination, StrictVerifier&& verify) const {
+        if (staged || failed || !batch.ValidShape() || events.empty() ||
+            events.size() != batch.count || events.size() > max_events) return std::nullopt;
+        const auto state = campaigns.Read(batch.campaign_id);
+        if (!state || !state->ValidShape() || !state->IsOpen() ||
+            height >= state->campaign.expiry_height ||
+            batch.anchor_height < state->registered_height ||
+            state->settlement_sequence == std::numeric_limits<uint32_t>::max() ||
+            batch.sequence != state->settlement_sequence + 1) return std::nullopt;
+        auto canonical = events;
+        const auto expected = BuildAdPoADBatch(genesis, batch.campaign_id, batch.anchor,
+            batch.anchor_height, batch.epoch, canonical, max_events, batch.sequence);
+        if (!expected || expected->Commitment(genesis) != batch.Commitment(genesis))
+            return std::nullopt;
+        auto trial = reservations;
+        AdClaimSet verified;
+        std::vector<AdPricedClaim> prices;
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto& event = events[i];
+            if (event.ClaimKey(genesis) != canonical[i].ClaimKey(genesis) ||
+                disputes.BlocksSettlement(event.auction_id)) return std::nullopt;
+            const auto record = awards.Read(event.auction_id);
+            if (!record || record->award.campaign_id != batch.campaign_id ||
+                record->award.anchor != batch.anchor ||
+                record->award.anchor_height != batch.anchor_height ||
+                record->award.epoch != batch.epoch) return std::nullopt;
+            const auto item = trial.Consume(*record, event, height);
+            if (!item || !VerifyAdDeliveryEvent(genesis, event, item->facts, verify) ||
+                !verified.Insert(genesis, event, [&](const uint256& key) { return claims.Claimed(key); }))
+                return std::nullopt;
+            prices.push_back(item->price);
+        }
+        const auto amounts = ComputeAdSettlement(state->campaign, state->remaining,
+            verified, prices, fee_destination);
+        if (!amounts || trial.Reserved(batch.campaign_id) > amounts->remaining ||
+            reservations.Reserved(batch.campaign_id) < amounts->gross ||
+            trial.Reserved(batch.campaign_id) != reservations.Reserved(batch.campaign_id) - amounts->gross)
+            return std::nullopt;
+        return amounts;
+    }
     template <typename StrictVerifier>
     [[nodiscard]] bool Settle(const CTransaction& tx, const CCoinsViewCache& view,
         const std::vector<AdDeliveryEvent>& events, const AdQuorum& quorum,
