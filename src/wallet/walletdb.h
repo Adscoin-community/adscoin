@@ -287,6 +287,15 @@ public:
         return TxnCommit();
     }
 
+    template <typename State>
+    bool ReadAdPoADRound(const uint256& slot, State& state)
+    {
+        if (slot.IsNull()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        state = State{};
+        return !m_batch->Exists(key) || (m_batch->Read(key, state) && state.ValidShape());
+    }
+
     // Round state is updated atomically under cs_wallet. A missing record
     // is distinguishable from an unreadable existing record.
     template <typename State, typename Transition>
