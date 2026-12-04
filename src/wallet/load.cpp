@@ -14,6 +14,9 @@
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_peer_validation.h>
+#include <protocol.h>
+#include <util/time.h>
 #include <adscoin/ad_exchange_heartbeat.h>
 #include <wallet/ad_transaction.h>
 #include <key_io.h>
@@ -1218,6 +1221,87 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
+    // Replay only previously authorized live requests. Never synthesize a
+    // placement event or extend a publisher's authorization in this worker.
+    struct PublisherReplayState {
+        uint256 cursor;
+        std::map<uint256, std::chrono::steady_clock::time_point> next;
+    };
+    auto publisher_replay = std::make_shared<std::map<std::string, PublisherReplayState>>();
+    context.scheduler->scheduleEvery([&context, publisher_replay] {
+        auto* node = context.node_context;
+        if (!node || !node->peerman || !node->chainman ||
+            node->chainman->IsInitialBlockDownload()) return;
+        const auto& params = Params().GetConsensus();
+        const auto genesis = params.hashGenesisBlock;
+        const auto clock = std::chrono::steady_clock::now();
+        const auto wallets = GetWallets(context);
+        std::set<std::string> loaded;
+        for (const auto& wallet : wallets) loaded.insert(wallet->GetName());
+        for (auto it = publisher_replay->begin(); it != publisher_replay->end();) {
+            if (!loaded.count(it->first)) it = publisher_replay->erase(it);
+            else ++it;
+        }
+        for (const auto& wallet : wallets) {
+            if (!wallet->GetBroadcastTransactions()) continue;
+            auto& state = (*publisher_replay)[wallet->GetName()];
+            for (auto it = state.next.begin(); it != state.next.end();) {
+                if (it->second <= clock) it = state.next.erase(it);
+                else ++it;
+            }
+            try {
+                std::vector<std::pair<uint256, std::vector<uint8_t>>> records;
+                bool more{false};
+                {
+                    LOCK(wallet->cs_wallet);
+                    WalletBatch journal(wallet->GetDatabase());
+                    if (!journal.ListAdRequestJournal(genesis, state.cursor, 16, records, more)) {
+                        state.cursor.SetNull();
+                        continue;
+                    }
+                }
+                std::vector<std::pair<uint256, std::vector<uint8_t>>> eligible;
+                {
+                    LOCK(cs_main);
+                    const auto* tip = node->chainman->ActiveChain().Tip();
+                    auto* evo = node->chainman->ActiveEvoIfLoaded();
+                    const auto wall = GetTime<std::chrono::milliseconds>().count();
+                    if (!tip || !evo || !evo->evodb || wall <= 0 ||
+                        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) continue;
+                    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                    if (!policy) continue;
+                    const adscoin::AdPeerValidation validator(*evo->evodb, genesis, *tip, *policy,
+                        static_cast<uint64_t>(wall));
+                    if (!validator.Ready()) continue;
+                    for (const auto& [id, bytes] : records) {
+                        if (state.next.count(id)) continue;
+                        DataStream input{Span<const uint8_t>{bytes}};
+                        const auto message = adscoin::DecodeAdPeerRequest(input);
+                        if (!message || message->opportunity.Id(genesis) != id ||
+                            !validator.Verify(*message)) continue;
+                        eligible.emplace_back(id, bytes);
+                        if (eligible.size() >= 4) break;
+                    }
+                }
+                size_t submitted{0};
+                for (const auto& [id, bytes] : eligible) {
+                    if (state.next.size() >= 4096) break;
+                    DataStream wire{Span<const uint8_t>{bytes}};
+                    const auto error = node->peerman->SubmitAdvertising(NetMsgType::ADREQUEST, wire);
+                    state.next[id] = clock + (error ? std::chrono::seconds{15} : std::chrono::seconds{60});
+                    ++submitted;
+                }
+                // If the work cap was reached, resume after the last attempted
+                // eligible record rather than skipping the rest of this page.
+                if (submitted && eligible.size() == 4)
+                    state.cursor = eligible[submitted - 1].first;
+                else if (more && !records.empty()) state.cursor = records.back().first;
+                else state.cursor.SetNull();
+            } catch (const std::exception& e) {
+                LogPrint(BCLog::NET, "Publisher request replay deferred: %s\n", e.what());
+            }
+        }
+    }, 2s);
     if (context.args->IsArgSet("-adawardwallet") &&
         context.args->GetArg("-adawardrole", "") == "advertiser" &&
         (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign"))) {
