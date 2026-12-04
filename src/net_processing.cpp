@@ -6681,14 +6681,17 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
                     proposal.events = batch.events;
                     m_ad_poad_proposals.try_emplace(id, std::move(proposal));
                 }
-                for (const auto& proof : saved.evidence) {
-                    if (valid_evidence(proof)) m_ad_equivocation.try_emplace(proof.Id(genesis), proof);
-                }
                 for (const auto& receipt : saved.receipts) {
                     if (BuildValidatedAdPoADProposal(genesis, *candidate, policy, {receipt}))
                         m_ad_receipts.try_emplace(receipt.ClaimKey(genesis), receipt);
                 }
                 m_ad_poad_dirty = true;
+            }
+            // Evidence is independently authenticated against the active chain.
+            // A stale or unusable signing snapshot must not discard valid proofs.
+            for (const auto& proof : saved.evidence) {
+                if (m_ad_equivocation.size() >= 4096) break;
+                if (valid_evidence(proof)) m_ad_equivocation.try_emplace(proof.Id(genesis), proof);
             }
         }
         m_ad_poad_restore.reset();
