@@ -121,7 +121,7 @@ int main()
     v.approve = 1;
     m.vin.resize(1);
     m.vout = p.payouts;
-    a.signature = key.Sign(TreasuryAuthorizationHash(genesis, CTransaction{m}, a)).ToBytes(BLSScheme::Basic);
+    a.signature = key.Sign(TreasuryQuorumSigningHash(genesis, CTransaction{m}, a)).ToBytes(BLSScheme::Basic);
     CHECK(VerifyTreasuryAuthorizationSignature(genesis, CTransaction{m}, a, 121, pub));
     CHECK(!VerifyTreasuryAuthorizationSignature(genesis, CTransaction{m}, a, 181, pub));
     m.vout[0].nValue++;
