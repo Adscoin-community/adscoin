@@ -820,6 +820,16 @@ public:
         UpdateActivationParameters(opts);
         UpdateDIP3Parameters(opts);
         UpdateBudgetParameters(opts);
+        if (opts.treasury_activation) {
+            const auto [governance, spending] = *opts.treasury_activation;
+            if (governance <= 0 || governance < consensus.DIP0003Height ||
+                governance < consensus.V19Height || spending <= governance ||
+                spending == std::numeric_limits<int>::max()) {
+                throw std::runtime_error("Treasury activation requires DIP3 and Basic BLS (V19), followed by a later spending height");
+            }
+            consensus.adscoinTreasuryHeight = governance;
+            consensus.adscoinTreasurySpendHeight = spending;
+        }
 
         genesis = adscoin::LoadFixedGenesis(adscoin::GenesisNetwork::Regtest);
         consensus.hashGenesisBlock = genesis.GetHash();
