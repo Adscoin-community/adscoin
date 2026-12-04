@@ -129,6 +129,44 @@ public:
         }
         return std::nullopt;
     }
+    // Admit a full verified view certificate without depending on earlier
+    // individual messages. Preserve existing entries on failure.
+    bool AcceptCertificate(const uint256& genesis, const AdQuorum& quorum,
+        const AdPoADProposal& proposal, const AdPoADViewCertificate& cert) {
+        if (!proposal.ValidShape() || proposal.batch.anchor != quorum.anchor ||
+            proposal.batch.anchor_height != quorum.anchor_height ||
+            proposal.batch.Assignment(genesis) != quorum.assignment ||
+            !VerifyAdPoADViewCertificate(genesis, quorum, cert)) return false;
+        const Key key{quorum.anchor, quorum.assignment, cert.next_round};
+        auto existing = entries.find(key);
+        auto victim = entries.end();
+        if (existing == entries.end() && entries.size() >= 256) {
+            for (auto it = entries.begin(); it != entries.end(); ++it) {
+                if (it->second.votes.size() >= AD_POAD_PREPARE_THRESHOLD) continue;
+                if (victim == entries.end() || it->second.votes.size() < victim->second.votes.size())
+                    victim = it;
+            }
+            if (victim == entries.end()) return false;
+        }
+        Entry entry{proposal, {}};
+        if (existing != entries.end()) entry = existing->second;
+        for (const auto& change : cert.changes) {
+            AdPoADViewMessage message;
+            message.proposal = proposal;
+            message.change = change;
+            if (!change.locked.IsNull()) {
+                const auto lock = std::find_if(cert.locks.begin(), cert.locks.end(), [&](const auto& p) {
+                    return p.round == change.locked_round && p.commitment == change.locked;
+                });
+                if (lock == cert.locks.end()) return false;
+                message.locks.push_back(*lock);
+            }
+            entry.votes.insert_or_assign(change.vote.member_index, std::move(message));
+        }
+        entries.insert_or_assign(key, std::move(entry));
+        if (victim != entries.end()) entries.erase(victim);
+        return true;
+    }
     template <typename Validator>
     void Revalidate(const uint256& genesis, Validator&& validate) {
         AdPoADViewPool trial;
@@ -300,6 +338,17 @@ public:
         }
         return std::nullopt;
     }
+    // Return only actual collected rounds, not a scan over an attacker-
+    // controlled round number.
+    std::vector<uint32_t> CertifiedRounds(const uint256& commitment) const {
+        std::vector<uint32_t> rounds;
+        for (auto it = entries.lower_bound({commitment, 0});
+             it != entries.end() && it->first.first == commitment; ++it)
+            if (it->second.votes.size() >= AD_POAD_PREPARE_THRESHOLD)
+                rounds.push_back(it->first.second);
+        std::reverse(rounds.begin(), rounds.end());
+        return rounds;
+    }
     size_t VoteCount(const uint256& commitment, uint32_t round) const {
         const auto it = entries.find({commitment, round});
         return it == entries.end() ? 0 : it->second.votes.size();
@@ -313,7 +362,7 @@ public:
 
 inline std::optional<AdSettlement> CompleteAdPoADSettlement(
     const uint256& genesis, const AdPoADSigningPool& signing,
-    const AdPoADPreparePool& prepares, const uint256& commitment)
+    const AdPoADPreparePool& prepares, const AdPoADViewPool& views, const uint256& commitment)
 {
     const auto cert = signing.Complete(genesis, commitment);
     const auto fourth = signing.FourthVote(commitment);
@@ -321,17 +370,24 @@ inline std::optional<AdSettlement> CompleteAdPoADSettlement(
     const auto* batch = signing.Batch(commitment);
     const auto* events = signing.Events(commitment);
     if (!cert || !fourth || !quorum || !batch || !events) return std::nullopt;
-    const auto prepare = prepares.Complete(genesis, *quorum, commitment, 0);
-    if (!prepare) return std::nullopt;
-    AdSettlement result;
-    result.version = 4;
-    result.batch = *batch;
-    result.events = *events;
-    result.certificate = *cert;
-    result.prepare = *prepare;
-    result.fourth = *fourth;
-    if (!VerifyAdSettlementCertificate(genesis, *quorum, result)) return std::nullopt;
-    return result;
+    for (const auto round : prepares.CertifiedRounds(commitment)) {
+        const auto prepare = prepares.Complete(genesis, *quorum, commitment, round);
+        if (!prepare) continue;
+        AdSettlement result;
+        result.version = 4;
+        result.batch = *batch;
+        result.events = *events;
+        result.certificate = *cert;
+        result.prepare = *prepare;
+        result.fourth = *fourth;
+        if (round) {
+            const auto view = views.Complete(genesis, *quorum, round);
+            if (!view) continue;
+            result.view = *view;
+        }
+        if (VerifyAdSettlementCertificate(genesis, *quorum, result)) return result;
+    }
+    return std::nullopt;
 }
 
 struct AdPoADPreflight {
