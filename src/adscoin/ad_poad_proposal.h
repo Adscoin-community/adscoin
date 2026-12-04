@@ -48,6 +48,21 @@ struct AdPoADPrepareMessage {
     }
 };
 
+// Local work item carrying the authenticated prepare quorum into the
+// wallet. Not a settlement certificate and not a new consensus wire type.
+struct AdPoADPreparedProposal {
+    AdPoADProposal proposal;
+    AdPoADPrepareCertificate certificate;
+    static constexpr size_t MAX_WIRE_BYTES = AdPoADProposal::MAX_WIRE_BYTES +
+        1 + 4 + 32 + AD_POAD_PREPARE_THRESHOLD * 66;
+    SERIALIZE_METHODS(AdPoADPreparedProposal, obj) {
+        READWRITE(obj.proposal, obj.certificate);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return proposal.ValidShape() && certificate.version == 1 && !certificate.commitment.IsNull();
+    }
+};
+
 class AdPoADPreparePool {
     using Key = std::pair<uint256, uint32_t>;
     struct Entry {
