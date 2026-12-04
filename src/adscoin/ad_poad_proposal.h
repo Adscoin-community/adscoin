@@ -6,6 +6,7 @@
 #include <adscoin/ad_poad_signing.h>
 #include <adscoin/ad_poad_round.h>
 #include <crypto/ed25519_verify.h>
+#include <tuple>
 
 namespace adscoin {
 struct AdPoADProposal {
@@ -99,6 +100,59 @@ public:
             if (votes.empty()) it = entries.erase(it);
             else ++it;
         }
+    }
+    struct SavedEntry {
+        AdPoADProposal proposal;
+        uint32_t round{0};
+        std::vector<AdQuorumSignature> votes;
+        SERIALIZE_METHODS(SavedEntry, obj) {
+            READWRITE(obj.proposal, obj.round, LIMITED_VECTOR(obj.votes, AD_QUORUM_SIZE));
+        }
+    };
+    using RelayCursor = std::tuple<uint256, uint32_t, uint8_t>;
+    std::vector<SavedEntry> Save() const {
+        std::vector<SavedEntry> result;
+        for (const auto& [key, entry] : entries) {
+            SavedEntry saved{entry.proposal, key.second, {}};
+            for (const auto& [index, vote] : entry.votes) saved.votes.push_back(vote);
+            result.push_back(std::move(saved));
+        }
+        return result;
+    }
+    template <typename Validator>
+    void Restore(const uint256& genesis, const std::vector<SavedEntry>& saved, Validator&& validate) {
+        AdPoADPreparePool trial;
+        if (saved.size() > 256) return;
+        for (const auto& entry : saved) {
+            if (!entry.proposal.ValidShape() || entry.votes.size() > AD_QUORUM_SIZE) continue;
+            const auto quorum = validate(entry.proposal.batch, entry.proposal.events);
+            if (!quorum) continue;
+            const auto id = entry.proposal.batch.Commitment(genesis);
+            for (const auto& vote : entry.votes)
+                (void)trial.Accept(genesis, *quorum,
+                    AdPoADPrepareMessage{entry.proposal, AdPoADPrepare{1, entry.round, id, vote}});
+        }
+        entries.swap(trial.entries);
+    }
+    std::optional<AdPoADPrepareMessage> Next(const std::optional<RelayCursor>& after) const {
+        auto it = after ? entries.lower_bound({std::get<0>(*after), std::get<1>(*after)}) : entries.begin();
+        for (; it != entries.end(); ++it) {
+            const bool same = after && it->first.first == std::get<0>(*after) &&
+                it->first.second == std::get<1>(*after);
+            const auto vote = same ? it->second.votes.upper_bound(std::get<2>(*after)) : it->second.votes.begin();
+            if (vote != it->second.votes.end())
+                return AdPoADPrepareMessage{it->second.proposal,
+                    AdPoADPrepare{1, it->first.second, it->first.first, vote->second}};
+        }
+        return std::nullopt;
+    }
+    size_t VoteCount(const uint256& commitment, uint32_t round) const {
+        const auto it = entries.find({commitment, round});
+        return it == entries.end() ? 0 : it->second.votes.size();
+    }
+    bool HasVote(const uint256& commitment, uint32_t round, uint8_t member) const {
+        const auto it = entries.find({commitment, round});
+        return it != entries.end() && it->second.votes.count(member);
     }
     void Clear() { entries.clear(); }
 };
