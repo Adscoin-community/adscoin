@@ -63,6 +63,85 @@ struct AdPoADPreparedProposal {
     }
 };
 
+struct AdPoADViewMessage {
+    AdPoADProposal proposal;
+    AdPoADViewChange change;
+    std::vector<AdPoADPrepareCertificate> locks;
+    static constexpr size_t MAX_WIRE_BYTES = AdPoADProposal::MAX_WIRE_BYTES + 512;
+    SERIALIZE_METHODS(AdPoADViewMessage, obj) {
+        READWRITE(obj.proposal, obj.change, LIMITED_VECTOR(obj.locks, 1));
+    }
+    bool ValidShape() const {
+        return proposal.ValidShape() && change.version == 1 && change.next_round > 0 &&
+            locks.size() == (change.locked.IsNull() ? 0 : 1);
+    }
+};
+
+class AdPoADViewPool {
+    using Key = std::tuple<uint256, uint256, uint32_t>;
+    struct Entry {
+        AdPoADProposal proposal;
+        std::map<uint8_t, AdPoADViewMessage> votes;
+    };
+    std::map<Key, Entry> entries;
+public:
+    bool Accept(const uint256& genesis, const AdQuorum& quorum, const AdPoADViewMessage& message) {
+        const auto& batch = message.proposal.batch;
+        const auto& change = message.change;
+        if (!message.ValidShape() || batch.anchor != quorum.anchor ||
+            batch.anchor_height != quorum.anchor_height || batch.Assignment(genesis) != quorum.assignment ||
+            !VerifyAdPoADViewChange(genesis, quorum, change)) return false;
+        if (!message.locks.empty()) {
+            const auto& lock = message.locks.front();
+            if (lock.round != change.locked_round || lock.commitment != change.locked ||
+                !VerifyAdPoADPrepareCertificate(genesis, quorum, lock)) return false;
+        }
+        const Key key{quorum.anchor, quorum.assignment, change.next_round};
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            if (entries.size() >= 256) return false;
+            it = entries.emplace(key, Entry{message.proposal, {}}).first;
+        }
+        return it->second.votes.emplace(change.vote.member_index, message).second;
+    }
+    std::optional<AdPoADViewCertificate> Complete(const uint256& genesis, const AdQuorum& quorum,
+        uint32_t next_round) const {
+        const auto it = entries.find({quorum.anchor, quorum.assignment, next_round});
+        if (it == entries.end() || it->second.votes.size() < AD_POAD_PREPARE_THRESHOLD)
+            return std::nullopt;
+        // Five members permit at most five distinct four-vote subsets.
+        // Do not let an incompatible extra vote hide a valid certificate.
+        for (uint8_t omitted = 0; omitted <= AD_QUORUM_SIZE; ++omitted) {
+            AdPoADViewCertificate cert;
+            cert.next_round = next_round;
+            std::map<std::pair<uint32_t, uint256>, AdPoADPrepareCertificate> locks;
+            size_t n{0};
+            for (const auto& [index, message] : it->second.votes) {
+                if (index == omitted) continue;
+                cert.changes[n++] = message.change;
+                for (const auto& lock : message.locks)
+                    locks.try_emplace(std::make_pair(lock.round, lock.commitment), lock);
+                if (n == cert.changes.size()) break;
+            }
+            if (n != cert.changes.size()) continue;
+            for (const auto& [key, lock] : locks) cert.locks.push_back(lock);
+            if (VerifyAdPoADViewCertificate(genesis, quorum, cert)) return cert;
+        }
+        return std::nullopt;
+    }
+    template <typename Validator>
+    void Revalidate(const uint256& genesis, Validator&& validate) {
+        AdPoADViewPool trial;
+        for (const auto& [key, entry] : entries)
+            for (const auto& [index, message] : entry.votes) {
+                const auto quorum = validate(message.proposal.batch, message.proposal.events);
+                if (quorum) (void)trial.Accept(genesis, *quorum, message);
+            }
+        entries.swap(trial.entries);
+    }
+    void Clear() { entries.clear(); }
+};
+
 class AdPoADPreparePool {
     using Key = std::pair<uint256, uint32_t>;
     struct Entry {
