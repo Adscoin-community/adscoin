@@ -19,15 +19,16 @@ class AdChainState {
     AdClaimDb claims;
     AdReservationDb reservations;
     AdDisputeDb disputes;
+    AdDelegationDb delegations;
 public:
     AdChainState(CEvoDB& database, const uint256& chain_genesis)
         : db(database), genesis(chain_genesis), campaigns(db, genesis),
           nodes(db, genesis), awards(db, genesis), claims(db),
-          reservations(db, genesis), disputes(db, genesis) {}
+          reservations(db, genesis), disputes(db, genesis), delegations(db, genesis) {}
     [[nodiscard]] bool IsAtTip(const uint256& tip) const {
         return campaigns.IsAtTip(tip) && nodes.IsAtTip(tip) &&
             awards.IsAtTip(tip) && claims.IsAtTip(tip) &&
-            reservations.IsAtTip(tip) && disputes.IsAtTip(tip);
+            reservations.IsAtTip(tip) && disputes.IsAtTip(tip) && delegations.IsAtTip(tip);
     }
     // Invoke only at the first activated block, not as recovery from a
     // missing database at an arbitrary height.
@@ -37,7 +38,7 @@ public:
         const auto tip = parent.GetBlockHash();
         return campaigns.Initialize(tip) && nodes.Initialize(tip) &&
             awards.Initialize(tip) && claims.Initialize(tip) &&
-            reservations.Initialize(tip) && disputes.Initialize(tip);
+            reservations.Initialize(tip) && disputes.Initialize(tip) && delegations.Initialize(tip);
     }
 
     class Candidate {
@@ -53,7 +54,7 @@ public:
         Candidate(AdChainState& state, const CBlockIndex& p)
             : owner(state), parent(p), height(static_cast<uint32_t>(p.nHeight) + 1),
               market(state.genesis, p.GetBlockHash(), height, state.campaigns,
-                  state.awards, state.claims, state.reservations, state.disputes),
+                  state.awards, state.claims, state.reservations, state.disputes, &state.delegations),
               node_overlay(state.genesis, [&state](const uint256& id) {
                   return state.nodes.Read(id);
               }) {}
@@ -119,6 +120,7 @@ public:
         const auto height = static_cast<uint32_t>(block.nHeight);
         // Reverse staging order; failure requires enclosing rollback.
         return nodes.Disconnect(hash, parent, first_block) &&
+            delegations.Disconnect(hash, parent, height, first_block) &&
             disputes.Disconnect(hash, parent, height, first_block) &&
             reservations.Disconnect(hash, parent, height, first_block) &&
             claims.Disconnect(hash, parent, height, first_block) &&

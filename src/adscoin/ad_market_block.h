@@ -6,6 +6,7 @@
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_refund.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delegation_db.h>
 
 namespace adscoin {
 // Owns the market candidate. All transitions use trial copies, so a rejected
@@ -19,6 +20,8 @@ class AdMarketBlock {
     AdClaimDb& claim_db;
     AdReservationDb& reservation_db;
     AdDisputeDb& dispute_db;
+    AdDelegationDb* delegation_db;
+    std::map<uint256, AdDelegationRecord> delegations;
     AdCampaignOverlay campaigns;
     AdAwardOverlay awards;
     AdClaimOverlay claims;
@@ -29,9 +32,9 @@ class AdMarketBlock {
 public:
     AdMarketBlock(const uint256& chain_genesis, const uint256& candidate_parent,
         uint32_t candidate_height, AdCampaignDb& c, AdAwardDb& a,
-        AdClaimDb& p, AdReservationDb& r, AdDisputeDb& d)
+        AdClaimDb& p, AdReservationDb& r, AdDisputeDb& d, AdDelegationDb* f = nullptr)
         : genesis(chain_genesis), parent(candidate_parent), height(candidate_height),
-          campaign_db(c), award_db(a), claim_db(p), reservation_db(r), dispute_db(d),
+          campaign_db(c), award_db(a), claim_db(p), reservation_db(r), dispute_db(d), delegation_db(f),
           campaigns([&c](const uint256& id) { return c.Read(id); }),
           awards(a, chain_genesis, candidate_parent), claims(p, candidate_parent),
           reservations(r.BeginLedger(candidate_parent)),
@@ -178,6 +181,27 @@ public:
     [[nodiscard]] std::optional<AdDisputeState> ReadDispute(const uint256& id) const {
         return disputes.Read(id);
     }
+    [[nodiscard]] std::optional<AdDelegationRecord> ReadDelegation(const uint256& id) const {
+        const auto it = delegations.find(id);
+        if (it != delegations.end()) return it->second;
+        if (!delegation_db) return std::nullopt;
+        if (!delegation_db->IsAtTip(parent)) throw EvoDbInconsistencyError("Delegation parent mismatch");
+        return delegation_db->Read(id);
+    }
+    [[nodiscard]] bool Delegate(const AdDeliveryDelegation& certificate, const AdNodeState& historical, const AdNodeState& current) {
+        if (staged || failed || !delegation_db || ReadDelegation(certificate.award) || disputes.BlocksSettlement(certificate.award)) return false;
+        const auto award = awards.Read(certificate.award);
+        const auto reservation = reservations.Read(certificate.award);
+        if (!award || award->recorded_height >= height || !reservation || reservation->released ||
+            reservation->Outstanding() <= 0 || reservation->expires_height < height ||
+            reservation->campaign != award->award.campaign_id || reservation->award_commitment != certificate.award_commitment) return false;
+        const auto campaign = campaigns.Read(award->award.campaign_id);
+        if (!campaign || height >= campaign->campaign.expiry_height ||
+            !certificate.Verify(genesis, award->award, *campaign, historical, award->recorded_height) ||
+            !certificate.Verify(genesis, award->award, *campaign, current, award->recorded_height)) return false;
+        const AdDelegationRecord record{certificate, height};
+        return record.ValidShape() && delegations.emplace(certificate.award, record).second;
+    }
     [[nodiscard]] bool OpenDispute(const CTransaction& tx, uint32_t resolve_by) {
         if (staged || failed) return false;
         const auto p = DecodeAdDisputePayload<AdDispute>(tx, TRANSACTION_ADSCOIN_AD_DISPUTE);
@@ -223,7 +247,8 @@ public:
             !award_db.Connect(parent, block, height, awards.Changes()) ||
             !claim_db.Connect(parent, block, height, claims.Changes()) ||
             !reservation_db.Connect(parent, block, height, reservations) ||
-            !dispute_db.Connect(parent, block, height, disputes)) return false;
+            !dispute_db.Connect(parent, block, height, disputes) ||
+            (delegation_db && !delegation_db->Connect(parent, block, height, delegations))) return false;
         staged = true;
         failed = false;
         return true;

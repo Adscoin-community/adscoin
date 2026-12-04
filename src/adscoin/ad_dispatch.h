@@ -96,6 +96,26 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
         const auto deadline = AdDisputeDeadline(policy.epochs, height, reservation->expires_height);
         return deadline && candidate.Market().OpenDispute(tx, *deadline);
     }
+    case TRANSACTION_ADSCOIN_AD_DELEGATION: {
+        if (HasProtectedAdInput(tx, view) || HasAdEscrowOutput(tx) || HasAdNodeBondOutput(tx) ||
+            tx.vExtraPayload.size() != AdDeliveryDelegation::WIRE_SIZE) return false;
+        AdDeliveryDelegation certificate;
+        try {
+            DataStream wire{Span<const uint8_t>{tx.vExtraPayload}};
+            wire >> certificate;
+            if (!wire.empty() || !certificate.ValidShape()) return false;
+        } catch (const std::ios_base::failure&) { return false; }
+        // Consensus time, not a local heartbeat or wall clock.
+        if (policy.median_ms > certificate.ends_ms ||
+            (certificate.starts_ms > policy.median_ms &&
+             certificate.starts_ms - policy.median_ms > policy.max_clock_skew_ms)) return false;
+        const auto history = candidate.Snapshot(certificate.anchor_height, certificate.anchor, policy.epochs.max_history_depth);
+        if (!history) return false;
+        const auto historical = history->find(certificate.replacement);
+        const auto current = candidate.Nodes().Read(certificate.replacement);
+        return historical != history->end() && current &&
+            candidate.Market().Delegate(certificate, historical->second, *current);
+    }
     case TRANSACTION_ADSCOIN_AD_RESOLUTION: {
         const auto p = DecodeAdDisputePayload<AdDisputeResolution>(tx, TRANSACTION_ADSCOIN_AD_RESOLUTION);
         if (!p || HasProtectedAdInput(tx, view)) return false;
