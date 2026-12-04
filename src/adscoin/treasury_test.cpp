@@ -8,6 +8,7 @@
 #include <streams.h>
 #include <util/translation.h>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 
@@ -30,6 +31,34 @@ int main()
     p.payouts.emplace_back(COIN, CScript{} << OP_TRUE);
     CHECK(p.ValidShape());
     CHECK(p.Id(genesis) != p.Id(other_genesis));
+    // Compare the bounded format against ordinary vector serialization.
+    DataStream bounded, original;
+    bounded << p;
+    original << p.version << p.nonce << p.description_hash << p.snapshot_height
+             << p.vote_end_height << p.expiry_height << p.max_fee << p.payouts;
+    CHECK(std::ranges::equal(bounded, original));
+    const auto decode_proposal = [&](size_t count, bool truncate, bool trailing) {
+        CMutableTransaction candidate;
+        candidate.nVersion = CTransaction::SPECIAL_VERSION;
+        candidate.nType = TRANSACTION_ADSCOIN_TREASURY_PROPOSAL;
+        DataStream wire;
+        wire << p.version << p.nonce << p.description_hash << p.snapshot_height
+             << p.vote_end_height << p.expiry_height << p.max_fee;
+        WriteCompactSize(wire, count);
+        if (!truncate && count <= TreasuryProposal::MAX_PAYOUTS) {
+            for (size_t i = 0; i < count; ++i) wire << p.payouts.front();
+        }
+        if (trailing) wire << uint8_t{0};
+        for (auto b : wire) candidate.vExtraPayload.push_back(static_cast<uint8_t>(b));
+        return DecodeTreasuryProposal(CTransaction{candidate});
+    };
+    CHECK(decode_proposal(1, false, false).has_value());
+    CHECK(decode_proposal(128, false, false).has_value());
+    CHECK(!decode_proposal(0, false, false));
+    CHECK(!decode_proposal(129, false, false));
+    CHECK(!decode_proposal(1000000, true, false));
+    CHECK(!decode_proposal(1, true, false));
+    CHECK(!decode_proposal(1, false, true));
     TreasuryAuthorization a;
     a.proposal_id = p.Id(genesis);
     a.epoch_height = 120;
