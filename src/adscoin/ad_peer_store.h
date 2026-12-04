@@ -9,7 +9,7 @@
 #include <map>
 
 namespace adscoin {
-inline constexpr uint16_t AD_PEER_PROTOCOL_VERSION = 1;
+inline constexpr uint16_t AD_PEER_PROTOCOL_VERSION = 2;
 using AdPeerMessage = std::variant<AdPeerRequest, AdPeerBid, AdAwardPayload>;
 
 // This is transient relay data, not confirmed auction state. Every entry
