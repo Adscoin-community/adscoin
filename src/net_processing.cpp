@@ -711,6 +711,7 @@ public:
     std::vector<std::pair<uint256, std::vector<uint8_t>>> ListAdvertisingResolutions(const std::optional<uint256>& after, size_t limit) override;
     std::vector<std::vector<uint8_t>> ListAdvertisingEvidenceWork(const uint256& recipient, const std::optional<uint256>& after, size_t limit) override;
     std::vector<std::vector<uint8_t>> GetAdvertisingDelegations(const uint256& award) override;
+    std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> ListAdvertisingDelegationWork(const uint160& key, const std::optional<std::pair<uint256, uint256>>& after, size_t limit) override;
     std::vector<std::vector<uint8_t>> GetAdvertisingEvidenceNotices(const uint256& award) override;
     std::vector<std::vector<uint8_t>> GetAdvertisingDisputeKeys(const uint256& award) override;
     std::optional<std::vector<uint8_t>> GetAdvertisingDisputeCertificate(const uint256& award, const uint256& findings, uint8_t verdict) override;
@@ -7445,6 +7446,41 @@ std::vector<std::vector<uint8_t>> PeerManagerImpl::ListAdvertisingEvidenceWork(
         DataStream wire{};
         wire << notice;
         result.emplace_back(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size());
+    }
+    return result;
+}
+
+std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> PeerManagerImpl::ListAdvertisingDelegationWork(
+    const uint160& key, const std::optional<std::pair<uint256, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    std::vector<std::pair<std::pair<uint256, uint256>, std::vector<uint8_t>>> result;
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || !limit || !tip || !evo || !evo->evodb || m_chainman.IsInitialBlockDownload()) return result;
+    const auto& params = m_chainparams.GetConsensus();
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy || !RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return result;
+    const auto genesis = params.hashGenesisBlock;
+    adscoin::AdAwardDb awards(*evo->evodb, genesis);
+    adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+    const auto block = tip->GetBlockHash();
+    if (!awards.IsAtTip(block) || !campaigns.IsAtTip(block)) return result;
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    if (now <= 0) return result;
+    const std::array<uint8_t, 65> empty{};
+    auto it = after ? m_ad_delegations.upper_bound(*after) : m_ad_delegations.begin();
+    for (; it != m_ad_delegations.end() && result.size() < std::min<size_t>(limit, 64); ++it) {
+        const auto& certificate = it->second;
+        if (certificate.publisher_signature == empty || certificate.ends_ms <= static_cast<uint64_t>(now)) continue;
+        const auto award = awards.Read(certificate.award);
+        if (!award) continue;
+        const auto campaign = campaigns.Read(award->award.campaign_id);
+        if (!campaign || !campaign->IsOpen() || campaign->campaign.advertiser_key != key) continue;
+        DataStream wire{};
+        wire << certificate;
+        result.emplace_back(it->first, std::vector<uint8_t>(UCharCast(wire.data()), UCharCast(wire.data()) + wire.size()));
     }
     return result;
 }
