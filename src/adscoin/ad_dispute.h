@@ -56,6 +56,21 @@ struct AdDisputeResolution {
         return h.GetHash();
     }
 };
+struct AdDisputeVote {
+    uint256 award;
+    uint256 findings;
+    uint8_t verdict{0};
+    AdQuorumSignature vote;
+    static constexpr size_t WIRE_SIZE = 32 + 32 + 1 + 1 + 65;
+    SERIALIZE_METHODS(AdDisputeVote, obj) {
+        READWRITE(obj.award, obj.findings, obj.verdict, obj.vote);
+    }
+    [[nodiscard]] bool ValidShape() const {
+        return !award.IsNull() && !findings.IsNull() && (verdict == 1 || verdict == 2) &&
+            vote.member_index < AD_QUORUM_SIZE;
+    }
+};
+
 template <typename Payload>
 inline std::optional<Payload> DecodeAdDisputePayload(const CTransaction& tx, uint16_t type)
 {
