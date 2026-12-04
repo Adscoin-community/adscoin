@@ -64,6 +64,7 @@ public:
         [[nodiscard]] AdMarketBlock& Market() { return market; }
         [[nodiscard]] AdNodeOverlay& Nodes() { return node_overlay; }
         [[nodiscard]] uint32_t Height() const { return height; }
+        [[nodiscard]] const CBlockIndex& Parent() const { return parent; }
         [[nodiscard]] std::optional<AdQuorum> Quorum(uint32_t anchor_height,
             const uint256& anchor, const uint256& assignment,
             uint32_t min_age, uint32_t max_depth) const {
