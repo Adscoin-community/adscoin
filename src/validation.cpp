@@ -308,11 +308,11 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 {
     const bool treasury_governance = pindexPrev &&
         adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, consensusParams);
-    if (adscoin::IsTreasuryTransaction(tx) &&
-        adscoin::ViolatesTreasuryGovernanceGate(tx, treasury_governance)) {
+    const int64_t treasury_height = pindexPrev ? int64_t{pindexPrev->nHeight} + 1 : 0;
+    if (adscoin::IsTreasuryTransaction(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-authorization-disabled");
     }
-    if (adscoin::HasTreasuryOutput(tx)) {
+    if (adscoin::HasTreasuryOutput(tx) && adscoin::ViolatesTreasuryGate(tx, treasury_height, consensusParams)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-funding-disabled");
     }
     // Platform asset transfers are not AdsCoin advertising escrow. Disallow
@@ -342,7 +342,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
-                !(treasury_governance && adscoin::IsTreasuryGovernance(tx))) {
+                !(treasury_governance && adscoin::IsTreasuryGovernance(tx)) &&
+                !(adscoin::TreasurySpendActiveAt(treasury_height, consensusParams) && tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -1855,7 +1856,7 @@ static std::pair<CAmount, CAmount> GetBlockSubsidyHelper(int nPrevBits, int nPre
     (void)fV20Active;
     // Treasury is not issued until its deterministic spending rules exist.
     const auto shares = adscoin::SplitSubsidy(static_cast<int64_t>(nPrevHeight) + 1);
-    return {shares.miner + shares.masternode, 0};
+    return {shares.miner + shares.masternode + adscoin::TreasuryIssuance(int64_t{nPrevHeight} + 1, consensusParams), 0};
 }
 
 CAmount GetSuperblockSubsidyInner(int nPrevBits, int nPrevHeight, const Consensus::Params& consensusParams, bool fV20Active)
@@ -2359,7 +2360,7 @@ DisconnectResult Chainstate::DisconnectBlock(const CBlock& block, const CBlockIn
     const auto& treasury_params = m_chainman.GetConsensus();
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, treasury_params);
     for (const auto& tx : block.vtx) {
-        if (adscoin::ViolatesTreasuryGovernanceGate(*tx, treasury_governance)) {
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, treasury_params)) {
             LogError("DisconnectBlock(): unexpected treasury state\n");
             return DISCONNECT_FAILED;
         }
@@ -2516,8 +2517,8 @@ bool Chainstate::IsSuperblockValidationRequired(const CBlockIndex* const pindex)
 bool Chainstate::IsBlockValueValid(const CBlock& block, const CBlockIndex* pindex, const CDeterministicMNList& mn_list, const CAmount blockReward, std::string& strErrorRet) const
 {
     (void)mn_list;
-    if (adscoin::HasTreasuryOutput(*block.vtx[0])) {
-        strErrorRet = "AdsCoin treasury funding disabled";
+    if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, m_chainman.GetConsensus()))) {
+        strErrorRet = "AdsCoin treasury coinbase amount mismatch";
         return false;
     }
     const CAmount actual = block.vtx[0]->GetValueOut();
@@ -2543,11 +2544,12 @@ bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pinde
         paid += output.nValue;
     }
     if (paid != (payee ? shares.masternode : 0)) return false;
+    for (const auto& output : expected) if (adscoin::IsTreasuryScript(output.scriptPubKey)) return false;
     if (FindUnmatchedMasternodePayment(expected, coinbase.vout, true) >= 0) return false;
     // No eligible payee means the reserved subsidy is not issued.
     // Fees belong entirely to the miner; neither treasury nor old budgets add issuance.
     return MoneyRange(feeReward) &&
-           coinbase.GetValueOut() <= shares.miner + paid + feeReward;
+           coinbase.GetValueOut() <= shares.miner + paid + feeReward + adscoin::TreasuryIssuance(pindex->nHeight, consensus_params);
 }
 
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
@@ -2609,7 +2611,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool treasury_governance = adscoin::TreasuryScheduledAt(pindex->nHeight, params.GetConsensus());
     for (const auto& tx : block.vtx) {
-        if (adscoin::ViolatesTreasuryGovernanceGate(*tx, treasury_governance)) {
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params.GetConsensus())) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-adscoin-treasury-disabled");
         }
     }
@@ -2785,7 +2787,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         {
             CAmount txfee = 0;
             TxValidationState tx_state;
-            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee)) {
+            const bool treasury_spend = tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+            if (treasury_spend) {
+                if (!treasury_context || !adscoin::TreasurySpendActiveAt(pindex->nHeight, params.GetConsensus()))
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-spend-disabled");
+                try {
+                    if (!treasury_context->Process(tx, view))
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-treasury-spend-authorization");
+                } catch (const EvoDbInconsistencyError& e) {
+                    return state.Error(e.what());
+                }
+            }
+            if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, txfee, treasury_spend)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
                 LogError("%s: Consensus::CheckTxInputs: %s, %s\n", __func__, tx.GetHash().ToString(), tx_state.ToString());
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
@@ -6887,7 +6900,9 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         // Larger profiles are registered for future activation, not selected yet.
         return GetParams().GetLLMQ(llmqType).has_value() &&
                (llmqType == GetConsensus().llmqTypeChainLocks ||
-                llmqType == GetConsensus().llmqTypeDIP0024InstantSend) &&
+                llmqType == GetConsensus().llmqTypeDIP0024InstantSend ||
+                (llmqType == Consensus::LLMQType::ADSCOIN_TREASURY_25_76 &&
+                 adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, GetConsensus()))) &&
                DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
     }
 
