@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <adscoin/ad_consensus_policy.h>
 #include <evo/specialtxman.h>
 #include <adscoin/treasury_payload.h>
 #include <adscoin/treasury_block.h>
@@ -306,6 +307,40 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
 
     try {
         switch (tx.nType) {
+        case TRANSACTION_ADSCOIN_AD_CAMPAIGN:
+        case TRANSACTION_ADSCOIN_AD_SETTLEMENT:
+        case TRANSACTION_ADSCOIN_AD_REFUND:
+        case TRANSACTION_ADSCOIN_AD_DISPUTE:
+        case TRANSACTION_ADSCOIN_AD_RESOLUTION:
+        case TRANSACTION_ADSCOIN_AD_NODE_REGISTER:
+        case TRANSACTION_ADSCOIN_AD_NODE_UPDATE:
+        case TRANSACTION_ADSCOIN_AD_NODE_EXIT:
+        case TRANSACTION_ADSCOIN_AD_NODE_SLASH:
+        case TRANSACTION_ADSCOIN_AD_AWARD:
+        case TRANSACTION_ADSCOIN_AD_NODE_RETIRE: {
+            // Only block prepass is supported here. Full authorization is
+            // performed in Chainstate against the ordered UTXO view.
+            if (!chain || !pindexPrev || !tx.IsSpecialTxVersion() || tx.IsCoinBase() ||
+                !adscoin::AdvertisingScheduledAt(int64_t{pindexPrev->nHeight}+1, m_consensus_params))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-context");
+            bool valid = false;
+            switch (tx.nType) {
+            case TRANSACTION_ADSCOIN_AD_CAMPAIGN: valid = bool(adscoin::DecodeAdCampaignRegistration(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_SETTLEMENT: valid = bool(adscoin::DecodeAdSettlement(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_REFUND: valid = bool(adscoin::DecodeAdRefund(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_DISPUTE: valid = bool(adscoin::DecodeAdDisputePayload<adscoin::AdDispute>(tx, tx.nType)); break;
+            case TRANSACTION_ADSCOIN_AD_RESOLUTION: valid = bool(adscoin::DecodeAdDisputePayload<adscoin::AdDisputeResolution>(tx, tx.nType)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_REGISTER: valid = bool(adscoin::DecodeAdNodeRegistration(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_UPDATE: valid = bool(adscoin::DecodeAdNodeUpdate(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_EXIT: valid = bool(adscoin::DecodeAdNodeExit(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_SLASH: valid = bool(adscoin::DecodeAdNodeSlash(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_AWARD: valid = bool(adscoin::DecodeAdAward(tx)); break;
+            case TRANSACTION_ADSCOIN_AD_NODE_RETIRE: valid = bool(adscoin::DecodeAdNodeRetire(tx)); break;
+            default: break;
+            }
+            if (!valid) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-advertising-payload");
+            return true;
+        }
         case TRANSACTION_ADSCOIN_TREASURY_SPEND:
             // Block prepass validates shape; the ordered UTXO path validates authorization.
             if (!pindexPrev ||
