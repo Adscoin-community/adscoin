@@ -1164,6 +1164,114 @@ RPCHelpMan refundadvertisingcampaign()
     };
 }
 
+RPCHelpMan exitadvertisingnode()
+{
+    return RPCHelpMan{"exitadvertisingnode",
+        "Return a retired advertising node's entire collateral after its challenge window. "
+        "A separate confirmed wallet input pays the fee. Does not broadcast.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Retired node identifier"},
+            {"fee_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed wallet fee input transaction"},
+            {"fee_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Confirmed wallet fee input output index"},
+            {"fee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Fee paid from ordinary input"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Authorized exit transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::AMOUNT, "collateral", "Returned collateral"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            adscoin::AdNodeExit p;
+            p.node_id = ParseHashV(request.params[0], "node");
+            const auto fee_txid = ParseHashV(request.params[1], "fee_txid");
+            const auto index = request.params[2].getInt<int64_t>();
+            const auto fee = AmountFromValue(request.params[3]);
+            if (index < 0 || index >= COutPoint::NULL_INDEX || fee <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid fee input or amount");
+            const COutPoint fee_input{fee_txid, static_cast<uint32_t>(index)};
+            auto& chainman = *node->chainman;
+            wallet->BlockUntilSyncedToCurrentChain();
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            const adscoin::AdNodeDb db(*evo->evodb, params.hashGenesisBlock);
+            if (!policy || !db.IsAtTip(tip->GetBlockHash()))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising node state unavailable");
+            const auto state = db.Read(p.node_id);
+            if (!state || !state->ValidShape() || !state->IsRetiring() || !state->HasLockedBond())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node not eligible for exit");
+            const auto release = adscoin::AdBondReleaseHeight(policy->epochs, policy->liability, state->retired_height);
+            const auto collateral = adscoin::AdNodeCollateral(state->registration.role);
+            if (!release || !collateral || int64_t{tip->nHeight} + 1 < *release)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node challenge window has not ended");
+            auto& view = chainman.ActiveChainstate().CoinsTip();
+            const auto& coin = view.AccessCoin(fee_input);
+            if (coin.IsSpent() || coin.out.nValue <= fee ||
+                adscoin::AdNodeBondId(coin.out.scriptPubKey) || adscoin::AdEscrowCampaign(coin.out.scriptPubKey))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary fee input");
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            if (!wallet->IsMine(fee_input))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Fee input does not belong to wallet");
+            p.expected_sequence = state->update_sequence;
+            const CKeyID owner{state->registration.owner_key};
+            const auto destination = GetScriptForDestination(PKHash(owner));
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_EXIT;
+            if (*collateral > 0) {
+                tx.vin.emplace_back(state->bond);
+                tx.vout.emplace_back(*collateral, destination);
+            }
+            const int ordinary_index = static_cast<int>(tx.vin.size());
+            tx.vin.emplace_back(fee_input);
+            tx.vout.emplace_back(coin.out.nValue - fee, destination);
+            if (IsDust(tx.vout.back(), wallet->chain().relayDustFee()))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee input change would be dust");
+            if (*collateral > 0 && tx.vout.back().nValue == *collateral)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Choose a fee input that does not duplicate the collateral output");
+            SetAdWalletPayload(tx, p);
+            if (!SignAdWalletAuthorization(*wallet, adscoin::AdNodeExitHash(params.hashGenesisBlock,
+                    CTransaction{tx}, p), owner, p.signature))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Node owner authorization failed");
+            SetAdWalletPayload(tx, p);
+            // Sign the full transaction, with the real ordinary prevout. The
+            // protected input is deliberately absent from the signing map.
+            // Its empty scriptSig is authorized only by advertising consensus.
+            std::map<COutPoint, Coin> coins{{fee_input, coin}};
+            std::map<int, bilingual_str> errors;
+            const bool complete = wallet->SignTransaction(tx, coins, SIGHASH_ALL, errors);
+            if ((!complete && (ordinary_index == 0 || errors.size() != 1 || !errors.count(0))) ||
+                tx.vin[ordinary_index].scriptSig.empty() ||
+                (ordinary_index != 0 && !tx.vin[0].scriptSig.empty()))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Ordinary fee input signing failed");
+            const CTransaction signed_tx{tx};
+            if (fee < GetRequiredFee(*wallet, GetSerializeSize(signed_tx)))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee is too low");
+            adscoin::AdPendingView pending(*evo->evodb, params, *tip, view);
+            if (!pending.Ready() || !pending.Apply(signed_tx))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Exit rejected by confirmed advertising state");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("hex", EncodeHexTx(signed_tx));
+            result.pushKV("txid", signed_tx.GetHash().GetHex());
+            result.pushKV("fee", ValueFromAmount(fee));
+            result.pushKV("collateral", ValueFromAmount(*collateral));
+            return result;
+        },
+    };
+}
+
 RPCHelpMan fundrawtransaction()
 {
     return RPCHelpMan{"fundrawtransaction",
