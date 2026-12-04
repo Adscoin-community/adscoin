@@ -307,24 +307,24 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
     try {
         switch (tx.nType) {
         case TRANSACTION_ADSCOIN_TREASURY_SPEND:
-            // Block-only until mempool can reserve treasury inputs and proposal IDs.
-            // Full authorization must run in ConnectBlock before CheckTxInputs.
-            if (!chain || !pindexPrev ||
+            // Block prepass validates shape; the ordered UTXO path validates authorization.
+            if (!pindexPrev ||
                 !adscoin::TreasurySpendActiveAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
                 tx.IsCoinBase() || !adscoin::DecodeTreasuryAuthorization(tx))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-spend-payload-or-height");
-            return true;
+            if (chain) return true;
+            [[fallthrough]];
         case TRANSACTION_ADSCOIN_TREASURY_PROPOSAL:
         case TRANSACTION_ADSCOIN_TREASURY_VOTE:
             // Block-ordered state validation is performed by Chainstate.
             // Mempool/template policy requires a confirmed proposal for votes.
-            if (!pindexPrev ||
+            if (tx.nType != TRANSACTION_ADSCOIN_TREASURY_SPEND && (!pindexPrev ||
                 !adscoin::TreasuryScheduledAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
-                tx.IsCoinBase() || adscoin::HasTreasuryOutput(tx))
+                tx.IsCoinBase() || adscoin::HasTreasuryOutput(tx)))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-disabled");
-            if (tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL
+            if (adscoin::IsTreasuryGovernance(tx) && (tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL
                     ? !adscoin::DecodeTreasuryProposal(tx)
-                    : !adscoin::DecodeTreasuryVote(tx))
+                    : !adscoin::DecodeTreasuryVote(tx)))
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
             if (!chain) {
                 // No DB initialization or writes during admission. Governance
