@@ -2,22 +2,25 @@
 // Distributed under the MIT software license, see COPYING.
 #ifndef ADSCOIN_AD_AWARD_PAYLOAD_H
 #define ADSCOIN_AD_AWARD_PAYLOAD_H
-#include <adscoin/ad_rtb.h>
+#include <adscoin/ad_terms.h>
 
 namespace adscoin {
 struct AdAwardPayload {
-    uint8_t version{1};
+    uint8_t version{2};
     AdOpportunity request;
+    uint256 placement_nonce;
     AdAuctionAward award;
     static constexpr size_t MAX_BIDS = 128;
-    static constexpr size_t MAX_WIRE_BYTES = 1024 + MAX_BIDS * 170;
+    static constexpr size_t MAX_WIRE_BYTES = 2048 + MAX_BIDS * 300;
     std::vector<AdBid> bids;
+    std::vector<AdCampaignTerms> terms;
     SERIALIZE_METHODS(AdAwardPayload, obj) {
-        READWRITE(obj.version, obj.request, obj.award, LIMITED_VECTOR(obj.bids, MAX_BIDS));
+        READWRITE(obj.version, obj.request, obj.placement_nonce, obj.award,
+                  LIMITED_VECTOR(obj.bids, MAX_BIDS), LIMITED_VECTOR(obj.terms, MAX_BIDS));
     }
     [[nodiscard]] bool ValidShape() const {
-        if (version != 1 || !request.ValidShape() || !award.ValidShape() ||
-            bids.empty() || bids.size() > MAX_BIDS) return false;
+        if (version != 2 || placement_nonce.IsNull() || !request.ValidShape() || !award.ValidShape() ||
+            bids.empty() || bids.size() > MAX_BIDS || terms.size() != bids.size()) return false;
         std::optional<uint256> previous;
         for (const auto& bid : bids) {
             if (bid.version != 1 || bid.campaign_id.IsNull() ||
@@ -26,7 +29,7 @@ struct AdAwardPayload {
                 (previous && !(*previous < bid.campaign_id))) return false;
             previous = bid.campaign_id;
         }
-        return true;
+        return std::all_of(terms.begin(), terms.end(), [](const auto& t) { return t.ValidShape(); });
     }
 };
 
