@@ -4,6 +4,8 @@
 
 #include <key_io.h>
 #include <adscoin/ad_award_signing.h>
+#include <adscoin/ad_poad_proposal.h>
+#include <wallet/walletdb.h>
 #include <chainparams.h>
 #include <evo/evochainstate.h>
 #include <node/context.h>
@@ -193,6 +195,90 @@ RPCHelpMan signadvertising()
             result.pushKV("command", wire_command);
             result.pushKV("payload", HexStr(output));
             result.pushKV("digest", digest.GetHex());
+            return result;
+        },
+    };
+}
+RPCHelpMan signadvertisingpoad()
+{
+    return RPCHelpMan{"signadvertisingpoad",
+        "Authenticate a PoAD proposal against confirmed advertising state and sign as an assigned verifier. "
+        "A conflicting decision for the same slot is permanently refused by this wallet. "
+        "Does not submit or broadcast the vote.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Assigned verifier node identifier"},
+            {"proposal", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Serialized PoAD proposal including signed delivery events"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "payload", "Serialized signed PoAD vote"},
+            {RPCResult::Type::STR_HEX, "commitment", "Batch commitment"},
+            {RPCResult::Type::NUM, "member_index", "Assigned quorum member index"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto id = ParseHashV(request.params[0], "node");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AdPoADProposal::MAX_WIRE_BYTES || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PoAD proposal length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proposal hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+                input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+            if (!proposal) throw JSONRPCError(RPC_INVALID_PARAMETER, "Malformed PoAD proposal");
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            auto& chainman = *node->chainman;
+            LOCK(cs_main);
+            const auto* tip = chainman.ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            auto* evo = chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising inactive or chain not synchronized");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+            if (!policy || !state.IsAtTip(tip->GetBlockHash()))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            auto candidate = state.Begin(*tip);
+            const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
+                *candidate, *policy, *proposal);
+            if (!validated) throw JSONRPCError(RPC_INVALID_PARAMETER, "PoAD proposal rejected");
+            const auto& quorum = validated->quorum;
+            const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+                [&](const auto& m) { return m.id == id; });
+            if (member == quorum.members.end())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node is not an assigned verifier");
+            const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
+                quorum.anchor_height, member->sequence};
+            const auto commitment = proposal->batch.Commitment(params.hashGenesisBlock);
+            const auto digest = adscoin::AdVerifierDecisionHash(params.hashGenesisBlock, slot, commitment);
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            std::vector<unsigned char> signature;
+            if (!wallet->SignSpecialTxPayload(digest, CKeyID{member->operator_key}, signature) ||
+                signature.size() != 65)
+                throw JSONRPCError(RPC_WALLET_ERROR, "Assigned operator key unavailable");
+            adscoin::AdPoADVoteMessage message;
+            message.proposal = *proposal;
+            message.vote.member_index = static_cast<uint8_t>(member - quorum.members.begin());
+            std::copy(signature.begin(), signature.end(), message.vote.signature.begin());
+            if (!adscoin::VerifyAdVerifierDecision(params.hashGenesisBlock, slot,
+                    adscoin::AdVerifierDecision{commitment, message.vote.signature}, member->operator_key))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Invalid verifier signature");
+            // Never return a signature before the write-once decision commits.
+            WalletBatch journal(wallet->GetDatabase());
+            if (!journal.ReserveAdVerifierDecision(
+                    adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot), commitment))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Conflicting verifier decision or journal failure");
+            DataStream output{};
+            output << message;
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("payload", HexStr(output));
+            result.pushKV("commitment", commitment.GetHex());
+            result.pushKV("member_index", static_cast<int>(message.vote.member_index));
             return result;
         },
     };
