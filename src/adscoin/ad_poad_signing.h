@@ -10,6 +10,7 @@ namespace adscoin {
 class AdPoADSigningPool {
     struct Pending {
         AdPoADBatch batch;
+        std::vector<AdDeliveryEvent> events;
         AdQuorum quorum;
         std::map<uint8_t, AdQuorumSignature> votes;
     };
@@ -22,14 +23,43 @@ public:
         pending.clear();
         tip = next;
     }
+    // Retain votes only after rechecking the full proposal at the new tip.
+    template <typename Validator>
+    void RevalidateTip(const uint256& next, Validator&& validate) {
+        if (tip == next) return;
+        if (next.IsNull()) { ResetTip(next); return; }
+        auto trial = pending;
+        for (auto it = trial.begin(); it != trial.end();) {
+            const auto quorum = validate(it->second.batch, it->second.events);
+            bool same = quorum && quorum->anchor == it->second.quorum.anchor &&
+                quorum->assignment == it->second.quorum.assignment &&
+                quorum->anchor_height == it->second.quorum.anchor_height;
+            if (same) {
+                for (size_t i = 0; i < AD_QUORUM_SIZE; ++i) {
+                    const auto& a = quorum->members[i];
+                    const auto& b = it->second.quorum.members[i];
+                    if (a.id != b.id || a.operator_key != b.operator_key || a.sequence != b.sequence) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (!same) it = trial.erase(it);
+            else ++it;
+        }
+        pending.swap(trial);
+        tip = next;
+    }
+    [[nodiscard]] bool IsAtTip(const uint256& expected) const { return tip == expected; }
     // Caller reconstructs the quorum from chain state and authenticates
     // all receipts before admitting a batch.
     [[nodiscard]] bool Accept(const uint256& genesis, const AdPoADBatch& batch,
-        const AdQuorum& quorum, const AdQuorumSignature& vote) {
+        const AdQuorum& quorum, const AdQuorumSignature& vote,
+        const std::vector<AdDeliveryEvent>& events) {
         if (tip.IsNull() || genesis.IsNull() || !batch.ValidShape() ||
             batch.anchor != quorum.anchor || batch.anchor_height != quorum.anchor_height ||
             batch.Assignment(genesis) != quorum.assignment ||
-            vote.member_index >= AD_QUORUM_SIZE) return false;
+            vote.member_index >= AD_QUORUM_SIZE || events.size() != batch.count || events.size() > 256) return false;
         const auto digest = batch.Commitment(genesis);
         const auto& member = quorum.members[vote.member_index];
         const AdVerifierSlot slot{quorum.anchor, quorum.assignment, member.id,
@@ -39,7 +69,7 @@ public:
         auto it = pending.find(digest);
         if (it == pending.end()) {
             if (pending.size() >= MAX_PENDING) return false;
-            it = pending.emplace(digest, Pending{batch, quorum, {}}).first;
+            it = pending.emplace(digest, Pending{batch, events, quorum, {}}).first;
         }
         for (size_t i = 0; i < AD_QUORUM_SIZE; ++i) {
             const auto& a = it->second.quorum.members[i];
@@ -63,6 +93,14 @@ public:
         }
         if (!VerifyAdQuorumCertificate(genesis, it->second.quorum, cert)) return std::nullopt;
         return cert;
+    }
+    [[nodiscard]] const AdPoADBatch* Batch(const uint256& commitment) const {
+        const auto it = pending.find(commitment);
+        return it == pending.end() ? nullptr : &it->second.batch;
+    }
+    [[nodiscard]] const std::vector<AdDeliveryEvent>* Events(const uint256& commitment) const {
+        const auto it = pending.find(commitment);
+        return it == pending.end() ? nullptr : &it->second.events;
     }
     void Erase(const uint256& commitment) { pending.erase(commitment); }
 };
