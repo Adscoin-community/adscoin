@@ -75,13 +75,35 @@ struct AdvertisingSettlementWorker {
                       LIMITED_VECTOR(obj.payload, adscoin::AdSettlement::MAX_WIRE_BYTES));
         }
     };
+    struct LegacyRecordV1 {
+        uint256 commitment;
+        uint256 txid;
+        uint32_t failures{0};
+        uint32_t delay{0};
+        SERIALIZE_METHODS(LegacyRecordV1, obj) {
+            READWRITE(obj.commitment, obj.txid, obj.failures, obj.delay);
+        }
+    };
+    struct LegacyRecordV2 {
+        uint256 commitment;
+        uint256 txid;
+        uint32_t failures{0};
+        uint32_t delay{0};
+        uint256 claim;
+        uint32_t confirmed_height{0};
+        SERIALIZE_METHODS(LegacyRecordV2, obj) {
+            READWRITE(obj.commitment, obj.txid, obj.failures, obj.delay,
+                      obj.claim, obj.confirmed_height);
+        }
+    };
+    static constexpr size_t MAX_HISTORY = 4096;
     struct Journal {
         uint8_t version{3};
         uint256 genesis;
         uint256 wallet;
         std::vector<Record> records;
         SERIALIZE_METHODS(Journal, obj) {
-            READWRITE(obj.version, obj.genesis, obj.wallet, LIMITED_VECTOR(obj.records, 4096));
+            READWRITE(obj.version, obj.genesis, obj.wallet, LIMITED_VECTOR(obj.records, MAX_HISTORY));
         }
     };
     bool loaded{false};
@@ -196,14 +218,32 @@ struct AdvertisingSettlementWorker {
         try {
             Journal journal;
             HashVerifier verifier{file};
-            verifier >> journal;
+            verifier >> journal.version >> journal.genesis >> journal.wallet;
+            if (journal.version == 1) {
+                std::vector<LegacyRecordV1> old;
+                verifier >> LIMITED_VECTOR(old, 256);
+                for (const auto& item : old)
+                    journal.records.push_back(Record{item.commitment, item.txid,
+                        item.failures, item.delay, {}, 0, {}});
+            } else if (journal.version == 2) {
+                std::vector<LegacyRecordV2> old;
+                verifier >> LIMITED_VECTOR(old, MAX_HISTORY);
+                for (const auto& item : old)
+                    journal.records.push_back(Record{item.commitment, item.txid,
+                        item.failures, item.delay, item.claim, item.confirmed_height, {}});
+            } else if (journal.version == 3) {
+                verifier >> LIMITED_VECTOR(journal.records, MAX_HISTORY);
+            } else {
+                throw std::runtime_error{"Unsupported settlement journal version"};
+            }
             uint256 checksum;
             file >> checksum;
             if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
-                std::ferror(file.Get()) || journal.version != 3 ||
+                std::ferror(file.Get()) ||
                 journal.genesis != Params().GetConsensus().hashGenesisBlock ||
                 journal.wallet != WalletId(name))
                 throw std::runtime_error{"Invalid settlement journal"};
+            dirty = journal.version != 3 || path != JournalPath(context, name);
             const auto now = Clock::now();
             for (const auto& entry : journal.records) {
                 if (entry.commitment.IsNull() || entry.failures > 6 || entry.delay > 1920) continue;
@@ -269,6 +309,7 @@ struct AdvertisingSettlementWorker {
         auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
         if (!ids) return;
         const auto now = Clock::now();
+        uint32_t compact_before{0};
         // The claim index is authoritative even after later settlements of
         // the same campaign. A missing claim after reorg is not confirmation.
         {
@@ -278,6 +319,9 @@ struct AdvertisingSettlementWorker {
             if (!tip || !evo || !evo->evodb) return;
             adscoin::AdClaimDb claims(*evo->evodb);
             if (!claims.IsAtTip(tip->GetBlockHash())) return;
+            const auto depth = Params().GetConsensus().adscoinAdHistoryDepth;
+            if (depth > 0 && tip->nHeight > 0 && static_cast<uint32_t>(tip->nHeight) > depth)
+                compact_before = static_cast<uint32_t>(tip->nHeight) - depth;
             try {
                 for (auto& [commitment, state] : retry) {
                     if (state.claim.IsNull()) continue;
@@ -304,6 +348,30 @@ struct AdvertisingSettlementWorker {
                 dirty = true;
             } else ++it;
         }
+        // Keep the full certificate for the consensus advertising history
+        // window. Deeply confirmed entries retain claim and transaction IDs.
+        for (auto& [commitment, state] : retry) {
+            if (state.confirmed_height && state.confirmed_height <= compact_before &&
+                !state.payload.empty()) {
+                std::vector<uint8_t>{}.swap(state.payload);
+                dirty = true;
+            }
+        }
+        // Only evict deeply confirmed metadata, and only under capacity pressure.
+        // Never drop an unresolved entry to make room for new work.
+        if (retry.size() >= MAX_HISTORY) {
+            std::vector<std::pair<uint32_t, uint256>> old;
+            for (const auto& [commitment, state] : retry) {
+                if (state.confirmed_height && state.confirmed_height <= compact_before)
+                    old.emplace_back(state.confirmed_height, commitment);
+            }
+            std::sort(old.begin(), old.end());
+            for (const auto& [height, commitment] : old) {
+                if (retry.size() < MAX_HISTORY - 256) break;
+                retry.erase(commitment);
+                dirty = true;
+            }
+        }
         // Include archived, no-longer-confirmed certificates even if the
         // network signing pool discarded them while they were confirmed.
         for (const auto& [commitment, state] : retry) {
@@ -311,7 +379,10 @@ struct AdvertisingSettlementWorker {
         }
         std::sort(ids->begin(), ids->end());
         ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
-        if (dirty && Save(context, name)) dirty = false;
+        if (dirty) {
+            if (!Save(context, name)) return;
+            dirty = false;
+        }
         if (ids->empty()) { cursor.reset(); return; }
         auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
         if (it == ids->end()) it = ids->begin();
@@ -320,9 +391,9 @@ struct AdvertisingSettlementWorker {
             cursor = commitment;
             if (++it == ids->end()) it = ids->begin();
             // Keep the journal bounded without silently dropping submitted history.
-            if (!retry.count(commitment) && retry.size() >= 4096) {
+            if (!retry.count(commitment) && retry.size() >= MAX_HISTORY) {
                 LogPrint(BCLog::NET, "Automatic settlement history full; refusing new entries\n");
-                return;
+                continue;
             }
             auto& state = retry[commitment];
             if (state.confirmed_height) continue;
