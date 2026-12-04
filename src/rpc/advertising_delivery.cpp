@@ -4,6 +4,7 @@
 #include <adscoin/ad_delivery_signer.h>
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_auction_db.h>
+#include <adscoin/ad_dispute_db.h>
 #include <adscoin/ad_reservation_db.h>
 #include <adscoin/ad_claim_db.h>
 #include <adscoin/ad_poad_proposal.h>
@@ -86,6 +87,100 @@ RPCHelpMan getadvertisingcreative()
             const auto bytes = store.Read(hash);
             if (!bytes) throw JSONRPCError(RPC_MISC_ERROR, "Creative missing or corrupt");
             return HexStr(*bytes);
+        },
+    };
+}
+
+// The existing content transport is public to advertising peers. Only
+// explicitly public evidence may enter it; private evidence belongs outside
+// the creative store. Resolve the digest from confirmed state, not RPC input.
+namespace {
+uint256 ConfirmedDisputeEvidence(const node::NodeContext& node, const uint256& award)
+{
+    LOCK(cs_main);
+    if (!node.chainman || node.chainman->IsInitialBlockDownload())
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+    const auto* tip = node.chainman->ActiveChain().Tip();
+    auto* evo = node.chainman->ActiveEvoIfLoaded();
+    const auto& params = Params().GetConsensus();
+    if (!tip || !evo || !evo->evodb ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+    adscoin::AdAwardDb awards(*evo->evodb, params.hashGenesisBlock);
+    adscoin::AdDisputeDb disputes(*evo->evodb, params.hashGenesisBlock);
+    const auto block = tip->GetBlockHash();
+    if (!awards.IsAtTip(block) || !disputes.IsAtTip(block))
+        throw JSONRPCError(RPC_MISC_ERROR, "Dispute databases unavailable");
+    const auto record = awards.Read(award);
+    const auto dispute = disputes.ReadRecord(block, award);
+    if (!record || !dispute || dispute->opening.award_id != award ||
+        dispute->opening.award_commitment != record->award.Commitment(params.hashGenesisBlock) ||
+        dispute->campaign != record->award.campaign_id)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "No matching confirmed dispute");
+    return dispute->opening.evidence;
+}
+}
+
+RPCHelpMan putadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"putadvertisingdisputeevidence",
+        "Publish explicitly public dispute evidence into the existing content-addressed P2P store. Any advertising peer knowing its hash can retrieve it. Never upload personal or confidential data.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID with confirmed dispute"},
+            {"data", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Public evidence bytes, at most 1 MiB"},
+            {"public", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Explicit authorization for public peer retrieval"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "", "Verified evidence hash"},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            if (!request.params[2].get_bool())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Public evidence authorization required");
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto& hex = request.params[1].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AdCreativeStore::MAX_BYTES || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid evidence length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid evidence encoding");
+            const auto& node = EnsureAnyNodeContext(request.context);
+            const auto hash = ConfirmedDisputeEvidence(node, award);
+            if (adscoin::AdCreativeStore::Digest(*bytes) != hash)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Evidence does not match confirmed commitment");
+            adscoin::AdCreativeStore store(gArgs.GetDataDirNet());
+            if (!store.Put(hash, *bytes))
+                throw JSONRPCError(RPC_MISC_ERROR, "Evidence storage unavailable or full");
+            return hash.GetHex();
+        },
+    };
+}
+
+RPCHelpMan fetchadvertisingdisputeevidence()
+{
+    return RPCHelpMan{"fetchadvertisingdisputeevidence",
+        "Retrieve or request public evidence matching the confirmed dispute commitment. Hash verification does not establish the truth of the evidence.",
+        {
+            {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Award ID with confirmed dispute"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "evidence", "Confirmed evidence commitment"},
+            {RPCResult::Type::BOOL, "available", "Verified bytes available"},
+            {RPCResult::Type::BOOL, "requested", "P2P request queued"},
+            {RPCResult::Type::STR, "data", "Verified evidence hex, or empty if unavailable"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto award = ParseHashV(request.params[0], "award");
+            const auto& node = EnsureAnyNodeContext(request.context);
+            const auto hash = ConfirmedDisputeEvidence(node, award);
+            const auto bytes = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash);
+            const bool requested = !bytes && node.peerman && node.peerman->RequestAdvertisingCreative(hash);
+            if (ConfirmedDisputeEvidence(node, award) != hash)
+                throw JSONRPCError(RPC_MISC_ERROR, "Dispute evidence commitment changed; retry");
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("evidence", hash.GetHex());
+            result.pushKV("available", bytes.has_value());
+            result.pushKV("requested", requested);
+            result.pushKV("data", bytes ? HexStr(*bytes) : "");
+            return result;
         },
     };
 }
@@ -623,6 +718,8 @@ void RegisterAdvertisingDeliveryRPCCommands(CRPCTable& table)
         {"advertising", &putadvertisingcreative},
         {"advertising", &fetchadvertisingcreative},
         {"advertising", &getadvertisingcreative},
+        {"advertising", &putadvertisingdisputeevidence},
+        {"advertising", &fetchadvertisingdisputeevidence},
         {"advertising", &serveadvertising},
         {"advertising", &prepareadvertisingevent},
         {"advertising", &submitadvertisingevent},
