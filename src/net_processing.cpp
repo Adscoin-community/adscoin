@@ -417,6 +417,8 @@ struct Peer {
     bool m_ad_hello_sent GUARDED_BY(NetEventsInterface::g_msgproc_mutex){false};
     uint16_t m_ad_protocol GUARDED_BY(NetEventsInterface::g_msgproc_mutex){0};
     std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<uint256> m_ad_poad_vote_commitment GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::optional<uint8_t> m_ad_poad_vote_index GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_poad_relay_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     /** Hashes of active sporks sent in the last getsporks response. */
     std::vector<uint256> m_getsporks_last_response GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
@@ -7054,6 +7056,7 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
     peer.m_ad_poad_relay_next = now + std::chrono::seconds{10};
     std::optional<adscoin::AdSettlement> settlement;
     std::optional<adscoin::AdPoADProposal> proposal;
+    std::optional<adscoin::AdPoADVoteMessage> vote;
     {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
@@ -7064,6 +7067,24 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         if (!policy || !evo || !evo->evodb) return;
         try {
             if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
+            // Finish sending votes for the previously relayed proposal before
+            // advancing the commitment cursor. Bound work to one wire message.
+            if (peer.m_ad_poad_vote_commitment) {
+                const auto& id = *peer.m_ad_poad_vote_commitment;
+                const auto next = m_ad_poad_signing.NextVote(id, peer.m_ad_poad_vote_index);
+                const auto* batch = m_ad_poad_signing.Batch(id);
+                const auto* events = m_ad_poad_signing.Events(id);
+                if (next && batch && events) {
+                    vote.emplace();
+                    vote->proposal.batch = *batch;
+                    vote->proposal.events = *events;
+                    vote->vote = *next;
+                } else {
+                    peer.m_ad_poad_vote_commitment.reset();
+                    peer.m_ad_poad_vote_index.reset();
+                }
+            }
+            if (!vote) {
             const auto ids = m_ad_poad_signing.CertifiedCommitments(params.hashGenesisBlock,
                 peer.m_ad_poad_relay_cursor, 1);
             auto pending = peer.m_ad_poad_relay_cursor
@@ -7086,15 +7107,24 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
                     settlement->certificate = *cert;
                 }
             }
+            } // no pending vote
         } catch (const EvoDbInconsistencyError& e) {
             LogPrint(BCLog::NET, "PoAD replay unavailable: %s\n", e.what());
             return;
         }
     }
+    if (vote) {
+        if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*vote))) return;
+        MakeAndPushMessage(node, NetMsgType::ADPOADVOTE, *vote);
+        peer.m_ad_poad_vote_index = vote->vote.member_index;
+        return;
+    }
     if (proposal) {
         if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*proposal))) return;
         MakeAndPushMessage(node, NetMsgType::ADPOADPROP, *proposal);
         peer.m_ad_poad_relay_cursor = proposal->batch.Commitment(m_chainparams.GetConsensus().hashGenesisBlock);
+        peer.m_ad_poad_vote_commitment = peer.m_ad_poad_relay_cursor;
+        peer.m_ad_poad_vote_index.reset();
         return;
     }
     if (!settlement) {
