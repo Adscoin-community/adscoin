@@ -8,13 +8,15 @@
 
 namespace adscoin {
 struct AdSettlement {
-    uint8_t version{1};
+    uint8_t version{2};
     AdPoADBatch batch;
     AdQuorumCertificate certificate;
+    static constexpr size_t MAX_EVENTS = 256;
+    std::vector<AdDeliveryEvent> events;
     SERIALIZE_METHODS(AdSettlement, obj) {
-        READWRITE(obj.version, obj.batch, obj.certificate);
+        READWRITE(obj.version, obj.batch, obj.certificate, LIMITED_VECTOR(obj.events, MAX_EVENTS));
     }
-    static constexpr size_t WIRE_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32)
+    static constexpr size_t HEADER_SIZE = 1 + (1 + 32 + 32 + 4 + 4 + 4 + 32)
         + (1 + 32 + AD_QUORUM_THRESHOLD * (1 + 65));
 };
 
@@ -22,12 +24,14 @@ inline std::optional<AdSettlement> DecodeAdSettlement(const CTransaction& tx)
 {
     if (tx.nVersion != CTransaction::SPECIAL_VERSION ||
         tx.nType != TRANSACTION_ADSCOIN_AD_SETTLEMENT ||
-        tx.vExtraPayload.size() != AdSettlement::WIRE_SIZE) return std::nullopt;
+        tx.vExtraPayload.size() <= AdSettlement::HEADER_SIZE ||
+        tx.vExtraPayload.size() > AdSettlement::HEADER_SIZE + 3 + AdSettlement::MAX_EVENTS * 330) return std::nullopt;
     try {
         DataStream wire{Span<const uint8_t>{tx.vExtraPayload}};
         AdSettlement p;
         wire >> p;
-        if (!wire.empty() || p.version != 1 || !p.batch.ValidShape() ||
+        if (!wire.empty() || p.version != 2 || !p.batch.ValidShape() ||
+            p.events.size() != p.batch.count ||
             p.certificate.version != 1 || p.certificate.commitment.IsNull()) return std::nullopt;
         return p;
     } catch (const std::ios_base::failure&) {
@@ -145,7 +149,14 @@ bool AdCampaignOverlay::Settle(const uint256& genesis, const CTransaction& tx,
     FactsResolver&& facts, StrictVerifier&& verify, PriceResolver&& price)
 {
     const auto p = DecodeAdSettlement(tx);
-    if (!p) return false;
+    if (!p || events.size() != p->events.size()) return false;
+    for (size_t i = 0; i < events.size(); ++i) {
+        DataStream supplied{}, embedded{};
+        supplied << events[i];
+        embedded << p->events[i];
+        if (supplied.size() != embedded.size() ||
+            !std::equal(supplied.begin(), supplied.end(), embedded.begin())) return false;
+    }
     auto state = Read(p->batch.campaign_id);
     if (!state || !state->ValidShape() || !state->IsOpen() ||
         p->batch.anchor_height < state->registered_height) return false;
