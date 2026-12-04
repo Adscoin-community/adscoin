@@ -520,15 +520,18 @@ RPCHelpMan serveadvertising()
 {
     return RPCHelpMan{"serveadvertising",
         "Resolve a confirmed advertising opportunity and return its verified creative if available. "
-        "Does not create an impression, receipt or charge.",
+        "Does not create an impression, receipt or charge. Optional relay fallback returns the exact confirmed creative without a billable session when the assigned delivery node is unavailable.",
         {
             {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Opportunity ID returned by requestadvertising"},
             {"publisher", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected publisher ID"},
             {"placement", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Expected placement ID"},
             {"event", RPCArg::Type::NUM, RPCArg::Optional::NO, "Authorized event type (1, 2 or 3)"},
+            {"relay_fallback", RPCArg::Type::BOOL, RPCArg::Default{false}, "Allow verified unbillable content relay if the original delivery node is not local"},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
-            {RPCResult::Type::STR, "status", "pending, unavailable, fetching or ready"},
+            {RPCResult::Type::STR, "status", "pending, unavailable, fetching, ready or relay_ready"},
+            {RPCResult::Type::BOOL, "billable", true, "Whether a local delivery session was issued"},
+            {RPCResult::Type::STR_HEX, "delivery", true, "Original authorized delivery node"},
             {RPCResult::Type::STR_HEX, "auction", true, "Confirmed auction ID"},
             {RPCResult::Type::STR_HEX, "creative", true, "Creative hash"},
             {RPCResult::Type::NUM, "expires_ms", true, "Delivery deadline"},
@@ -544,11 +547,15 @@ RPCHelpMan serveadvertising()
             const auto event = request.params[3].getInt<int>();
             if (opportunity.IsNull() || publisher.IsNull() || placement.IsNull() || event < 1 || event > 3)
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid placement or event");
+            const bool fallback = !request.params[4].isNull() && request.params[4].get_bool();
             const auto configured = gArgs.GetArg("-addeliverynode", "");
-            if (configured.size() != 64 || !IsHex(configured))
-                throw JSONRPCError(RPC_MISC_ERROR, "Configure the local delivery node first");
-            const auto delivery = uint256S(configured);
-            if (delivery.IsNull()) throw JSONRPCError(RPC_MISC_ERROR, "Invalid local delivery node");
+            uint256 delivery;
+            if (!configured.empty()) {
+                if (configured.size() != 64 || !IsHex(configured))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Invalid local delivery node");
+                delivery = uint256S(configured);
+                if (delivery.IsNull()) throw JSONRPCError(RPC_MISC_ERROR, "Invalid local delivery node");
+            } else if (!fallback) throw JSONRPCError(RPC_MISC_ERROR, "Configure the local delivery node first");
             auto* node = &EnsureAnyNodeContext(request.context);
             if (!node || !node->chainman || !node->peerman)
                 throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
@@ -566,15 +573,19 @@ RPCHelpMan serveadvertising()
                 adscoin::AdAwardDb awards(*evo->evodb, genesis);
                 adscoin::AdReservationDb reservations(*evo->evodb, genesis);
                 adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
                 const auto parent = tip->GetBlockHash();
-                if (!awards.IsAtTip(parent) || !reservations.IsAtTip(parent) || !campaigns.IsAtTip(parent))
+                if (!awards.IsAtTip(parent) || !reservations.IsAtTip(parent) || !campaigns.IsAtTip(parent) || !disputes.IsAtTip(parent))
                     return {"unavailable", std::nullopt};
                 const auto record = awards.ReadOpportunity(opportunity);
                 if (!record) return {"pending", std::nullopt};
                 const auto& award = record->award;
                 if (award.publisher_id != publisher || award.placement_id != placement ||
-                    award.delivery_id != delivery || static_cast<uint64_t>(now) < award.earliest_ms ||
+                    (!fallback && award.delivery_id != delivery) || static_cast<uint64_t>(now) < award.earliest_ms ||
                     static_cast<uint64_t>(now) > award.latest_ms)
+                    return {"unavailable", std::nullopt};
+                const auto dispute = disputes.ReadRecord(parent, award.Id(genesis));
+                if (dispute && dispute->verdict != static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD))
                     return {"unavailable", std::nullopt};
                 const auto reservation = reservations.ReadRecord(parent, award.Id(genesis));
                 const auto campaign = campaigns.Read(award.campaign_id);
@@ -602,6 +613,18 @@ RPCHelpMan serveadvertising()
                         result.pushKV("status", current ? "unavailable" : current_status);
                         return result;
                     }
+                    // A relay cannot create a receipt on behalf of the original
+                    // delivery signer. Preserve the exact award and no charge.
+                    if (award.delivery_id != delivery) {
+                        result.pushKV("status", "relay_ready");
+                        result.pushKV("billable", false);
+                        result.pushKV("data", HexStr(*bytes));
+                        result.pushKV("auction", award.Id(genesis).GetHex());
+                        result.pushKV("creative", award.creative_hash.GetHex());
+                        result.pushKV("delivery", award.delivery_id.GetHex());
+                        result.pushKV("expires_ms", static_cast<int64_t>(award.latest_ms));
+                        return result;
+                    }
                     const auto now = GetTime<std::chrono::milliseconds>().count();
                     const auto session = now > 0 ? OpenAdSession(genesis, award,
                         static_cast<uint8_t>(event), static_cast<uint64_t>(now)) : std::nullopt;
@@ -611,12 +634,14 @@ RPCHelpMan serveadvertising()
                     claim.campaign_id = award.campaign_id;
                     claim.event_type = static_cast<uint8_t>(event);
                     result.pushKV("status", "ready");
+                    result.pushKV("billable", true);
                     result.pushKV("data", HexStr(*bytes));
                     result.pushKV("session", session->GetHex());
                     result.pushKV("claim", claim.ClaimKey(genesis).GetHex());
                 }
                 result.pushKV("auction", award.Id(genesis).GetHex());
                 result.pushKV("creative", award.creative_hash.GetHex());
+                result.pushKV("delivery", award.delivery_id.GetHex());
                 result.pushKV("expires_ms", static_cast<int64_t>(award.latest_ms));
                 return result;
             } catch (const EvoDbInconsistencyError&) {
