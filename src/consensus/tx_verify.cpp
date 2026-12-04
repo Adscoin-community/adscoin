@@ -6,6 +6,7 @@
 
 #include <adscoin/treasury.h>
 #include <adscoin/ad_escrow.h>
+#include <adscoin/ad_node.h>
 #include <chain.h>
 #include <coins.h>
 #include <consensus/consensus.h>
@@ -183,7 +184,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, TxValidationState& state, 
         assert(!coin.IsSpent());
 
         // Reserved advertising funds have no authorized spending path yet.
-        if (adscoin::AdEscrowCampaign(coin.out.scriptPubKey))
+        if (adscoin::AdEscrowCampaign(coin.out.scriptPubKey) || adscoin::AdNodeBondId(coin.out.scriptPubKey))
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-ad-escrow-spend-disabled");
         if (adscoin::IsTreasuryScript(coin.out.scriptPubKey) != treasury_authorized) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-adscoin-treasury-spend-disabled");
