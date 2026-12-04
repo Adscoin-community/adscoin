@@ -46,6 +46,7 @@ public:
         uint256 tip;
         return !expected.IsNull() && db.Read(TipKey(), tip) && tip == expected;
     }
+    bool HasTip() const { return db.Exists(TipKey()); }
     // Initialize only at a separately validated activation parent.
     bool Initialize(const uint256& parent)
     {
@@ -75,7 +76,7 @@ public:
         db.Write(TipKey(), block);
         return true;
     }
-    bool Disconnect(const uint256& block, const uint256& expected_parent)
+    bool Disconnect(const uint256& block, const uint256& expected_parent, bool first_block = false)
     {
         uint256 tip;
         TreasuryDbBlockUndo undo;
@@ -90,7 +91,8 @@ public:
             else db.Erase(RecordKey(entry.id));
         }
         db.Erase(UndoKey(block));
-        db.Write(TipKey(), expected_parent);
+        if (first_block) db.Erase(TipKey());
+        else db.Write(TipKey(), expected_parent);
         return true;
     }
 };
