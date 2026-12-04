@@ -1477,7 +1477,8 @@ static UniValue BuildAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
 {
     if (!node || !node->chainman || !node->mempool || !node->peerman)
         throw JSONRPCError(RPC_MISC_ERROR, "Chainstate or mempool unavailable");
-    if (hex.size() != 2 * adscoin::AdEquivocationProof::WIRE_SIZE)
+    if (hex.size() != 2 * adscoin::AdEquivocationProof::WIRE_SIZE &&
+        hex.size() != 2 * adscoin::AdEquivocationProof::LEGACY_WIRE_SIZE)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proof size");
     const auto bytes = TryParseHex<unsigned char>(hex);
     if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid proof hex");
