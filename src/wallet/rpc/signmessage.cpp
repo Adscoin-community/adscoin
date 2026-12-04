@@ -5,6 +5,7 @@
 #include <key_io.h>
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_reservation_db.h>
+#include <adscoin/ad_dispute_db.h>
 #include <adscoin/ad_claim_db.h>
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
@@ -395,6 +396,53 @@ RPCHelpMan listadvertisingrequests()
     };
 }
 
+// Caller holds cs_main. Never infer payment or cancellation from a heartbeat.
+static UniValue PublisherConfirmedAwardState(CEvoDB& db, const uint256& genesis,
+    const CBlockIndex& tip, const adscoin::AdDispatchPolicy& policy, const uint256& opportunity,
+    uint64_t now)
+{
+    adscoin::AdAwardDb awards(db, genesis);
+    adscoin::AdReservationDb reservations(db, genesis);
+    adscoin::AdDisputeDb disputes(db, genesis);
+    const auto block = tip.GetBlockHash();
+    if (!awards.IsAtTip(block) || !reservations.IsAtTip(block) || !disputes.IsAtTip(block))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising award state unavailable");
+    const auto record = awards.ReadOpportunity(opportunity);
+    if (!record) return UniValue::VNULL;
+    const auto& award = record->award;
+    const auto id = award.Id(genesis);
+    const auto reservation = reservations.ReadRecord(block, id);
+    const auto dispute = disputes.ReadRecord(block, id);
+    if (!reservation || reservation->campaign != award.campaign_id ||
+        reservation->award_commitment != award.Commitment(genesis))
+        throw JSONRPCError(RPC_MISC_ERROR, "Confirmed award reservation inconsistent");
+    if (dispute && (dispute->campaign != award.campaign_id ||
+        dispute->opening.award_id != id ||
+        dispute->opening.award_commitment != reservation->award_commitment))
+        throw JSONRPCError(RPC_MISC_ERROR, "Confirmed award dispute inconsistent");
+    const auto next = static_cast<uint32_t>(tip.nHeight) + 1;
+    const auto deadline = adscoin::AdDisputeDeadline(policy.epochs, next, reservation->expires_height);
+    const bool can_dispute = !dispute && !reservation->released && !reservation->consumed &&
+        reservation->Outstanding() > 0 && next > record->recorded_height && deadline.has_value();
+    const char* status = reservation->consumed ? "consumed" :
+        reservation->released ? "released" :
+        dispute && dispute->Pending() ? "disputed" :
+        now > award.latest_ms ? "delivery_window_ended" : "reserved";
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("award", id.GetHex());
+    result.pushKV("campaign", award.campaign_id.GetHex());
+    result.pushKV("exchange", award.exchange_id.GetHex());
+    result.pushKV("delivery", award.delivery_id.GetHex());
+    result.pushKV("recorded_height", static_cast<int64_t>(record->recorded_height));
+    result.pushKV("expires_height", static_cast<int64_t>(reservation->expires_height));
+    result.pushKV("outstanding", ValueFromAmount(reservation->Outstanding()));
+    result.pushKV("consumed_mask", static_cast<int>(reservation->consumed));
+    result.pushKV("state", status);
+    result.pushKV("dispute_verdict", dispute ? static_cast<int>(dispute->verdict) : -1);
+    result.pushKV("dispute_eligible", can_dispute);
+    return result;
+}
+
 RPCHelpMan getadvertisingrequest()
 {
     return RPCHelpMan{"getadvertisingrequest",
@@ -414,6 +462,19 @@ RPCHelpMan getadvertisingrequest()
             {RPCResult::Type::STR, "exchange_health", "Local authenticated heartbeat observation"},
             {RPCResult::Type::STR, "delivery_health", "Local authenticated heartbeat observation"},
             {RPCResult::Type::BOOL, "reassignment_candidate", "Expired unconfirmed request with a missing heartbeat and observed alternative"},
+            {RPCResult::Type::OBJ, "confirmed_award", "Confirmed award and reservation, null if unavailable", {
+                {RPCResult::Type::STR_HEX, "award", "Award ID"},
+                {RPCResult::Type::STR_HEX, "campaign", "Campaign ID"},
+                {RPCResult::Type::STR_HEX, "exchange", "Confirmed exchange"},
+                {RPCResult::Type::STR_HEX, "delivery", "Confirmed delivery"},
+                {RPCResult::Type::NUM, "recorded_height", "Confirmation height"},
+                {RPCResult::Type::NUM, "expires_height", "Reservation expiry height"},
+                {RPCResult::Type::STR_AMOUNT, "outstanding", "Remaining reserved amount"},
+                {RPCResult::Type::NUM, "consumed_mask", "Consumed event mask"},
+                {RPCResult::Type::STR, "state", "Reservation state"},
+                {RPCResult::Type::NUM, "dispute_verdict", "Dispute verdict, -1 if none"},
+                {RPCResult::Type::BOOL, "dispute_eligible", "Reservation and deadline permit opening a dispute"},
+            }},
             {RPCResult::Type::BOOL, "relayed", "Local admission accepted the stored request"},
             {RPCResult::Type::STR, "error", "Relay diagnostic"},
         }},
@@ -444,6 +505,7 @@ RPCHelpMan getadvertisingrequest()
             const auto exchanges = observe ? node->peerman->ActiveAdvertisingExchangeNodes() : std::set<uint256>{};
             const auto deliveries = observe ? node->peerman->ActiveAdvertisingDeliveryNodes() : std::set<uint256>{};
             std::string status{"chain_unavailable"}, error;
+            UniValue confirmed_award;
             bool relayed{false};
             if (node && node->chainman) {
                 LOCK(cs_main);
@@ -458,7 +520,10 @@ RPCHelpMan getadvertisingrequest()
                         const adscoin::AdPeerValidation validator(*evo->evodb, genesis, *tip, *policy, static_cast<uint64_t>(now));
                         const auto epoch = adscoin::AdEpochAt(policy->epochs, static_cast<uint32_t>(tip->nHeight) + 1);
                         if (epoch && validator.Ready()) {
-                            if (!validator.OpportunityAvailable(r)) status = "confirmed";
+                            if (!validator.OpportunityAvailable(r)) {
+                                status = "confirmed";
+                                confirmed_award = PublisherConfirmedAwardState(*evo->evodb, genesis, *tip, *policy, id, static_cast<uint64_t>(now));
+                            }
                             else if (validator.Verify(*previous)) status = "open";
                             else if (static_cast<uint64_t>(now) > r.delivery_end_ms &&
                                 (*epoch > r.epoch || (*epoch == r.epoch && policy->median_ms > r.closes_ms &&
@@ -493,6 +558,7 @@ RPCHelpMan getadvertisingrequest()
             result.pushKV("reassignment_candidate", status == "recoverable" &&
                 (exchange_health == "heartbeat_missing_alternative_seen" ||
                  delivery_health == "heartbeat_missing_alternative_seen"));
+            result.pushKV("confirmed_award", confirmed_award);
             result.pushKV("relayed", relayed);
             result.pushKV("error", error);
             return result;
