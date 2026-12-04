@@ -299,6 +299,9 @@ inline constexpr const char* HEADERS2{"headers2"};
 inline constexpr const char* GETQUORUMROTATIONINFO{"getqrinfo"};
 inline constexpr const char* QUORUMROTATIONINFO{"qrinfo"};
 inline constexpr const char* PLATFORMBAN{"platformban"};
+inline constexpr const char* ADREQUEST{"adrequest"};
+inline constexpr const char* ADBID{"adbid"};
+inline constexpr const char* ADAWARD{"adaward"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -380,6 +383,9 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::ADREQUEST,
+    NetMsgType::ADBID,
+    NetMsgType::ADAWARD,
 })};
 
 /* Whether the message type violates blocks-relay-only policy */
