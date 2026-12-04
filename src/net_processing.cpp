@@ -7005,6 +7005,7 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
     if (now < peer.m_ad_poad_relay_next) return;
     peer.m_ad_poad_relay_next = now + std::chrono::seconds{10};
     std::optional<adscoin::AdSettlement> settlement;
+    std::optional<adscoin::AdPoADProposal> proposal;
     {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
@@ -7017,7 +7018,15 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
             if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
             const auto ids = m_ad_poad_signing.CertifiedCommitments(params.hashGenesisBlock,
                 peer.m_ad_poad_relay_cursor, 1);
-            if (!ids.empty()) {
+            auto pending = peer.m_ad_poad_relay_cursor
+                ? m_ad_poad_proposals.upper_bound(*peer.m_ad_poad_relay_cursor)
+                : m_ad_poad_proposals.begin();
+            // Share the existing paced cursor across unsigned and certified
+            // messages so neither class starves the other.
+            if (pending != m_ad_poad_proposals.end() &&
+                (ids.empty() || pending->first < ids.front())) {
+                proposal = pending->second;
+            } else if (!ids.empty()) {
                 const auto& commitment = ids.front();
                 const auto cert = m_ad_poad_signing.Complete(params.hashGenesisBlock, commitment);
                 const auto* batch = m_ad_poad_signing.Batch(commitment);
@@ -7033,6 +7042,12 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
             LogPrint(BCLog::NET, "PoAD replay unavailable: %s\n", e.what());
             return;
         }
+    }
+    if (proposal) {
+        if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(*proposal))) return;
+        MakeAndPushMessage(node, NetMsgType::ADPOADPROP, *proposal);
+        peer.m_ad_poad_relay_cursor = proposal->batch.Commitment(m_chainparams.GetConsensus().hashGenesisBlock);
+        return;
     }
     if (!settlement) {
         // Periodically rescan so newly certified lower commitments are not missed.
