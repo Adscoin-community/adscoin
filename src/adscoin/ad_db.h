@@ -9,25 +9,33 @@
 #include <vector>
 
 namespace adscoin {
+struct AdDbUndoEntry {
+    uint256 id;
+    bool existed{false};
+    AdCampaignState previous;
+    SERIALIZE_METHODS(AdDbUndoEntry, obj) {
+        READWRITE(obj.id, obj.existed);
+        if (obj.existed) READWRITE(obj.previous);
+    }
+};
 struct AdDbBlockUndo {
     uint256 parent;
-    std::vector<uint256> registrations;
-    SERIALIZE_METHODS(AdDbBlockUndo, obj) { READWRITE(obj.parent, obj.registrations); }
+    std::vector<AdDbUndoEntry> entries;
+    SERIALIZE_METHODS(AdDbBlockUndo, obj) { READWRITE(obj.parent, obj.entries); }
 };
 
-// Registration-only persistence. Future spending transitions require undo
-// records containing previous state, not just newly inserted identifiers.
+// Persist registration and refund transitions with the exact parent state.
 // The caller owns the enclosing EvoDB block transaction and rollback.
 class AdCampaignDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_campaign_v1"}, id);
+        return std::make_pair(std::string{"ads_ad_campaign_v2"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_registration_undo_v1"}, block);
+        return std::make_pair(std::string{"ads_ad_undo_v2"}, block);
     }
-    static std::string TipKey() { return "ads_ad_tip_v1"; }
+    static std::string TipKey() { return "ads_ad_tip_v2"; }
 
 public:
     AdCampaignDb(CEvoDB& database, const uint256& genesis_hash)
@@ -63,8 +71,21 @@ public:
         std::set<COutPoint> outpoints;
         for (const auto& [id, value] : changes) {
             if (id.IsNull() || !value.ValidShape() || value.campaign.Id(genesis) != id ||
-                Read(id) || !outpoints.insert(value.escrow).second) return false;
-            undo.registrations.push_back(id);
+                !outpoints.insert(value.escrow).second) return false;
+            const auto previous = Read(id);
+            if (previous) {
+                if (previous->IsRefunded() || !value.IsRefunded() ||
+                    previous->escrow != value.escrow ||
+                    previous->registered_height != value.registered_height) return false;
+            } else if (value.IsRefunded()) {
+                // Registration and expiry refund cannot occur at the same height.
+                return false;
+            }
+            AdDbUndoEntry entry;
+            entry.id = id;
+            entry.existed = previous.has_value();
+            if (previous) entry.previous = *previous;
+            undo.entries.push_back(std::move(entry));
         }
         for (const auto& [id, value] : changes) db.Write(RecordKey(id), value);
         db.Write(UndoKey(block), undo);
@@ -78,9 +99,21 @@ public:
             parent == block || !db.Read(UndoKey(block), undo) || undo.parent != parent)
             return false;
         std::set<uint256> seen;
-        for (const auto& id : undo.registrations)
-            if (id.IsNull() || !seen.insert(id).second || !Read(id)) return false;
-        for (const auto& id : undo.registrations) db.Erase(RecordKey(id));
+        for (const auto& entry : undo.entries) {
+            const auto current = Read(entry.id);
+            if (entry.id.IsNull() || !seen.insert(entry.id).second || !current) return false;
+            if (entry.existed && (!entry.previous.ValidShape() ||
+                entry.previous.campaign.Id(genesis) != entry.id ||
+                entry.previous.IsRefunded() || !current->IsRefunded() ||
+                entry.previous.escrow != current->escrow ||
+                entry.previous.registered_height != current->registered_height)) return false;
+            if (!entry.existed && current->IsRefunded()) return false;
+            if (first_block && entry.existed) return false;
+        }
+        for (const auto& entry : undo.entries) {
+            if (entry.existed) db.Write(RecordKey(entry.id), entry.previous);
+            else db.Erase(RecordKey(entry.id));
+        }
         db.Erase(UndoKey(block));
         if (first_block) db.Erase(TipKey());
         else db.Write(TipKey(), parent);
