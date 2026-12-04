@@ -659,7 +659,7 @@ public:
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
-    std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> NextAdvertisingPoADProposal(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
@@ -6706,7 +6706,7 @@ std::optional<std::vector<uint256>> PeerManagerImpl::ListAdvertisingPoAD(
 }
 
 std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal(
-    const std::optional<uint256>& after, uint256& commitment)
+    const uint256& verifier, const std::optional<uint256>& after, uint256& commitment)
 {
     LOCK(g_msgproc_mutex);
     LOCK(cs_main);
@@ -6719,9 +6719,44 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::NextAdvertisingPoADProposal
     if (!policy || !evo || !evo->evodb) return std::nullopt;
     try {
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        // The first ranked quorum member proposes by voting first. Followers
+        // must see its authenticated vote before signing. This is a local
+        // coordination policy, not a new certificate consensus requirement.
+        std::map<std::pair<uint256, uint32_t>, uint256> preferred;
+        for (const auto& [id, proposal] : m_ad_poad_proposals) {
+            const auto& batch = proposal.batch;
+            if (m_ad_poad_signing.HasCertifiedSequence(batch.campaign_id, batch.sequence)) continue;
+            const auto quorum = candidate->Quorum(batch.anchor_height, batch.anchor,
+                batch.Assignment(params.hashGenesisBlock), policy->min_verifier_age,
+                policy->epochs.max_history_depth);
+            if (!quorum) continue;
+            const auto member = std::find_if(quorum->members.begin(), quorum->members.end(),
+                [&](const auto& m) { return m.id == verifier; });
+            if (member == quorum->members.end()) continue;
+            const auto index = static_cast<uint8_t>(member - quorum->members.begin());
+            if (m_ad_poad_signing.HasVote(id, index)) continue;
+            if (index != 0 && !m_ad_poad_signing.HasVote(id, 0)) continue;
+            const auto key = std::make_pair(batch.campaign_id, batch.sequence);
+            auto [it, inserted] = preferred.try_emplace(key, id);
+            if (!inserted) {
+                const auto previous = it->second;
+                const auto& other = m_ad_poad_proposals.at(previous).batch;
+                const auto rank = [&](const uint256& commitment, const adscoin::AdPoADBatch& b) {
+                    return std::make_tuple(!m_ad_poad_signing.HasVote(commitment, 0),
+                        adscoin::AD_QUORUM_SIZE - m_ad_poad_signing.VoteCount(commitment),
+                        b.anchor_height, commitment);
+                };
+                if (rank(id, batch) < rank(previous, other)) it->second = id;
+            }
+        }
         auto it = after ? m_ad_poad_proposals.upper_bound(*after) : m_ad_poad_proposals.begin();
         for (; it != m_ad_poad_proposals.end(); ++it) {
-            if (m_ad_poad_signing.Complete(params.hashGenesisBlock, it->first)) continue;
+            const auto key = std::make_pair(it->second.batch.campaign_id, it->second.batch.sequence);
+            const auto chosen = preferred.find(key);
+            if (chosen == preferred.end() || chosen->second != it->first) continue;
             DataStream stream{};
             stream << it->second;
             commitment = it->first;
@@ -7028,7 +7063,7 @@ void PeerManagerImpl::TickAdvertising()
                         *candidate, *policy, std::move(events));
                     if (!proposal) continue;
                     const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
-                    if (m_ad_poad_signing.Complete(params.hashGenesisBlock, id)) continue;
+                    if (m_ad_poad_signing.HasCertifiedSequence(proposal->batch.campaign_id, proposal->batch.sequence)) continue;
                     m_ad_poad_proposals.emplace(id, std::move(*proposal));
                     m_ad_poad_dirty = true;
                 }
