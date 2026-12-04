@@ -46,6 +46,9 @@
 #include <system_error>
 
 namespace wallet {
+bool TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
+    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
+    const std::function<bool(CAmount)>& reserve_fee);
 bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes);
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
@@ -53,6 +56,82 @@ std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<C
     const std::function<bool(CAmount)>& reserve_fee);
 
 namespace {
+struct AdvertisingPenaltyWorker {
+    using Clock = std::chrono::steady_clock;
+    std::optional<uint256> cursor;
+    struct Retry {
+        Clock::time_point next;
+        unsigned failures{0};
+    };
+    std::map<uint256, Retry> retry;
+
+    void Tick(WalletContext& context, const std::string& name, CAmount max_fee, CAmount budget)
+    {
+        auto* node = context.node_context;
+        if (!node || !node->peerman || !node->chainman || !node->mempool) return;
+        std::shared_ptr<CWallet> selected;
+        for (const auto& wallet : GetWallets(context)) {
+            if (wallet->GetName() == name) { selected = wallet; break; }
+        }
+        if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions() ||
+            selected->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return;
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        int64_t total{0};
+        {
+            LOCK(selected->cs_wallet);
+            WalletBatch batch(selected->GetDatabase());
+            if (batch.HasAdPenaltyBudget(genesis)) {
+                if (!batch.ReadAdPenaltyBudget(genesis, total) || !MoneyRange(total)) return;
+            } else if (!batch.WriteAdPenaltyBudget(genesis, 0)) return;
+        }
+        if (total >= budget) return;
+        const auto evidence = node->peerman->ListAdvertisingEquivocation(cursor, 32);
+        if (!evidence) return;
+        if (evidence->empty()) { cursor.reset(); return; }
+        const auto now = Clock::now();
+        for (auto it = retry.begin(); it != retry.end();) {
+            if (it->second.next + std::chrono::hours{1} < now) it = retry.erase(it);
+            else ++it;
+        }
+        for (const auto& payload : *evidence) {
+            adscoin::AdEquivocationProof proof;
+            try {
+                DataStream input{Span<const uint8_t>{payload}};
+                input >> proof;
+                if (!input.empty() || !proof.ValidShape()) continue;
+            } catch (const std::exception&) { continue; }
+            const auto id = proof.Id(genesis);
+            cursor = id;
+            // Back off by accused node, not evidence pair: several proofs
+            // can target the same locked bond.
+            if (!retry.count(proof.slot.node_id) && retry.size() >= 4096) continue;
+            auto& state = retry[proof.slot.node_id];
+            if (now < state.next) continue;
+            const auto reserve = [&](CAmount fee) {
+                LOCK(selected->cs_wallet);
+                WalletBatch batch(selected->GetDatabase());
+                int64_t stored{0};
+                if (!batch.ReadAdPenaltyBudget(genesis, stored) || !MoneyRange(stored) ||
+                    stored < total || stored > budget || fee <= 0 ||
+                    fee > max_fee || fee > budget - stored) return false;
+                if (!batch.WriteAdPenaltyBudget(genesis, stored + fee)) return false;
+                total = stored + fee;
+                return true;
+            };
+            const bool sent = TryAutomaticAdvertisingPenalty(selected, *node, payload,
+                std::min<CAmount>(max_fee, budget - total), reserve);
+            if (sent) {
+                state.failures = 0;
+                state.next = now + std::chrono::minutes{10};
+            } else {
+                state.failures = std::min(state.failures + 1, 6U);
+                state.next = now + std::chrono::seconds{30 * (1U << state.failures)};
+            }
+            return; // one funded attempt at most per scheduler tick
+        }
+    }
+};
+
 struct AdvertisingSettlementWorker {
     using Clock = std::chrono::steady_clock;
     std::optional<uint256> cursor;
@@ -710,6 +789,22 @@ void StartWallets(WalletContext& context)
             }
         } else {
             LogPrintf("Automatic PoAD verifier disabled: invalid node identifier\n");
+        }
+    }
+    if (context.args->IsArgSet("-adpenaltywallet") &&
+        context.args->IsArgSet("-adpenaltymaxfee") &&
+        context.args->IsArgSet("-adpenaltybudget")) {
+        const auto max_fee = ParseMoney(context.args->GetArg("-adpenaltymaxfee", ""));
+        const auto budget = ParseMoney(context.args->GetArg("-adpenaltybudget", ""));
+        if (max_fee && MoneyRange(*max_fee) && *max_fee > 0 &&
+            budget && MoneyRange(*budget) && *budget > 0) {
+            const auto name = context.args->GetArg("-adpenaltywallet", "");
+            auto worker = std::make_shared<AdvertisingPenaltyWorker>();
+            context.scheduler->scheduleEvery([&context, name, max_fee, budget, worker] {
+                worker->Tick(context, name, *max_fee, *budget);
+            }, 30s);
+        } else {
+            LogPrintf("Automatic advertising penalties disabled: invalid fee cap or budget\n");
         }
     }
     if (context.args->IsArgSet("-adsettlementwallet") &&
