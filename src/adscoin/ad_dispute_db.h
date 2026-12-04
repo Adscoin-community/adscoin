@@ -20,7 +20,8 @@ struct AdDisputeUndo {
 class AdDisputeDb {
     CEvoDB& db;
     const uint256 genesis;
-    static std::string TipKey() { return "ads_ad_dispute_tip_v6"; }
+    static std::string TipKey() { return "ads_ad_dispute_tip_v7"; }
+    static std::string V6TipKey() { return "ads_ad_dispute_tip_v6"; }
     static std::string V5TipKey() { return "ads_ad_dispute_tip_v5"; }
     using PendingCampaigns = std::map<uint256, std::set<uint256>>;
     using DeadlineIndex = std::map<uint32_t, std::set<uint256>>;
@@ -29,12 +30,59 @@ class AdDisputeDb {
         DeadlineIndex deadlines;
         SERIALIZE_METHODS(PendingIndex, obj) { READWRITE(obj.campaigns, obj.deadlines); }
     };
-    static std::string PendingKey() { return "ads_ad_dispute_pending_v6"; }
-    static std::string PendingHashKey() { return "ads_ad_dispute_pending_hash_v6"; }
-    uint256 PendingHash(const PendingIndex& index) const {
+    struct PendingDirectory {
+        std::map<uint256, uint256> campaigns;
+        std::map<uint32_t, uint256> deadlines;
+        SERIALIZE_METHODS(PendingDirectory, obj) { READWRITE(obj.campaigns, obj.deadlines); }
+    };
+    static std::string PendingKey() { return "ads_ad_dispute_pending_directory_v7"; }
+    static std::string PendingHashKey() { return "ads_ad_dispute_pending_root_v7"; }
+    static auto CampaignPendingKey(const uint256& campaign) {
+        return std::make_pair(std::string{"ads_ad_dispute_pending_campaign_v7"}, campaign);
+    }
+    static auto DeadlinePendingKey(uint32_t height) {
+        return std::make_pair(std::string{"ads_ad_dispute_pending_deadline_v7"}, height);
+    }
+    uint256 PendingHash(const PendingDirectory& directory) const {
         HashWriter h;
-        h << std::string_view{"AdsCoin/Dispute/Pending/v1"} << genesis << index;
+        h << std::string_view{"AdsCoin/Dispute/PendingDirectory/v1"} << genesis << directory;
         return h.GetHash();
+    }
+    template <typename Key>
+    uint256 MembershipHash(const Key& key, const std::set<uint256>& ids) const {
+        HashWriter h;
+        h << std::string_view{"AdsCoin/Dispute/PendingMembership/v1"} << genesis << key << ids;
+        return h.GetHash();
+    }
+    PendingDirectory ReadPendingDirectory() const {
+        PendingDirectory directory;
+        uint256 root;
+        if (!db.Read(PendingKey(), directory) || !db.Read(PendingHashKey(), root) ||
+            PendingHash(directory) != root)
+            throw EvoDbInconsistencyError("Invalid pending dispute directory");
+        for (const auto& [campaign, hash] : directory.campaigns)
+            if (campaign.IsNull() || hash.IsNull())
+                throw EvoDbInconsistencyError("Invalid pending campaign commitment");
+        for (const auto& [height, hash] : directory.deadlines)
+            if (!height || hash.IsNull())
+                throw EvoDbInconsistencyError("Invalid pending deadline commitment");
+        return directory;
+    }
+    template <typename Key, typename DbKey>
+    std::set<uint256> ReadMembership(const Key& key, const DbKey& db_key,
+                                   const std::map<Key, uint256>& directory) const {
+        std::set<uint256> ids;
+        const auto it = directory.find(key);
+        if (it == directory.end()) {
+            if (db.Exists(db_key)) throw EvoDbInconsistencyError("Unindexed dispute membership");
+            return ids;
+        }
+        if (!db.Read(db_key, ids) || ids.empty() ||
+            MembershipHash(key, ids) != it->second)
+            throw EvoDbInconsistencyError("Invalid dispute membership");
+        for (const auto& id : ids)
+            if (id.IsNull()) throw EvoDbInconsistencyError("Null dispute membership ID");
+        return ids;
     }
     static PendingIndex BuildPending(const AdDisputeRecords& records) {
         PendingIndex index;
@@ -47,10 +95,11 @@ class AdDisputeDb {
     }
     PendingIndex ReadPending() const {
         PendingIndex index;
-        uint256 hash;
-        if (!db.Read(PendingKey(), index) || !db.Read(PendingHashKey(), hash) ||
-            PendingHash(index) != hash)
-            throw EvoDbInconsistencyError("Invalid pending dispute index");
+        const auto directory = ReadPendingDirectory();
+        for (const auto& [campaign, hash] : directory.campaigns)
+            index.campaigns.emplace(campaign, ReadMembership(campaign, CampaignPendingKey(campaign), directory.campaigns));
+        for (const auto& [height, hash] : directory.deadlines)
+            index.deadlines.emplace(height, ReadMembership(height, DeadlinePendingKey(height), directory.deadlines));
         std::set<uint256> campaign_ids, deadline_ids;
         for (const auto& [campaign, ids] : index.campaigns) {
             if (campaign.IsNull() || ids.empty())
@@ -119,9 +168,30 @@ class AdDisputeDb {
                 if (!deadlines[height].insert(id).second) return false;
             if (deadlines != next.deadlines) return false;
         }
+        auto directory = ReadPendingDirectory();
+        const auto update = [&](const auto& before, const auto& after, auto& hashes, auto key_fn) {
+            for (const auto& [key, ids] : before) {
+                if (!after.count(key)) {
+                    db.Erase(key_fn(key));
+                    hashes.erase(key);
+                }
+            }
+            for (const auto& [key, ids] : after) {
+                const auto it = before.find(key);
+                if (it != before.end() && it->second == ids) continue;
+                if (it == before.end() && db.Exists(key_fn(key)))
+                    throw EvoDbInconsistencyError("Unindexed dispute membership");
+                db.Write(key_fn(key), ids);
+                hashes[key] = MembershipHash(key, ids);
+            }
+        };
         if (previous.campaigns != next.campaigns || previous.deadlines != next.deadlines) {
-            db.Write(PendingKey(), next);
-            db.Write(PendingHashKey(), PendingHash(next));
+            update(previous.campaigns, next.campaigns, directory.campaigns,
+                   [](const uint256& key) { return CampaignPendingKey(key); });
+            update(previous.deadlines, next.deadlines, directory.deadlines,
+                   [](uint32_t key) { return DeadlinePendingKey(key); });
+            db.Write(PendingKey(), directory);
+            db.Write(PendingHashKey(), PendingHash(directory));
         }
         return true;
     }
@@ -308,16 +378,17 @@ public:
     [[nodiscard]] std::set<uint256> ReadPendingCampaign(const uint256& parent,
                                                        const uint256& campaign) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
-        const auto index = ReadPending();
-        const auto it = index.campaigns.find(campaign);
-        return it == index.campaigns.end() ? std::set<uint256>{} : it->second;
+        const auto directory = ReadPendingDirectory();
+        return ReadMembership(campaign, CampaignPendingKey(campaign), directory.campaigns);
     }
     [[nodiscard]] std::vector<uint256> ReadDue(const uint256& parent, uint32_t height) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
-        const auto index = ReadPending();
+        const auto directory = ReadPendingDirectory();
         std::vector<uint256> ids;
-        for (auto it = index.deadlines.begin(); it != index.deadlines.end() && it->first < height; ++it)
-            ids.insert(ids.end(), it->second.begin(), it->second.end());
+        for (auto it = directory.deadlines.begin(); it != directory.deadlines.end() && it->first < height; ++it) {
+            const auto members = ReadMembership(it->first, DeadlinePendingKey(it->first), directory.deadlines);
+            ids.insert(ids.end(), members.begin(), members.end());
+        }
         return ids;
     }
     [[nodiscard]] AdDisputeLedger BeginLedger(const uint256& parent) const {
@@ -330,10 +401,10 @@ public:
     }
     [[nodiscard]] bool Initialize(const uint256& parent) {
         if (genesis.IsNull() || parent.IsNull() || !db.HasActiveTransaction() ||
-            db.Exists(TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
+            db.Exists(TipKey()) || db.Exists(V6TipKey()) || db.Exists(V5TipKey()) || db.Exists(V4TipKey()) || db.Exists(LegacyTipKey()) || db.Exists(PreviousTipKey()) ||
             db.Exists(IndexKey()) || db.Exists(HashKey()) || db.Exists(PendingKey()) || db.Exists(PendingHashKey())) return false;
-        db.Write(PendingKey(), PendingIndex{});
-        db.Write(PendingHashKey(), PendingHash(PendingIndex{}));
+        db.Write(PendingKey(), PendingDirectory{});
+        db.Write(PendingHashKey(), PendingHash(PendingDirectory{}));
         db.Write(IndexKey(), std::set<uint8_t>{});
         db.Write(ShardHashesKey(), ShardHashes{});
         db.Write(HashKey(), HashDirectory(ShardHashes{}));
