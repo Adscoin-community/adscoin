@@ -1090,33 +1090,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (advertising && !CheckSpecialTxForMempool(tx,
             GetSpecialTxRules(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman), state))
         return false;
-    // Check the candidate against all pending advertising actions in a stable
-    // txid order. Standalone validation above also ensures it is independently
-    // valid against confirmed state; mining can safely omit pending actions.
-    if (advertising) {
-        try {
-            adscoin::AdPendingView pending{m_special_tx.TreasuryDatabase(),
-                chainparams.GetConsensus(), *m_active_chainstate.m_chain.Tip(),
-                m_active_chainstate.CoinsTip()};
-            if (!pending.Ready()) return state.Error("Advertising pending state unavailable");
-            std::map<uint256, const CTransaction*> actions;
-            for (const auto& id : m_pool.GetAdvertisingTxids()) {
-                const auto held = m_pool.GetIter(id);
-                if (!held || !adscoin::IsAdTransaction((*held)->GetTx()))
-                    return state.Error("Advertising mempool index mismatch");
-                actions.emplace(id, &(*held)->GetTx());
-            }
-            actions.emplace(tx.GetHash(), &tx);
-            // Bound repeated signature and ledger replay work on admission.
-            if (actions.size() > 64)
-                return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "advertising-pending-limit");
-            for (const auto& [id, action] : actions)
-                if (!pending.Apply(*action))
-                    return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
-        } catch (const EvoDbInconsistencyError& e) {
-            return state.Error(e.what());
-        }
-    }
+    if (advertising && !m_active_chainstate.CheckAdvertisingPending(ptx, m_pool, state))
+        return false;
     // The mempool holds txs for the next block, so pass height+1 to CheckTxInputs
     if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend, advertising && IsAdvertisingSpend(tx))) {
         return false; // state filled in by CheckTxInputs
@@ -2056,6 +2031,73 @@ Chainstate::Chainstate(CTxMemPool* mempool,
 }
 
 Chainstate::~Chainstate() = default;
+
+void Chainstate::ResetCoinsViews()
+{
+    m_ad_pending.reset();
+    m_ad_pending_prefix.clear();
+    m_ad_pending_tip.SetNull();
+    m_coins_views.reset();
+}
+
+bool Chainstate::CheckAdvertisingPending(const CTransactionRef& tx, const CTxMemPool& pool,
+                                         TxValidationState& state)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pool.cs);
+    if (!tx || !adscoin::IsAdTransaction(*tx) || !m_chain.Tip())
+        return state.Error("Invalid advertising admission context");
+    const auto& ids = pool.GetAdvertisingTxids();
+    if (ids.size() >= 64)
+        return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "advertising-pending-limit");
+    const uint256 id{tx->GetHash()};
+    if (ids.count(id))
+        return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-duplicate");
+    const auto& tip = *m_chain.Tip();
+    const auto& params = m_chainman.GetConsensus();
+    const auto middle = ids.lower_bound(id);
+    std::vector<uint256> prefix(ids.begin(), middle);
+    try {
+        // A prefix is reusable only if it still consists of exactly the same
+        // held transactions, in the same order, at the same confirmed tip.
+        if (!m_ad_pending || m_ad_pending_tip != tip.GetBlockHash() ||
+            m_ad_pending_prefix.size() > prefix.size() ||
+            !std::equal(m_ad_pending_prefix.begin(), m_ad_pending_prefix.end(), prefix.begin())) {
+            m_ad_pending.reset();
+            m_ad_pending_prefix.clear();
+            m_ad_pending_tip = tip.GetBlockHash();
+            m_ad_pending = std::make_unique<adscoin::AdPendingView>(m_evoDb, params, tip, CoinsTip());
+        }
+        if (!m_ad_pending->Ready()) {
+            m_ad_pending.reset();
+            return state.Error("Advertising pending state unavailable");
+        }
+        for (size_t i = m_ad_pending_prefix.size(); i < prefix.size(); ++i) {
+            const auto entry = pool.GetIter(prefix[i]);
+            if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx()))
+                return state.Error("Advertising mempool index mismatch");
+            if (!m_ad_pending->Apply((*entry)->GetTx()))
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+            m_ad_pending_prefix.push_back(prefix[i]);
+        }
+        std::vector<CTransactionRef> suffix{tx};
+        for (auto it = middle; it != ids.end(); ++it) {
+            const auto entry = pool.GetIter(*it);
+            if (!entry || !adscoin::IsAdTransaction((*entry)->GetTx()))
+                return state.Error("Advertising mempool index mismatch");
+            suffix.push_back((*entry)->GetSharedTx());
+        }
+        // Never cache an unaccepted candidate, even on successful testaccept.
+        if (!m_ad_pending->ProbePackage(suffix))
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "advertising-pending-conflict");
+        return true;
+    } catch (const EvoDbInconsistencyError& e) {
+        m_ad_pending.reset();
+        m_ad_pending_prefix.clear();
+        return state.Error(e.what());
+    }
+}
+
 
 std::string Chainstate::EvoDbInconsistencyMessage()
 {
@@ -7462,7 +7504,7 @@ util::Result<void> Chainstate::InvalidateCoinsDBOnDisk()
     const fs::path& snapshot_datadir = *storage_path_maybe;
 
     // Coins views no longer usable.
-    m_coins_views.reset();
+    ResetCoinsViews();
 
     fs::path invalid_path{snapshot_datadir};
     invalid_path += node::SNAPSHOT_INVALID_SUFFIX;
