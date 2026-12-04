@@ -155,6 +155,10 @@ RPCHelpMan requestadvertising()
             };
             if (auto_key) {
                 for (const auto& hex : gArgs.GetArgs("-addeliverypublickey")) add_key(hex);
+                for (const auto& discovered : node->peerman->AdvertisingDeliveryKeys()) {
+                    if (keys.size() >= 256) break;
+                    if (std::find(keys.begin(), keys.end(), discovered) == keys.end()) keys.push_back(discovered);
+                }
             } else {
                 add_key(request.params[5].get_str());
                 r.delivery_key = keys.front();

@@ -22,8 +22,8 @@
 namespace adscoin {
 // The key file contains exactly one raw 32-byte RFC 8032 seed. Never accept
 // secrets through RPC, command-line arguments, or an untrusted network peer.
-inline bool SignDeliveryEvent(const fs::path& path, const adscoin::AdDeliveryKey& expected,
-    const uint256& digest, adscoin::AdDeliverySignature& signature)
+inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
+    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
 {
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
     SecureVector seed(32);
@@ -105,20 +105,35 @@ inline bool SignDeliveryEvent(const fs::path& path, const adscoin::AdDeliveryKey
     adscoin::AdDeliveryKey actual{};
     size_t size = actual.size();
     if (EVP_PKEY_get_raw_public_key(key.get(), actual.data(), &size) != 1 ||
-        size != actual.size() || actual != expected) return false;
+        size != actual.size() || (expected && actual != *expected)) return false;
+    if (public_key) { *public_key = actual; return true; }
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
     adscoin::AdDeliverySignature candidate{};
     size = candidate.size();
     if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
         EVP_DigestSign(ctx.get(), candidate.data(), &size, digest.begin(), digest.size()) != 1 ||
-        size != candidate.size() || !VerifyEd25519Strict(expected,
+        size != candidate.size() || !VerifyEd25519Strict(actual,
             std::span<const uint8_t>{digest.begin(), digest.size()}, candidate)) return false;
     signature = candidate;
     return true;
 #else
-    (void)path; (void)expected; (void)digest; (void)signature;
+    (void)path; (void)expected; (void)digest; (void)signature; (void)public_key;
     return false;
 #endif
+}
+
+inline bool SignDeliveryEvent(const fs::path& path, const AdDeliveryKey& expected,
+    const uint256& digest, AdDeliverySignature& signature)
+{
+    return LoadOrSignDeliveryKey(path, &expected, digest, signature, nullptr);
+}
+
+inline std::optional<AdDeliveryKey> ReadDeliveryPublicKey(const fs::path& path)
+{
+    AdDeliveryKey key{};
+    AdDeliverySignature unused{};
+    if (!LoadOrSignDeliveryKey(path, nullptr, uint256{}, unused, &key)) return std::nullopt;
+    return key;
 }
 }
 #endif
