@@ -65,3 +65,11 @@ if(USE_BDB)
   target_sources(bitcoin_wallet PRIVATE bdb.cpp salvage.cpp)
   target_link_libraries(bitcoin_wallet PUBLIC BerkeleyDB::BerkeleyDB)
 endif()
+
+# Native delivery signing is available automatically when a supported crypto
+# provider is present; verification and external signatures remain independent.
+find_package(OpenSSL 1.1.1 QUIET COMPONENTS Crypto)
+if(TARGET OpenSSL::Crypto AND NOT WIN32)
+  target_link_libraries(bitcoin_wallet PRIVATE OpenSSL::Crypto)
+  target_compile_definitions(bitcoin_wallet PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
+endif()

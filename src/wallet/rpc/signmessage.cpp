@@ -9,6 +9,7 @@
 #include <adscoin/ad_claim_db.h>
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
+#include <wallet/ad_delivery_signer.h>
 #include <limits>
 #include <random.h>
 #include <hash.h>
@@ -241,7 +242,7 @@ bool LoadAdSessions(const uint256& genesis) EXCLUSIVE_LOCKS_REQUIRED(g_ad_sessio
                 event.delivery_signature.end(), [](uint8_t b) { return b != 0; });
             if (signed_event || session.accepted) {
                 const auto digest = event.Id(genesis);
-                if (!event.ValidShape() || !adscoin::VerifyEd25519Strict(session.delivery_key,
+                if (!event.ValidShape() || !VerifyEd25519Strict(session.delivery_key,
                     std::span<const uint8_t>{digest.begin(), digest.size()}, event.delivery_signature))
                     return false;
             }
@@ -323,6 +324,7 @@ void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
     if (configured.size() != 64 || !IsHex(configured)) return;
     const auto delivery = uint256S(configured);
     if (delivery.IsNull()) return;
+    const auto key_path = gArgs.GetArg("-addeliverykeyfile", "");
     static std::optional<uint256> cursor;
     std::vector<std::pair<uint256, adscoin::AdDeliveryEvent>> page;
     {
@@ -334,15 +336,20 @@ void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
             cursor = it->first;
             const auto& session = it->second;
             if (session.submitting || session.event.delivery_node_id != delivery ||
-                !session.event.ValidShape() ||
-                std::all_of(session.event.delivery_signature.begin(), session.event.delivery_signature.end(),
-                    [](uint8_t b) { return b == 0; })) continue;
+                !session.event.ValidShape()) continue;
+            if (key_path.empty() && std::all_of(session.event.delivery_signature.begin(),
+                session.event.delivery_signature.end(), [](uint8_t b) { return b == 0; })) continue;
             page.emplace_back(it->first, session.event);
         }
         if (it == g_ad_sessions.end()) cursor.reset();
     }
-    for (const auto& [token, event] : page) {
+    for (auto& [token, event] : page) {
         const auto claim = event.ClaimKey(genesis);
+        const auto unsigned_id = event.Id(genesis);
+        const auto original_signature = event.delivery_signature;
+        const bool needs_signature = std::all_of(original_signature.begin(), original_signature.end(),
+            [](uint8_t b) { return b == 0; });
+        adscoin::AdDeliveryKey expected_key{};
         bool retire{false};
         bool eligible{false};
         try {
@@ -365,6 +372,7 @@ void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
             if (confirmed) {
                 retire = height >= uint64_t{confirmed->height} + policy->epochs.max_history_depth;
             } else if (reservation && award) {
+                expected_key = award->award.delivery_key;
                 retire = height > uint64_t{reservation->expires_height} + policy->epochs.max_history_depth;
                 eligible = !reservation->released && height + 1 <= reservation->expires_height &&
                     reservation->campaign == event.campaign_id &&
@@ -374,12 +382,18 @@ void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
                     adscoin::ResolveAdAwardClaim(genesis, award->award, event).has_value();
             }
         } catch (const std::exception&) { continue; }
+        if (eligible && needs_signature) {
+            // Only a locally prepared, publisher-authorized event can reach
+            // this point. The current confirmed award selects the public key.
+            if (key_path.empty() || !SignDeliveryEvent(fs::u8path(key_path), expected_key,
+                unsigned_id, event.delivery_signature)) continue;
+        }
         {
             LOCK(g_ad_session_mutex);
             const auto it = g_ad_sessions.find(token);
             if (it == g_ad_sessions.end() || it->second.submitting ||
-                it->second.event.Id(genesis) != event.Id(genesis) ||
-                it->second.event.delivery_signature != event.delivery_signature) continue;
+                it->second.event.Id(genesis) != unsigned_id ||
+                it->second.event.delivery_signature != original_signature) continue;
             if (retire) {
                 const auto saved = it->second;
                 g_ad_sessions.erase(it);
@@ -391,6 +405,14 @@ void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
                 continue;
             }
             if (!eligible) continue;
+            if (needs_signature) {
+                if (it->second.delivery_key != expected_key) continue;
+                it->second.event.delivery_signature = event.delivery_signature;
+                if (!SaveAdSessions(genesis)) {
+                    it->second.event.delivery_signature = original_signature;
+                    continue;
+                }
+            }
             it->second.submitting = true;
         }
         bool accepted{false};
@@ -622,7 +644,7 @@ RPCHelpMan submitadvertisingevent()
                 event = session.event;
                 std::copy(signature->begin(), signature->end(), event.delivery_signature.begin());
                 const auto digest = event.Id(genesis);
-                if (!adscoin::VerifyEd25519Strict(session.delivery_key,
+                if (!VerifyEd25519Strict(session.delivery_key,
                     std::span<const uint8_t>{digest.begin(), digest.size()}, event.delivery_signature))
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery signature rejected");
                 const auto previous = session.event;
