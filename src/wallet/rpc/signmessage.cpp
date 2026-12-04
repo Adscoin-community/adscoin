@@ -291,6 +291,97 @@ RPCHelpMan requestadvertising()
     };
 }
 
+RPCHelpMan getadvertisingrequest()
+{
+    return RPCHelpMan{"getadvertisingrequest",
+        "Read the latest durable signed publisher request and its current-chain recovery status. Does not sign or submit a new request.",
+        {
+            {"opportunity", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Stable opportunity identifier"},
+            {"relay", RPCArg::Type::BOOL, RPCArg::Default{false}, "Resubmit the exact stored request if still valid for admission"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "opportunity", "Stable opportunity identifier"},
+            {RPCResult::Type::STR_HEX, "payload", "Latest signed request"},
+            {RPCResult::Type::STR_HEX, "exchange", "Assigned exchange"},
+            {RPCResult::Type::STR_HEX, "delivery", "Assigned delivery node"},
+            {RPCResult::Type::NUM, "closes_ms", "Auction closing time"},
+            {RPCResult::Type::NUM, "delivery_end_ms", "Delivery deadline"},
+            {RPCResult::Type::STR, "status", "confirmed, open, awaiting_expiry, recoverable or chain_unavailable"},
+            {RPCResult::Type::BOOL, "relayed", "Local admission accepted the stored request"},
+            {RPCResult::Type::STR, "error", "Relay diagnostic"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto id = ParseHashV(request.params[0], "opportunity");
+            const bool relay = !request.params[1].isNull() && request.params[1].get_bool();
+            const auto& params = Params().GetConsensus();
+            const auto genesis = params.hashGenesisBlock;
+            std::vector<uint8_t> saved;
+            {
+                LOCK(wallet->cs_wallet);
+                WalletBatch journal(wallet->GetDatabase());
+                if (!journal.ReadAdRequestJournal(genesis, id, saved))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Publisher request journal unreadable");
+            }
+            if (saved.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "No stored publisher request");
+            DataStream input{Span<const uint8_t>{saved}};
+            const auto previous = adscoin::DecodeAdPeerRequest(input);
+            if (!previous || !previous->Verify(genesis) || previous->opportunity.Id(genesis) != id)
+                throw JSONRPCError(RPC_WALLET_ERROR, "Invalid publisher request journal");
+            const auto& r = previous->opportunity;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            std::string status{"chain_unavailable"}, error;
+            bool relayed{false};
+            if (node && node->chainman) {
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                const auto now = GetTime<std::chrono::milliseconds>().count();
+                if (tip && evo && evo->evodb && now > 0 &&
+                    !node->chainman->IsInitialBlockDownload() &&
+                    adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                    if (policy) {
+                        const adscoin::AdPeerValidation validator(*evo->evodb, genesis, *tip, *policy, static_cast<uint64_t>(now));
+                        const auto epoch = adscoin::AdEpochAt(policy->epochs, static_cast<uint32_t>(tip->nHeight) + 1);
+                        if (epoch && validator.Ready()) {
+                            if (!validator.OpportunityAvailable(r)) status = "confirmed";
+                            else if (validator.Verify(*previous)) status = "open";
+                            else if (static_cast<uint64_t>(now) > r.delivery_end_ms &&
+                                (*epoch > r.epoch || (*epoch == r.epoch && policy->median_ms > r.closes_ms &&
+                                 policy->median_ms - r.closes_ms > policy->max_clock_skew_ms))) status = "recoverable";
+                            else status = "awaiting_expiry";
+                        }
+                    }
+                }
+            }
+            if (relay) {
+                if (status != "open" || !node || !node->peerman) {
+                    error = "Stored request is not currently eligible for relay";
+                } else {
+                    DataStream wire{Span<const uint8_t>{saved}};
+                    const auto rejected = node->peerman->SubmitAdvertising(NetMsgType::ADREQUEST, wire);
+                    relayed = !rejected;
+                    error = rejected.value_or("");
+                }
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("opportunity", id.GetHex());
+            result.pushKV("payload", HexStr(saved));
+            result.pushKV("exchange", r.exchange_id.GetHex());
+            result.pushKV("delivery", r.delivery_id.GetHex());
+            result.pushKV("closes_ms", static_cast<int64_t>(r.closes_ms));
+            result.pushKV("delivery_end_ms", static_cast<int64_t>(r.delivery_end_ms));
+            result.pushKV("status", status);
+            result.pushKV("relayed", relayed);
+            result.pushKV("error", error);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan signadvertising()
 {
     return RPCHelpMan{"signadvertising",
