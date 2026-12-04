@@ -12,10 +12,10 @@ struct AdSettlement {
     uint8_t version{3};
     AdPoADBatch batch;
     AdQuorumCertificate certificate;
-    AdPoADPrepareCertificate prepare;
-    AdQuorumSignature fourth;
     static constexpr size_t MAX_EVENTS = 256;
     std::vector<AdDeliveryEvent> events;
+    AdPoADPrepareCertificate prepare;
+    AdQuorumSignature fourth;
     SERIALIZE_METHODS(AdSettlement, obj) {
         READWRITE(obj.version, obj.batch, obj.certificate, LIMITED_VECTOR(obj.events, MAX_EVENTS));
         if (obj.version == 4) READWRITE(obj.prepare, obj.fourth);
