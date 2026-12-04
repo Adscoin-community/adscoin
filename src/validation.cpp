@@ -5305,20 +5305,34 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         return false;
     }
 
-    // Interrupted-flush replay is not yet safe for active treasury state.
-    // Refuse recovery rather than advancing the UTXO tip alone.
-    if (adscoin::TreasuryScheduledAt(pindex->nHeight, m_chainman.GetConsensus())) {
-        LogError("RollforwardBlock(): treasury recovery requires reindex\n");
-        return false;
+    const auto& params = m_chainman.GetConsensus();
+    const bool treasury_active = adscoin::TreasuryScheduledAt(pindex->nHeight, params);
+    adscoin::TreasuryDb treasury_db{m_evoDb};
+    std::optional<adscoin::TreasuryBlockContext> treasury_context;
+    if (treasury_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction()) return false;
+        const auto parent = pindex->pprev->GetBlockHash();
+        if (pindex->nHeight == params.adscoinTreasuryHeight) {
+            if (!treasury_db.Initialize(parent)) return false;
+        } else if (!treasury_db.IsAtTip(parent)) return false;
+        treasury_context.emplace(treasury_db, *pindex->pprev, params.hashGenesisBlock,
+            m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
     }
-
-    // Replay must not introduce treasury outputs or special transactions
-    // that cannot be connected by the current consensus implementation.
     for (const auto& tx : block.vtx) {
-        if (adscoin::ViolatesClosedTreasuryGate(*tx)) {
-            LogError("RollforwardBlock(): disabled AdsCoin treasury transaction or output\n");
-            return false;
-        }
+        if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params)) return false;
+    }
+    if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, params)))
+        return false;
+
+    // Replay UTXO writes are idempotent, so the current coins view may already
+    // contain later writes. Recover the exact inputs of a previously validated
+    // treasury spend from its block undo, never from that partial view.
+    CBlockUndo treasury_undo;
+    if (treasury_active && std::any_of(block.vtx.begin(), block.vtx.end(), [](const auto& tx) {
+            return tx->nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+        })) {
+        if (!m_blockman.UndoReadFromDisk(treasury_undo, *pindex) ||
+            treasury_undo.vtxundo.size() + 1 != block.vtx.size()) return false;
     }
 
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
@@ -5338,6 +5352,28 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
     for (size_t i = 0; i < block.vtx.size(); i++) {
         const CTransactionRef& tx = block.vtx[i];
 
+        if (treasury_context && adscoin::IsTreasuryTransaction(*tx)) {
+            // Isolated view: only the recorded pre-spend coins are visible.
+            // Proposal/vote processing does not inspect the UTXO view.
+            CCoinsView empty;
+            CCoinsViewCache historical(&empty);
+            if (tx->nType == TRANSACTION_ADSCOIN_TREASURY_SPEND) {
+                if (i == 0 || treasury_undo.vtxundo[i - 1].vprevout.size() != tx->vin.size())
+                    return false;
+                auto& undo = treasury_undo.vtxundo[i - 1].vprevout;
+                for (size_t j = 0; j < tx->vin.size(); ++j) {
+                    if (undo[j].IsSpent()) return false;
+                    historical.AddCoin(tx->vin[j].prevout, std::move(undo[j]), false);
+                }
+            }
+            try {
+                if (!treasury_context->Process(*tx, historical)) return false;
+            } catch (const EvoDbInconsistencyError& e) {
+                LogError("Treasury replay failed: %s\n", e.what());
+                return false;
+            }
+        }
+
         if (!tx->IsCoinBase()) {
             for (const CTxIn &txin : tx->vin) {
                 inputs.SpendCoin(txin.prevout);
@@ -5347,6 +5383,15 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         AddCoins(inputs, *tx, pindex->nHeight, true);
     }
 
+    if (treasury_context) {
+        try {
+            if (!treasury_context->Stage(pindex->GetBlockHash())) return false;
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Treasury replay staging failed: %s\n", e.what());
+            return false;
+        }
+    }
+    m_evoDb.WriteBestBlock(pindex->GetBlockHash());
     return true;
 }
 
