@@ -17,9 +17,10 @@ struct AdDispatchPolicy {
     uint32_t max_events{0};
     uint32_t max_bids{0};
     uint32_t max_campaign_blocks{0};
-    std::function<bool(const AdOpportunity&)> valid_opportunity;
-    std::function<bool(const AdOpportunity&, const AdBid&, const AdCampaignState&)> valid_bid;
-    std::function<bool(const AdAuctionAward&, const AdCampaign&)> valid_award;
+    uint64_t median_ms{0};
+    uint64_t max_clock_skew_ms{0};
+    uint64_t max_auction_ms{0};
+    uint64_t max_delivery_ms{0};
     CScript fee_destination;
     AdLiabilityRules liability;
 };
@@ -54,6 +55,7 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     case TRANSACTION_ADSCOIN_AD_CAMPAIGN: {
         const auto p = DecodeAdCampaignRegistration(tx);
         if (!p || policy.max_campaign_blocks == 0 ||
+            p->campaign.verifier_policy_hash != AdVerifierPolicyV1(genesis) ||
             p->campaign.expiry_height <= height ||
             p->campaign.expiry_height - height > policy.max_campaign_blocks ||
             p->campaign.expiry_height - height <= policy.epochs.award_lifetime ||
@@ -126,7 +128,7 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
     case TRANSACTION_ADSCOIN_AD_AWARD: {
         const auto p = DecodeAdAward(tx);
         if (!p || HasProtectedAdInput(tx, view) ||
-            !policy.valid_opportunity || !policy.valid_bid || !policy.valid_award ||
+            policy.max_clock_skew_ms == 0 || policy.max_auction_ms == 0 || policy.max_delivery_ms == 0 ||
             policy.max_bids == 0 || p->bids.size() > policy.max_bids ||
             !ValidAdEpochAnchor(policy.epochs, candidate.Parent(), p->request.epoch,
                 p->request.anchor_height, p->request.anchor)) return false;
@@ -139,9 +141,30 @@ inline bool ProcessAdTransaction(AdChainState::Candidate& candidate,
         if (!expiry || !snapshot) return false;
         const AdAwardContext context{p->award.campaign_id, p->request.anchor,
             p->request.anchor_height, p->request.epoch};
+        std::map<uint256, const AdCampaignTerms*> terms;
+        for (size_t i = 0; i < p->bids.size(); ++i)
+            terms.emplace(p->bids[i].campaign_id, &p->terms[i]);
+        const auto valid_request = [&](const AdOpportunity& r) {
+            if (!r.ValidShape() || r.publisher_id != AdPublisherId(genesis, r.publisher_key) ||
+                r.placement_id != AdPlacementId(genesis, r.publisher_id, p->placement_nonce) ||
+                r.closes_ms - r.opens_ms > policy.max_auction_ms ||
+                r.delivery_end_ms - r.closes_ms > policy.max_delivery_ms) return false;
+            const auto now = policy.median_ms;
+            return (r.closes_ms <= now ? now - r.closes_ms : r.closes_ms - now)
+                <= policy.max_clock_skew_ms;
+        };
+        const auto valid_bid = [&](const AdOpportunity& r, const AdBid& b, const AdCampaignState& c) {
+            const auto it = terms.find(b.campaign_id);
+            return it != terms.end() && it->second->Authenticates(genesis, c.campaign) &&
+                it->second->Allows(r,b);
+        };
+        const auto valid_award = [&](const AdAuctionAward& award, const AdCampaign& c) {
+            const auto it = terms.find(award.campaign_id);
+            return it != terms.end() && it->second->Authenticates(genesis,c) &&
+                it->second->Allows(award);
+        };
         return candidate.Market().Award(p->request, p->bids, p->award, context,
-            *snapshot, policy.max_bids, *expiry, policy.valid_opportunity,
-            policy.valid_bid, policy.valid_award);
+            *snapshot, policy.max_bids, *expiry, valid_request, valid_bid, valid_award);
     }
     // Standalone escrow funding remains disabled.
     default:
