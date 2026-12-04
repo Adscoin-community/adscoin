@@ -6,6 +6,7 @@
 #include <adscoin/ad_creative_store.h>
 #include <adscoin/ad_auction_db.h>
 #include <adscoin/ad_reservation_db.h>
+#include <adscoin/ad_claim_db.h>
 #include <common/args.h>
 #include <wallet/ad_transaction.h>
 #include <limits>
@@ -275,7 +276,11 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
     LOCK(g_ad_session_mutex);
     if (!LoadAdSessions(genesis)) return std::nullopt;
     for (auto it = g_ad_sessions.begin(); it != g_ad_sessions.end();) {
-        if (it->second.expires < now && !it->second.submitting) {
+        const bool signed_event = std::any_of(it->second.event.delivery_signature.begin(),
+            it->second.event.delivery_signature.end(), [](uint8_t b) { return b != 0; });
+        // A signed receipt can settle after its display window closes.
+        // Only the chain-aware replay worker may retire it.
+        if (it->second.expires < now && !it->second.submitting && !signed_event) {
             g_ad_session_claims.erase(it->second.event.ClaimKey(genesis));
             it = g_ad_sessions.erase(it);
         } else ++it;
@@ -306,6 +311,105 @@ std::optional<uint256> OpenAdSession(const uint256& genesis, const adscoin::AdAu
     return token;
 }
 } // namespace
+
+// Wallet scheduler owns the cursor and retry cadence. Never hold the
+// session mutex across chain reads or peer-manager admission.
+void ReplayAdvertisingDeliverySessions(node::NodeContext& node)
+{
+    if (!node.chainman || !node.peerman || node.chainman->IsInitialBlockDownload()) return;
+    const auto& params = Params().GetConsensus();
+    const auto genesis = params.hashGenesisBlock;
+    const auto configured = gArgs.GetArg("-addeliverynode", "");
+    if (configured.size() != 64 || !IsHex(configured)) return;
+    const auto delivery = uint256S(configured);
+    if (delivery.IsNull()) return;
+    static std::optional<uint256> cursor;
+    std::vector<std::pair<uint256, adscoin::AdDeliveryEvent>> page;
+    {
+        LOCK(g_ad_session_mutex);
+        if (!LoadAdSessions(genesis)) return;
+        auto it = cursor ? g_ad_sessions.upper_bound(*cursor) : g_ad_sessions.begin();
+        size_t scanned{0};
+        for (; it != g_ad_sessions.end() && scanned < 128 && page.size() < 16; ++it, ++scanned) {
+            cursor = it->first;
+            const auto& session = it->second;
+            if (session.submitting || session.event.delivery_node_id != delivery ||
+                !session.event.ValidShape() ||
+                std::all_of(session.event.delivery_signature.begin(), session.event.delivery_signature.end(),
+                    [](uint8_t b) { return b == 0; })) continue;
+            page.emplace_back(it->first, session.event);
+        }
+        if (it == g_ad_sessions.end()) cursor.reset();
+    }
+    for (const auto& [token, event] : page) {
+        const auto claim = event.ClaimKey(genesis);
+        bool retire{false};
+        bool eligible{false};
+        try {
+            LOCK(cs_main);
+            const auto* tip = node.chainman->ActiveChain().Tip();
+            auto* evo = node.chainman->ActiveEvoIfLoaded();
+            if (!tip || tip->nHeight < 0 || !evo || !evo->evodb ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            if (!policy) return;
+            adscoin::AdClaimDb claims(*evo->evodb);
+            adscoin::AdAwardDb awards(*evo->evodb, genesis);
+            adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+            const auto parent = tip->GetBlockHash();
+            if (!claims.IsAtTip(parent) || !awards.IsAtTip(parent) || !reservations.IsAtTip(parent)) return;
+            const uint64_t height = static_cast<uint32_t>(tip->nHeight);
+            const auto confirmed = claims.Read(claim);
+            const auto award = awards.Read(event.auction_id);
+            const auto reservation = reservations.ReadRecord(parent, event.auction_id);
+            if (confirmed) {
+                retire = height >= uint64_t{confirmed->height} + policy->epochs.max_history_depth;
+            } else if (reservation && award) {
+                retire = height > uint64_t{reservation->expires_height} + policy->epochs.max_history_depth;
+                eligible = !reservation->released && height + 1 <= reservation->expires_height &&
+                    reservation->campaign == event.campaign_id &&
+                    reservation->award_commitment == award->award.Commitment(genesis) &&
+                    !(reservation->consumed & (1U << (event.event_type - 1))) &&
+                    reservation->prices[event.event_type - 1] > 0 &&
+                    adscoin::ResolveAdAwardClaim(genesis, award->award, event).has_value();
+            }
+        } catch (const std::exception&) { continue; }
+        {
+            LOCK(g_ad_session_mutex);
+            const auto it = g_ad_sessions.find(token);
+            if (it == g_ad_sessions.end() || it->second.submitting ||
+                it->second.event.Id(genesis) != event.Id(genesis) ||
+                it->second.event.delivery_signature != event.delivery_signature) continue;
+            if (retire) {
+                const auto saved = it->second;
+                g_ad_sessions.erase(it);
+                g_ad_session_claims.erase(claim);
+                if (!SaveAdSessions(genesis)) {
+                    g_ad_sessions.emplace(token, saved);
+                    g_ad_session_claims.emplace(claim, token);
+                }
+                continue;
+            }
+            if (!eligible) continue;
+            it->second.submitting = true;
+        }
+        bool accepted{false};
+        try {
+            DataStream wire{};
+            wire << event;
+            accepted = !node.peerman->SubmitAdvertising("adreceipt", wire);
+        } catch (const std::exception&) {}
+        {
+            LOCK(g_ad_session_mutex);
+            auto& session = g_ad_sessions.at(token);
+            session.submitting = false;
+            if (accepted && !session.accepted) {
+                session.accepted = true;
+                if (!SaveAdSessions(genesis)) session.accepted = false;
+            }
+        }
+    }
+}
 
 RPCHelpMan serveadvertising()
 {
