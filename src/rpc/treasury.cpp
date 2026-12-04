@@ -3,6 +3,9 @@
 #include <adscoin/treasury_db.h>
 #include <adscoin/treasury_spend.h>
 #include <active/context.h>
+#include <active/masternode.h>
+#include <adscoin/treasury_electorate.h>
+#include <algorithm>
 #include <llmq/context.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
@@ -174,6 +177,105 @@ RPCHelpMan treasuryauthorize()
             return result;
         }};
 }
+RPCHelpMan treasurycreateproposal()
+{
+    return RPCHelpMan{"treasurycreateproposal",
+        "Encode a treasury proposal from JSON fields. Does not register or fund it.",
+        {{"nonce", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unique 32-byte nonce"},
+         {"descriptionhash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of proposal description"},
+         {"snapshotheight", RPCArg::Type::NUM, RPCArg::Optional::NO, "Electorate snapshot height"},
+         {"voteendheight", RPCArg::Type::NUM, RPCArg::Optional::NO, "Last voting height"},
+         {"expiryheight", RPCArg::Type::NUM, RPCArg::Optional::NO, "Last execution height"},
+         {"maxfee", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Maximum execution fee in ADS"},
+         {"payouts", RPCArg::Type::ARR, RPCArg::Optional::NO, "Ordered payout list",
+            {{"payout", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "Payout",
+                {{"script", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Output script hex"},
+                 {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount in ADS"}}}}}},
+        RPCResult{RPCResult::Type::OBJ_DYN, "", "Proposal payload", {{RPCResult::Type::ANY, "", "Result field"}}},
+        RPCExamples{""},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            adscoin::TreasuryProposal proposal;
+            proposal.nonce = ParseHashV(request.params[0], "nonce");
+            proposal.description_hash = ParseHashV(request.params[1], "descriptionhash");
+            proposal.snapshot_height = request.params[2].getInt<uint32_t>();
+            proposal.vote_end_height = request.params[3].getInt<uint32_t>();
+            proposal.expiry_height = request.params[4].getInt<uint32_t>();
+            proposal.max_fee = AmountFromValue(request.params[5]);
+            const auto& payouts = request.params[6].get_array();
+            if (payouts.size() > adscoin::TreasuryProposal::MAX_PAYOUTS)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Too many payouts");
+            for (size_t i = 0; i < payouts.size(); ++i) {
+                const auto& payout = payouts[i].get_obj();
+                const auto bytes = ParseHexV(payout["script"], "script");
+                proposal.payouts.emplace_back(AmountFromValue(payout["amount"]),
+                    CScript(bytes.begin(), bytes.end()));
+            }
+            if (!proposal.ValidShape())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid treasury proposal");
+            DataStream payload;
+            payload << proposal;
+            if (payload.size() > 32768)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Proposal payload too large");
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("proposalid", proposal.Id(Params().GetConsensus().hashGenesisBlock).GetHex());
+            result.pushKV("payload", HexStr(payload));
+            return result;
+        }};
+}
+RPCHelpMan treasurycreatevote()
+{
+    return RPCHelpMan{"treasurycreatevote",
+        "Sign a vote using this masternode's local operator key and the confirmed proposal snapshot. Does not broadcast or spend wallet funds.",
+        {{"proposalid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed proposal identifier"},
+         {"approve", RPCArg::Type::BOOL, RPCArg::Optional::NO, "True for yes, false for no"}},
+        RPCResult{RPCResult::Type::OBJ_DYN, "", "Signed vote payload", {{RPCResult::Type::ANY, "", "Result field"}}},
+        RPCExamples{""},
+        [](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            auto& node = EnsureAnyNodeContext(request.context);
+            auto& chainman = EnsureChainman(node);
+            if (!node.active_ctx) throw JSONRPCError(RPC_MISC_ERROR, "Masternode mode required");
+            LOCK(cs_main);
+            auto& chainstate = chainman.ActiveChainstate();
+            const auto* tip = chainstate.m_chain.Tip();
+            const auto& params = chainman.GetConsensus();
+            if (!tip || !adscoin::TreasuryScheduledAt(int64_t{tip->nHeight} + 1, params) ||
+                !llmq::CSigSharesManager::IsQuorumSigningAllowed(chainman))
+                throw JSONRPCError(RPC_MISC_ERROR, "Treasury voting unavailable");
+            adscoin::TreasuryVote vote;
+            vote.proposal_id = ParseHashV(request.params[0], "proposalid");
+            vote.voter_protx_hash = node.active_ctx->nodeman->GetProTxHash();
+            vote.approve = request.params[1].get_bool() ? 1 : 0;
+            adscoin::TreasuryDb db{chainstate.m_special_tx.TreasuryDatabase()};
+            adscoin::TreasuryProposalState record;
+            if (!db.IsAtTip(tip->GetBlockHash()) || !db.Read(vote.proposal_id, record) ||
+                record.proposal.Id(params.hashGenesisBlock) != vote.proposal_id)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Confirmed proposal unavailable");
+            vote.snapshot_hash = record.snapshot_hash;
+            const auto electorate = adscoin::ResolveTreasuryElectorate(
+                chainstate.m_special_tx.DeterministicMNManager(), *tip, record.proposal.snapshot_height);
+            if (!electorate || !vote.ValidShape())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid electorate or local voter");
+            const auto member = electorate->operators.find(vote.voter_protx_hash);
+            if (member == electorate->operators.end() || member->second != node.active_ctx->nodeman->GetPubKey())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Local operator key is not eligible at snapshot");
+            const auto bytes = node.active_ctx->nodeman->SignBasic(vote.SigningHash(params.hashGenesisBlock));
+            if (bytes.size() != vote.signature.size())
+                throw JSONRPCError(RPC_INTERNAL_ERROR, "Invalid operator signature size");
+            std::copy(bytes.begin(), bytes.end(), vote.signature.begin());
+            adscoin::TreasuryState candidate;
+            candidate.Undo(adscoin::TreasuryUndo{vote.proposal_id, record});
+            if (!candidate.Vote(params.hashGenesisBlock, vote, *electorate,
+                    static_cast<uint32_t>(tip->nHeight) + 1))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Vote rejected by treasury state rules");
+            DataStream payload;
+            payload << vote;
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("proposalid", vote.proposal_id.GetHex());
+            result.pushKV("voter", vote.voter_protx_hash.GetHex());
+            result.pushKV("payload", HexStr(payload));
+            return result;
+        }};
+}
 }
 void RegisterTreasuryRPCCommands(CRPCTable& t)
 {
@@ -181,6 +283,8 @@ void RegisterTreasuryRPCCommands(CRPCTable& t)
         {"treasury", &treasurygetproposal},
         {"treasury", &treasuryprepare},
         {"treasury", &treasuryauthorize},
+        {"treasury", &treasurycreateproposal},
+        {"treasury", &treasurycreatevote},
     };
     for (const auto& c : commands) t.appendCommand(c.name, &c);
 }
