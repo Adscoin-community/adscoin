@@ -162,6 +162,7 @@ public:
     bool SeedBaseCoinbase(const CBlockIndex* base, const CTransaction& coinbase);
 
     const Consensus::Params& ConsensusParams() const { return m_consensus_params; }
+    CEvoDB& TreasuryDatabase() { return m_evodb; }
     CDeterministicMNManager& DeterministicMNManager() { return m_dmnman; }
     llmq::CQuorumBlockProcessor& QuorumBlockProcessor() { return m_qblockman; }
     llmq::CQuorumSnapshotManager& QuorumSnapshotManager() { return m_qsnapman; }
