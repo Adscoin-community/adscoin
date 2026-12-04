@@ -52,18 +52,18 @@ inline uint256 AdNodeUpdateHash(const uint256& genesis, const CTransaction& tx,
 }
 
 // This checker is deliberately separate from ordinary UTXO validation.
-// Callers must supply the current sequence from candidate-local state and
-// must reject spends of all protected inputs before applying the update.
+// The sequence comes exclusively from candidate-local state. Callers must
+// reject spends of all protected inputs before applying the update.
 inline bool CheckAdNodeUpdate(const uint256& genesis, const CTransaction& tx,
-                              const AdNodeState& state, uint32_t current_sequence,
+                              const AdNodeState& state,
                               uint32_t height)
 {
     const auto p = DecodeAdNodeUpdate(tx);
     if (!p || genesis.IsNull() || !state.ValidShape() ||
         p->node_id != state.registration.Id(genesis) ||
-        height < state.registered_height ||
-        current_sequence == std::numeric_limits<uint32_t>::max() ||
-        p->sequence != current_sequence + 1 || tx.IsCoinBase() ||
+        height < state.registered_height || height < state.updated_height ||
+        state.update_sequence == std::numeric_limits<uint32_t>::max() ||
+        p->sequence != state.update_sequence + 1 || tx.IsCoinBase() ||
         tx.vin.empty() || tx.vout.empty() || HasAdEscrowOutput(tx) ||
         HasAdNodeBondOutput(tx)) return false;
     std::set<COutPoint> seen;
