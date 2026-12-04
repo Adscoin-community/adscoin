@@ -72,12 +72,22 @@ inline uint256 AdDeliveryKeyCommitment(const AdDeliveryKey& key)
     return h.GetHash();
 }
 
-// Snapshot must be resolved at the validated batch anchor. The policy
+struct AdAwardContext {
+    uint256 campaign_id;
+    uint256 anchor;
+    uint32_t anchor_height{0};
+    uint32_t epoch{0};
+    [[nodiscard]] bool ValidShape() const {
+        return !campaign_id.IsNull() && !anchor.IsNull() && anchor_height > 0;
+    }
+};
+
+// Snapshot must be resolved at the validated award anchor. The policy
 // authenticates publisher/placement ownership, opportunity uniqueness,
 // campaign terms, and the permitted time window. No policy means no award.
 template <typename Policy>
 [[nodiscard]] bool VerifyAdAuctionAward(const uint256& genesis, const AdAuctionAward& award,
-    const AdCampaignState& campaign, const AdPoADBatch& batch,
+    const AdCampaignState& campaign, const AdAwardContext& batch,
     const std::map<uint256, AdNodeState>& snapshot, Policy&& policy)
 {
     if (genesis.IsNull() || !award.ValidShape() || !campaign.ValidShape() ||
