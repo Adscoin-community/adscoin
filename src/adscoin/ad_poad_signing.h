@@ -79,6 +79,24 @@ public:
         }
         return it->second.votes.emplace(vote.member_index, vote).second;
     }
+    // Admit a fully authenticated certificate atomically, even if individual
+    // votes were never received. Caller validates every receipt first.
+    [[nodiscard]] bool AcceptCertificate(const uint256& genesis, const AdPoADBatch& batch,
+        const AdQuorum& quorum, const AdQuorumCertificate& cert,
+        const std::vector<AdDeliveryEvent>& events) {
+        if (tip.IsNull() || !batch.ValidShape() || events.size() != batch.count ||
+            events.size() > 256 || batch.anchor != quorum.anchor ||
+            batch.anchor_height != quorum.anchor_height || batch.Assignment(genesis) != quorum.assignment ||
+            cert.commitment != batch.Commitment(genesis) ||
+            !VerifyAdQuorumCertificate(genesis, quorum, cert)) return false;
+        auto it = pending.find(cert.commitment);
+        if (it != pending.end() && it->second.votes.size() >= AD_QUORUM_THRESHOLD) return false;
+        if (it == pending.end() && pending.size() >= MAX_PENDING) return false;
+        Pending entry{batch, events, quorum, {}};
+        for (const auto& vote : cert.signatures) entry.votes.emplace(vote.member_index, vote);
+        pending.insert_or_assign(cert.commitment, std::move(entry));
+        return true;
+    }
     [[nodiscard]] std::optional<AdQuorumCertificate> Complete(const uint256& genesis,
         const uint256& commitment) const {
         const auto it = pending.find(commitment);
