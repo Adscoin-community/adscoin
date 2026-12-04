@@ -4717,7 +4717,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             std::vector<uint8_t> bytes(static_cast<size_t>(size));
             vRecv.read(Span<std::byte>{reinterpret_cast<std::byte*>(bytes.data()), bytes.size()});
             if (adscoin::AdCreativeStore::Digest(bytes) != hash) return;
-            if (store.Read(hash) || store.Put(hash, bytes)) m_ad_creative_requests.erase(pending);
+            if (store.Put(hash, bytes, /*cache=*/true)) m_ad_creative_requests.erase(pending);
         }
         return;
     }

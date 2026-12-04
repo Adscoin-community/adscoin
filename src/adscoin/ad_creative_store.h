@@ -10,6 +10,7 @@
 #include <util/fs.h>
 #include <util/fs_helpers.h>
 #include <tinyformat.h>
+#include <algorithm>
 #include <cstdio>
 #include <optional>
 #include <vector>
@@ -20,19 +21,12 @@ namespace adscoin {
 class AdCreativeStore {
     fs::path root;
     static inline Mutex mutex;
-public:
-    static constexpr size_t MAX_BYTES = 1024 * 1024;
-    static constexpr uint64_t MAX_STORE_BYTES = 256 * 1024 * 1024;
-    explicit AdCreativeStore(const fs::path& datadir) : root(datadir / "adcreatives") {}
-    static uint256 Digest(const std::vector<uint8_t>& bytes) {
-        uint256 hash;
-        CSHA256().Write(bytes.data(), bytes.size()).Finalize(hash.begin());
-        return hash;
+    static bool IsHexName(const std::string& name, size_t offset, size_t count) {
+        return name.size() >= offset + count &&
+            std::all_of(name.begin() + offset, name.begin() + offset + count,
+                [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     }
-    [[nodiscard]] std::optional<std::vector<uint8_t>> Read(const uint256& hash) const {
-        if (hash.IsNull()) return std::nullopt;
-        LOCK(mutex);
-        const auto path = root / fs::u8path(hash.GetHex());
+    static std::optional<std::vector<uint8_t>> ReadFile(const fs::path& path, const uint256& hash) {
         std::error_code ec;
         const auto status = fs::symlink_status(path, ec);
         if (ec || !fs::is_regular_file(status)) return std::nullopt;
@@ -43,41 +37,71 @@ public:
         std::vector<uint8_t> bytes(static_cast<size_t>(size));
         const bool ok = std::fread(bytes.data(), 1, bytes.size(), file) == bytes.size() &&
             std::fgetc(file) == EOF && !std::ferror(file);
-        std::fclose(file);
-        if (!ok || Digest(bytes) != hash) return std::nullopt;
+        const bool closed = std::fclose(file) == 0;
+        if (!ok || !closed || Digest(bytes) != hash) return std::nullopt;
         return bytes;
     }
-    [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes) {
+public:
+    static constexpr size_t MAX_BYTES = 1024 * 1024;
+    static constexpr uint64_t MAX_STORE_BYTES = 256 * 1024 * 1024;
+    static constexpr uint64_t MAX_CACHE_BYTES = 64 * 1024 * 1024;
+    explicit AdCreativeStore(const fs::path& datadir) : root(datadir / "adcreatives") {}
+    static uint256 Digest(const std::vector<uint8_t>& bytes) {
+        uint256 hash;
+        CSHA256().Write(bytes.data(), bytes.size()).Finalize(hash.begin());
+        return hash;
+    }
+    [[nodiscard]] std::optional<std::vector<uint8_t>> Read(const uint256& hash) const {
+        if (hash.IsNull()) return std::nullopt;
+        LOCK(mutex);
+        auto original = ReadFile(root / fs::u8path(hash.GetHex()), hash);
+        if (original) return original;
+        return ReadFile(root / fs::u8path("cache-" + hash.GetHex()), hash);
+    }
+    [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes, bool cache = false) {
         if (hash.IsNull() || bytes.empty() || bytes.size() > MAX_BYTES || Digest(bytes) != hash)
             return false;
         LOCK(mutex);
         std::error_code ec;
-        fs::create_directories(root, ec);
+        // The fs wrapper deliberately deletes its error_code overload.
+        std::filesystem::create_directories(root, ec);
         if (ec || !fs::is_directory(fs::symlink_status(root, ec)) || ec) return false;
-        const auto path = root / fs::u8path(hash.GetHex());
-        uint64_t used{0};
-        bool already_present{false};
+        const auto original = root / fs::u8path(hash.GetHex());
+        const auto cached = root / fs::u8path("cache-" + hash.GetHex());
+        const auto& path = cache ? cached : original;
+        uint64_t used{0}, cache_used{0};
+        std::vector<fs::path> abandoned;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             const auto status = it->symlink_status(ec);
             if (ec || !fs::is_regular_file(status)) return false;
+            const auto name = fs::path(it->path().filename()).utf8string();
+            // No live writer can own a temporary file while this lock is held.
+            if (name.size() == 30 && name.compare(0, 10, ".creative-") == 0 &&
+                name.compare(26, 4, ".tmp") == 0 && IsHexName(name, 10, 16)) {
+                abandoned.emplace_back(it->path());
+                continue;
+            }
             const auto size = it->file_size(ec);
             if (ec || size > MAX_STORE_BYTES - used) return false;
             used += size;
-            if (it->path() != path || size != bytes.size()) continue;
-            // Idempotent uploads must succeed even when the store is full.
-            // Verify the existing bytes rather than trusting the filename.
-            FILE* existing = fsbridge::fopen(path, "rb");
-            if (!existing) return false;
-            std::vector<uint8_t> stored(bytes.size());
-            already_present = std::fread(stored.data(), 1, stored.size(), existing) == stored.size() &&
-                std::fgetc(existing) == EOF && !std::ferror(existing) && stored == bytes;
-            if (std::fclose(existing) != 0) return false;
+            if (name.size() == 70 && name.compare(0, 6, "cache-") == 0 &&
+                IsHexName(name, 6, 64)) cache_used += size;
         }
         if (ec) return false;
-        if (already_present) return true;
-        // Keep the temporary file within the physical quota even when
-        // replacing a corrupt object. Never evict an unrelated creative.
-        if (bytes.size() > MAX_STORE_BYTES - used) return false;
+        for (const auto& temp : abandoned) {
+            if (!fs::remove(temp, ec) || ec) return false;
+        }
+        // A valid original always satisfies a network cache request.
+        if (ReadFile(original, hash)) return true;
+        if (ReadFile(cached, hash)) {
+            if (cache) return true;
+            // Promote verified network data to permanent local storage without
+            // allocating another copy or charging the quota twice.
+            return RenameOver(cached, original);
+        }
+        if (bytes.size() > MAX_STORE_BYTES - used ||
+            (cache && (cache_used >= MAX_CACHE_BYTES || bytes.size() > MAX_CACHE_BYTES - cache_used)))
+            return false;
         const auto temp = root / fs::u8path(strprintf(".creative-%016x.tmp", GetRand<uint64_t>()));
         FILE* file = fsbridge::fopen(temp, "wb");
         if (!file) return false;
