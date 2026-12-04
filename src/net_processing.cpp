@@ -961,7 +961,13 @@ private:
     std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdEquivocationProof> m_ad_equivocation GUARDED_BY(g_msgproc_mutex);
     // Derived index: anchor order is challenge-deadline order under the chain policy.
-    std::set<std::pair<uint32_t, uint256>> m_ad_evidence_order GUARDED_BY(g_msgproc_mutex);
+    using AdEvidenceKey = std::pair<uint32_t, uint256>;
+    std::set<AdEvidenceKey> m_ad_evidence_order GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, std::set<AdEvidenceKey>> m_ad_evidence_by_node GUARDED_BY(g_msgproc_mutex);
+    // All but the earliest proof for each node are eligible redundant victims.
+    std::set<AdEvidenceKey> m_ad_evidence_redundant GUARDED_BY(g_msgproc_mutex);
+    void IndexAdEvidence(const uint256& node, const AdEvidenceKey& key) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    void UnindexAdEvidence(const uint256& node, const AdEvidenceKey& key) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
     std::optional<PoADSnapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
@@ -6634,6 +6640,30 @@ void PeerManagerImpl::FlushAdvertisingPoAD(bool final_save)
     }
 }
 
+void PeerManagerImpl::IndexAdEvidence(const uint256& node, const AdEvidenceKey& key)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    auto& keys = m_ad_evidence_by_node[node];
+    if (!keys.empty()) m_ad_evidence_redundant.insert(*keys.begin());
+    keys.insert(key);
+    m_ad_evidence_redundant.insert(key);
+    m_ad_evidence_redundant.erase(*keys.begin());
+    m_ad_evidence_order.insert(key);
+}
+
+void PeerManagerImpl::UnindexAdEvidence(const uint256& node, const AdEvidenceKey& key)
+{
+    AssertLockHeld(g_msgproc_mutex);
+    auto it = m_ad_evidence_by_node.find(node);
+    if (it != m_ad_evidence_by_node.end()) {
+        it->second.erase(key);
+        if (it->second.empty()) m_ad_evidence_by_node.erase(it);
+        else m_ad_evidence_redundant.erase(*it->second.begin());
+    }
+    m_ad_evidence_redundant.erase(key);
+    m_ad_evidence_order.erase(key);
+}
+
 bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db,
     const adscoin::AdDispatchPolicy& policy)
 {
@@ -6707,10 +6737,12 @@ bool PeerManagerImpl::RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& 
     m_ad_poad_prepare.Revalidate(genesis, validate);
     m_ad_poad_view.Revalidate(genesis, validate);
     m_ad_evidence_order.clear();
+    m_ad_evidence_by_node.clear();
+    m_ad_evidence_redundant.clear();
     for (auto it = m_ad_equivocation.begin(); it != m_ad_equivocation.end();) {
         if (!valid_evidence(it->second)) it = m_ad_equivocation.erase(it);
         else {
-            m_ad_evidence_order.emplace(it->second.slot.anchor_height, it->first);
+            IndexAdEvidence(it->second.slot.node_id, {it->second.slot.anchor_height, it->first});
             ++it;
         }
     }
@@ -7163,45 +7195,27 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                             policy->epochs, policy->min_verifier_age, slot, proof.context);
                     })) return false;
                 const auto key = std::make_pair(proof.slot.anchor_height, id);
+                std::optional<AdEvidenceKey> victim;
                 if (m_ad_equivocation.size() >= 4096) {
-                    // Keep the earliest actionable proof for each accused node
-                    // whenever possible. Multiple signed pairs against one bond
-                    // must not crowd out evidence against a different bond.
-                    std::map<uint256, size_t> counts;
-                    for (const auto& [stored_id, stored] : m_ad_equivocation)
-                        ++counts[stored.slot.node_id];
-                    const bool known_node = counts.count(proof.slot.node_id) != 0;
-                    auto victim = m_ad_evidence_order.end();
-                    for (auto it = m_ad_evidence_order.rbegin(); it != m_ad_evidence_order.rend(); ++it) {
-                        const auto found = m_ad_equivocation.find(it->second);
-                        if (found == m_ad_equivocation.end()) continue;
-                        const auto& accused = found->second.slot.node_id;
-                        if (known_node) {
-                            // Replace only a later proof for the same node.
-                            if (accused != proof.slot.node_id || !(key < *it)) continue;
-                        } else if (counts.at(accused) <= 1) {
-                            continue;
-                        }
-                        victim = std::prev(it.base());
-                        break;
+                    const auto known = m_ad_evidence_by_node.find(proof.slot.node_id);
+                    if (known != m_ad_evidence_by_node.end()) {
+                        const auto& last = *known->second.rbegin();
+                        if (key < last) victim = last;
+                    } else if (!m_ad_evidence_redundant.empty()) {
+                        victim = *m_ad_evidence_redundant.rbegin();
+                    } else if (!m_ad_evidence_order.empty() && key < *m_ad_evidence_order.rbegin()) {
+                        victim = *m_ad_evidence_order.rbegin();
                     }
-                    // If every node already has exactly one proof, prefer an
-                    // earlier deadline over the least urgent existing entry.
-                    if (victim == m_ad_evidence_order.end() && !known_node &&
-                        !m_ad_evidence_order.empty()) {
-                        const auto last = std::prev(m_ad_evidence_order.end());
-                        if (key < *last) victim = last;
+                    if (!victim) return false;
+                }
+                m_ad_equivocation.emplace(id, proof);
+                IndexAdEvidence(proof.slot.node_id, key);
+                if (victim) {
+                    const auto old = m_ad_equivocation.find(victim->second);
+                    if (old != m_ad_equivocation.end()) {
+                        UnindexAdEvidence(old->second.slot.node_id, *victim);
+                        m_ad_equivocation.erase(old);
                     }
-                    if (victim == m_ad_evidence_order.end()) return false;
-                    const auto evicted = victim->second;
-                    // Allocate the replacement before erasing the old proof.
-                    m_ad_equivocation.emplace(id, proof);
-                    m_ad_evidence_order.emplace(key);
-                    m_ad_equivocation.erase(evicted);
-                    m_ad_evidence_order.erase(victim);
-                } else {
-                    m_ad_equivocation.emplace(id, proof);
-                    m_ad_evidence_order.emplace(key);
                 }
                 m_ad_poad_dirty = true;
                 accepted_evidence.push_back(proof);
