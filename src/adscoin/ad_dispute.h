@@ -155,6 +155,9 @@ inline bool CheckAdDisputeResolution(const uint256& genesis, const CTransaction&
 class AdDisputeLedger {
     const uint256 genesis;
     AdCowMap<AdDisputeState> records;
+    std::map<uint256, AdDisputeState> changes;
+    uint256 parent_tip;
+    friend class AdDisputeDb;
     AdCowMap<std::set<uint256>> pending_by_campaign;
     using Deadlines = std::multimap<uint32_t, uint256>;
     std::shared_ptr<Deadlines> deadlines{std::make_shared<Deadlines>()};
@@ -220,6 +223,7 @@ public:
             state.resolution = state.TimeoutCommitment(genesis);
             state.resolved_height = height;
             records.Set(id, state);
+            changes.insert_or_assign(id, state);
         }
     }
     [[nodiscard]] bool BlocksSettlement(const uint256& id) const {
@@ -240,6 +244,7 @@ public:
         const auto state = BuildAdDispute(genesis, tx, award, campaign, reservation, height, resolve_by);
         if (!state || records.Contains(state->opening.award_id)) return false;
         records.Set(state->opening.award_id, *state);
+        changes.insert_or_assign(state->opening.award_id, *state);
         IndexPending(state->opening.award_id, *state);
         return true;
     }
@@ -256,12 +261,14 @@ public:
         if (!next.ValidShape()) return false;
         RemovePending(p->award_id, *found);
         records.Set(p->award_id, next);
+        changes.insert_or_assign(p->award_id, next);
         return true;
     }
     [[nodiscard]] std::optional<AdDisputeState> Read(const uint256& id) const {
         const auto* value = records.Find(id);
         return value ? std::optional<AdDisputeState>{*value} : std::nullopt;
     }
+    [[nodiscard]] const std::map<uint256, AdDisputeState>& Changes() const { return changes; }
     [[nodiscard]] std::map<uint256, AdDisputeState> Records() const { return records.Materialize(); }
 };
 }
