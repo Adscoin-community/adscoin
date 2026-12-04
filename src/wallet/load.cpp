@@ -41,7 +41,7 @@
 
 namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
-    node::NodeContext& node, const uint256& commitment, CAmount max_fee);
+    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee);
 
 namespace {
 struct AdvertisingSettlementWorker {
@@ -53,6 +53,7 @@ struct AdvertisingSettlementWorker {
         uint256 txid;
         uint256 claim;
         uint32_t confirmed_height{0};
+        std::vector<uint8_t> payload;
     };
     std::map<uint256, Retry> retry;
     struct Record {
@@ -62,12 +63,14 @@ struct AdvertisingSettlementWorker {
         uint32_t delay{0};
         uint256 claim;
         uint32_t confirmed_height{0};
+        std::vector<uint8_t> payload;
         SERIALIZE_METHODS(Record, obj) {
-            READWRITE(obj.commitment, obj.txid, obj.failures, obj.delay, obj.claim, obj.confirmed_height);
+            READWRITE(obj.commitment, obj.txid, obj.failures, obj.delay, obj.claim, obj.confirmed_height,
+                      LIMITED_VECTOR(obj.payload, adscoin::AdSettlement::MAX_WIRE_BYTES));
         }
     };
     struct Journal {
-        uint8_t version{2};
+        uint8_t version{3};
         uint256 genesis;
         uint256 wallet;
         std::vector<Record> records;
@@ -97,7 +100,7 @@ struct AdvertisingSettlementWorker {
             uint256 checksum;
             file >> checksum;
             if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
-                std::ferror(file.Get()) || journal.version != 2 ||
+                std::ferror(file.Get()) || journal.version != 3 ||
                 journal.genesis != Params().GetConsensus().hashGenesisBlock ||
                 journal.wallet != WalletId(name))
                 throw std::runtime_error{"Invalid settlement journal"};
@@ -105,7 +108,7 @@ struct AdvertisingSettlementWorker {
             for (const auto& entry : journal.records) {
                 if (entry.commitment.IsNull() || entry.failures > 6 || entry.delay > 1920) continue;
                 retry.emplace(entry.commitment, Retry{now + std::chrono::seconds{entry.delay},
-                    entry.failures, entry.txid, entry.claim, entry.confirmed_height});
+                    entry.failures, entry.txid, entry.claim, entry.confirmed_height, entry.payload});
             }
         } catch (const std::exception& e) {
             LogPrintf("Ignoring automatic settlement journal: %s\n", e.what());
@@ -123,7 +126,7 @@ struct AdvertisingSettlementWorker {
         for (const auto& [commitment, state] : retry) {
             const auto delay = std::chrono::duration_cast<std::chrono::seconds>(state.next - now).count();
             journal.records.push_back(Record{commitment, state.txid, state.failures,
-                static_cast<uint32_t>(std::clamp<int64_t>(delay, 0, 1920)), state.claim, state.confirmed_height});
+                static_cast<uint32_t>(std::clamp<int64_t>(delay, 0, 1920)), state.claim, state.confirmed_height, state.payload});
         }
         const auto dir = context.args->GetDataDirNet();
         const auto tmp = dir / fs::u8path(strprintf("adsettlement.%016x.tmp", GetRand<uint64_t>()));
@@ -154,7 +157,7 @@ struct AdvertisingSettlementWorker {
         }
         if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions()) return;
         if (!loaded) Load(context, name);
-        const auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
+        auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
         if (!ids) return;
         const auto now = Clock::now();
         // The claim index is authoritative even after later settlements of
@@ -192,6 +195,13 @@ struct AdvertisingSettlementWorker {
                 dirty = true;
             } else ++it;
         }
+        // Include archived, no-longer-confirmed certificates even if the
+        // network signing pool discarded them while they were confirmed.
+        for (const auto& [commitment, state] : retry) {
+            if (!state.confirmed_height && !state.payload.empty()) ids->push_back(commitment);
+        }
+        std::sort(ids->begin(), ids->end());
+        ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
         if (dirty && Save(context, name)) dirty = false;
         if (ids->empty()) { cursor.reset(); return; }
         auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
@@ -209,7 +219,7 @@ struct AdvertisingSettlementWorker {
             if (state.confirmed_height) continue;
             if (!state.txid.IsNull() && node->mempool->get(state.txid)) continue;
             if (now < state.next) continue;
-            if (state.claim.IsNull()) {
+            if (state.payload.empty()) {
                 const auto payload = node->peerman->GetAdvertisingPoAD(commitment);
                 if (!payload) continue;
                 try {
@@ -219,15 +229,17 @@ struct AdvertisingSettlementWorker {
                     if (!stream.empty() || !settlement.ValidShape() || settlement.events.empty() ||
                         settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) != commitment) continue;
                     state.claim = settlement.events.front().ClaimKey(Params().GetConsensus().hashGenesisBlock);
+                    state.payload = *payload;
                     // Persist before broadcasting so a crash cannot lose the claim reference.
                     if (!Save(context, name)) {
                         state.claim.SetNull();
+                        state.payload.clear();
                         dirty = true;
                         return;
                     }
                 } catch (const std::exception&) { continue; }
             }
-            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node, commitment, max_fee);
+            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node, state.payload, max_fee);
             if (submitted) {
                 state.txid = *submitted;
                 state.failures = 0;
