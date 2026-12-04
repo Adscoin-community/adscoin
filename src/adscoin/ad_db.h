@@ -30,12 +30,25 @@ class AdCampaignDb {
     CEvoDB& db;
     const uint256 genesis;
     static auto RecordKey(const uint256& id) {
-        return std::make_pair(std::string{"ads_ad_campaign_v2"}, id);
+        return std::make_pair(std::string{"ads_ad_campaign_v3"}, id);
     }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_undo_v2"}, block);
+        return std::make_pair(std::string{"ads_ad_undo_v3"}, block);
     }
-    static std::string TipKey() { return "ads_ad_tip_v2"; }
+    static bool ValidTransition(const AdCampaignState& previous, const AdCampaignState& next) {
+        if (!previous.IsOpen() || previous.registered_height != next.registered_height ||
+            next.settled < previous.settled || next.remaining >= previous.remaining ||
+            next.last_settlement_height < previous.last_settlement_height) return false;
+        if (next.settled == previous.settled) {
+            return next.IsRefunded() && next.refunded == previous.remaining &&
+                next.last_settlement_height == previous.last_settlement_height &&
+                next.last_settlement_txid == previous.last_settlement_txid;
+        }
+        // Settlement precedes expiry; refund cannot share its candidate block.
+        return !next.IsRefunded() && next.last_settlement_txid != previous.last_settlement_txid &&
+            next.escrow != previous.escrow;
+    }
+    static std::string TipKey() { return "ads_ad_tip_v3"; }
 
 public:
     AdCampaignDb(CEvoDB& database, const uint256& genesis_hash)
@@ -71,13 +84,11 @@ public:
         std::set<COutPoint> outpoints;
         for (const auto& [id, value] : changes) {
             if (id.IsNull() || !value.ValidShape() || value.campaign.Id(genesis) != id ||
-                !outpoints.insert(value.escrow).second) return false;
+                (value.IsOpen() && !outpoints.insert(value.escrow).second)) return false;
             const auto previous = Read(id);
             if (previous) {
-                if (previous->IsRefunded() || !value.IsRefunded() ||
-                    previous->escrow != value.escrow ||
-                    previous->registered_height != value.registered_height) return false;
-            } else if (value.IsRefunded()) {
+                if (!ValidTransition(*previous, value)) return false;
+            } else if (!value.IsOpen() || value.settled != 0) {
                 // Registration and expiry refund cannot occur at the same height.
                 return false;
             }
@@ -104,10 +115,8 @@ public:
             if (entry.id.IsNull() || !seen.insert(entry.id).second || !current) return false;
             if (entry.existed && (!entry.previous.ValidShape() ||
                 entry.previous.campaign.Id(genesis) != entry.id ||
-                entry.previous.IsRefunded() || !current->IsRefunded() ||
-                entry.previous.escrow != current->escrow ||
-                entry.previous.registered_height != current->registered_height)) return false;
-            if (!entry.existed && current->IsRefunded()) return false;
+                !ValidTransition(entry.previous, *current))) return false;
+            if (!entry.existed && (!current->IsOpen() || current->settled != 0)) return false;
             if (first_block && entry.existed) return false;
         }
         for (const auto& entry : undo.entries) {
