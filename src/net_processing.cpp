@@ -420,6 +420,8 @@ struct Peer {
     std::chrono::steady_clock::time_point m_ad_view_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<adscoin::AdPoADPreparePool::RelayCursor> m_ad_prepare_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_prepare_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+    std::optional<adscoin::AdAwardSigningPool::RelayCursor> m_ad_award_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_award_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<std::pair<uint32_t, uint256>> m_ad_evidence_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     std::chrono::steady_clock::time_point m_ad_evidence_next GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
     std::optional<uint256> m_ad_poad_relay_cursor GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
@@ -7752,6 +7754,54 @@ void PeerManagerImpl::RelayAdvertisingPoAD(CNode& node, Peer& peer)
         node.IsFeelerConn() || node.IsAddrFetchConn() || RejectIncomingTxs(node) ||
         m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
     const auto now = std::chrono::steady_clock::now();
+    // Replay authenticated awards independently of PoAD and evidence.
+    // Complete awards also recover peers that missed either partial signature.
+    if (now >= peer.m_ad_award_next) {
+        peer.m_ad_award_next = now + std::chrono::seconds{2};
+        std::optional<std::pair<adscoin::AdAwardSigningPool::RelayCursor,
+            adscoin::AdAwardSigningPool::RelayPayload>> item;
+        {
+            LOCK(cs_main);
+            const auto wall = GetTime<std::chrono::milliseconds>().count();
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            const auto& params = m_chainparams.GetConsensus();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (wall > 0 && tip && evo && evo->evodb &&
+                adscoin::AdvertisingScheduledAt(tip->nHeight, params)) {
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                try {
+                    if (policy) {
+                        const adscoin::AdPeerValidation validator(*evo->evodb,
+                            params.hashGenesisBlock, *tip, *policy, static_cast<uint64_t>(wall));
+                        if (validator.Ready()) {
+                            RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(),
+                                static_cast<uint64_t>(wall), policy->max_clock_skew_ms, validator);
+                            m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+                                static_cast<uint64_t>(wall), policy->max_clock_skew_ms, validator);
+                            item = m_ad_award_signing.Next(params.hashGenesisBlock,
+                                peer.m_ad_award_cursor, validator);
+                            if (!item) {
+                                peer.m_ad_award_cursor.reset();
+                                peer.m_ad_award_next = now + std::chrono::seconds{10};
+                            }
+                        }
+                    }
+                } catch (const EvoDbInconsistencyError& e) {
+                    LogPrint(BCLog::NET, "Advertising award replay unavailable: %s\n", e.what());
+                }
+            }
+        }
+        if (item && !node.fPauseSend && !node.fDisconnect) {
+            std::visit([&](const auto& payload) {
+                if (!m_ad_peer_cache.AdmitOutbound(GetSerializeSize(payload))) return;
+                if (item->first.second == 3)
+                    MakeAndPushMessage(node, NetMsgType::ADAWARD, payload);
+                else
+                    MakeAndPushMessage(node, NetMsgType::ADAWARDSIG, payload);
+                peer.m_ad_award_cursor = item->first;
+            }, item->second);
+        }
+    }
     // Small evidence messages have an independent paced cursor. Replay a
     // bounded batch below the receiver's per-peer message limit, leaving
     // room for live evidence and the other advertising message classes.

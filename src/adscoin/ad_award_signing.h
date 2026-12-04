@@ -5,6 +5,7 @@
 
 #include <adscoin/ad_peer_validation.h>
 #include <map>
+#include <variant>
 
 namespace adscoin {
 enum class AdAwardSignerRole : uint8_t { ADVERTISER = 1, EXCHANGE = 2 };
@@ -99,6 +100,36 @@ public:
         }
         pending.swap(updated);
         tip = next;
+    }
+
+    // Role 3 is a local cursor tag for a complete award, not a wire role.
+    using RelayCursor = std::pair<uint256, uint8_t>;
+    using RelayPayload = std::variant<AdAwardSignatureMessage, AdAwardPayload>;
+    [[nodiscard]] std::optional<std::pair<RelayCursor, RelayPayload>> Next(
+        const uint256& genesis, const std::optional<RelayCursor>& after,
+        const AdPeerValidation& validator) const
+    {
+        auto it = after ? pending.lower_bound(after->first) : pending.begin();
+        for (; it != pending.end(); ++it) {
+            const auto& [id, entry] = *it;
+            const uint8_t previous = after && after->first == id ? after->second : 0;
+            if (entry.advertiser && entry.exchange) {
+                if (previous < 3 && validator.Verify(entry.payload))
+                    return std::make_pair(RelayCursor{id, 3}, RelayPayload{entry.payload});
+                continue;
+            }
+            auto proposal = entry.payload;
+            proposal.award.advertiser_signature = {};
+            proposal.award.exchange_signature = {};
+            for (uint8_t role = 1; role <= 2; ++role) {
+                if (role <= previous || !(role == 1 ? entry.advertiser : entry.exchange)) continue;
+                AdAwardSignatureMessage message{1, role, proposal,
+                    role == 1 ? entry.payload.award.advertiser_signature : entry.payload.award.exchange_signature};
+                if (message.Verify(genesis, validator))
+                    return std::make_pair(RelayCursor{id, role}, RelayPayload{std::move(message)});
+            }
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] std::vector<AdAwardSignatureMessage> Save() const {
