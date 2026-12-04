@@ -85,6 +85,35 @@ public:
         }
         return it->second.votes.emplace(message.prepare.vote.member_index, message.prepare.vote).second;
     }
+    bool AcceptCertificate(const uint256& genesis, const AdQuorum& quorum,
+        const AdPoADProposal& proposal, const AdPoADPrepareCertificate& cert) {
+        if (!proposal.ValidShape() || cert.commitment != proposal.batch.Commitment(genesis) ||
+            quorum.anchor != proposal.batch.anchor || quorum.anchor_height != proposal.batch.anchor_height ||
+            quorum.assignment != proposal.batch.Assignment(genesis) ||
+            !VerifyAdPoADPrepareCertificate(genesis, quorum, cert)) return false;
+        const Key key{cert.commitment, cert.round};
+        auto it = entries.find(key);
+        auto victim = entries.end();
+        if (it == entries.end() && entries.size() >= 256) {
+            for (auto p = entries.begin(); p != entries.end(); ++p) {
+                if (p->second.votes.size() >= AD_POAD_PREPARE_THRESHOLD) continue;
+                if (victim == entries.end() || p->second.votes.size() < victim->second.votes.size())
+                    victim = p;
+            }
+            if (victim == entries.end()) return false;
+        }
+        Entry entry{proposal, {}};
+        if (it != entries.end()) {
+            for (const auto& [index, vote] : it->second.votes) {
+                if (VerifyAdPoADPrepare(genesis, quorum, AdPoADPrepare{1, cert.round, cert.commitment, vote}))
+                    entry.votes.emplace(index, vote);
+            }
+        }
+        for (const auto& vote : cert.signatures) entry.votes.insert_or_assign(vote.member_index, vote);
+        entries.insert_or_assign(key, std::move(entry));
+        if (victim != entries.end()) entries.erase(victim);
+        return true;
+    }
     std::optional<AdPoADPrepareCertificate> Complete(const uint256& genesis, const AdQuorum& quorum,
         const uint256& commitment, uint32_t round) const {
         const auto it = entries.find({commitment, round});
