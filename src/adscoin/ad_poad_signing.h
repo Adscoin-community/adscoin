@@ -188,6 +188,45 @@ public:
         }
         return result;
     }
+    // Compare only authenticated decisions for the identical historical
+    // slot. Different epochs or operator revisions are not equivocation.
+    [[nodiscard]] std::vector<AdEquivocationProof> Conflicts(
+        const uint256& genesis, const AdPoADBatch& batch, const AdQuorum& quorum,
+        const AdQuorumSignature& vote) const {
+        std::vector<AdEquivocationProof> result;
+        if (vote.member_index >= AD_QUORUM_SIZE || !batch.ValidShape() ||
+            batch.anchor != quorum.anchor || batch.anchor_height != quorum.anchor_height ||
+            batch.Assignment(genesis) != quorum.assignment) return result;
+        const auto& member = quorum.members[vote.member_index];
+        const AdVerifierSlot slot{quorum.anchor, quorum.assignment, member.id,
+            quorum.anchor_height, member.sequence};
+        const AdVerifierDecision current{batch.Commitment(genesis), vote.signature};
+        if (!VerifyAdVerifierDecision(genesis, slot, current, member.operator_key)) return result;
+        for (const auto& [id, entry] : pending) {
+            if (id == current.commitment || entry.quorum.anchor != slot.anchor ||
+                entry.quorum.anchor_height != slot.anchor_height ||
+                entry.quorum.assignment != slot.assignment) continue;
+            for (const auto& [index, previous] : entry.votes) {
+                const auto& other = entry.quorum.members[index];
+                if (other.id != member.id || other.sequence != member.sequence ||
+                    other.operator_key != member.operator_key) continue;
+                const AdVerifierDecision prior{id, previous.signature};
+                if (!VerifyAdVerifierDecision(genesis, slot, prior, member.operator_key)) continue;
+                AdEquivocationProof proof;
+                proof.slot = slot;
+                proof.context = AdSlashAssignment{1, batch.campaign_id, batch.epoch, batch.sequence};
+                proof.first = prior;
+                proof.second = current;
+                if (proof.second.commitment < proof.first.commitment)
+                    std::swap(proof.first, proof.second);
+                if (proof.ValidShape()) result.push_back(std::move(proof));
+                // One canonical pair is sufficient to demonstrate this offence.
+                if (!result.empty()) return result;
+            }
+        }
+        return result;
+    }
+
     [[nodiscard]] size_t VoteCount(const uint256& commitment) const {
         const auto it = pending.find(commitment);
         return it == pending.end() ? 0 : it->second.votes.size();
