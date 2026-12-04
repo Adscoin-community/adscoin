@@ -680,6 +680,7 @@ public:
     std::optional<std::vector<std::vector<uint8_t>>> ListAdvertisingEquivocationByDeadline(const std::optional<std::pair<uint32_t, uint256>>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint256>> ListAdvertisingPoAD(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingPoADPayloads(const std::optional<uint256>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<std::pair<uint64_t, uint256>, std::vector<uint8_t>>>> ListAdvertisingPoADPayloadsByDeadline(const std::optional<std::pair<uint64_t, uint256>>& after, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool RevalidateAdvertisingPoAD(const CBlockIndex& tip, CEvoDB& db, const adscoin::AdDispatchPolicy& policy) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -6836,6 +6837,70 @@ std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManager
             if (!result.empty() && stream.size() > MAX_PAGE_BYTES - bytes) break;
             bytes += stream.size();
             result.emplace_back(id, std::vector<uint8_t>(UCharCast(stream.data()),
+                UCharCast(stream.data()) + stream.size()));
+            if (bytes >= MAX_PAGE_BYTES) break;
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "PoAD queue unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<std::pair<uint64_t, uint256>, std::vector<uint8_t>>>> PeerManagerImpl::ListAdvertisingPoADPayloadsByDeadline(
+    const std::optional<std::pair<uint64_t, uint256>>& after, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (!tip || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return std::nullopt;
+        using Key = std::pair<uint64_t, uint256>;
+        std::vector<std::pair<Key, std::vector<uint8_t>>> result;
+        adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+        if (!state.IsAtTip(tip->GetBlockHash())) return std::nullopt;
+        auto candidate = state.Begin(*tip);
+        std::vector<Key> order;
+        for (const auto& id : m_ad_poad_signing.FourVoteCommitments(std::nullopt)) {
+            const auto* batch = m_ad_poad_signing.Batch(id);
+            const auto* events = m_ad_poad_signing.Events(id);
+            if (!batch || !events || events->empty()) continue;
+            const auto campaign = candidate->Market().ReadCampaign(batch->campaign_id);
+            if (!campaign || !campaign->IsOpen() || !campaign->campaign.expiry_height) continue;
+            uint64_t deadline = std::min<uint64_t>(campaign->campaign.expiry_height - 1,
+                uint64_t{batch->anchor_height} + policy->epochs.max_history_depth + 1);
+            bool available{true};
+            for (const auto& event : *events) {
+                const auto reservation = candidate->Market().ReadReservation(event.auction_id);
+                if (!reservation) { available = false; break; }
+                deadline = std::min<uint64_t>(deadline, reservation->expires_height);
+            }
+            const Key key{deadline, id};
+            if (available && deadline >= candidate->Height() && (!after || key > *after))
+                order.push_back(key);
+        }
+        std::sort(order.begin(), order.end());
+        // Limit both count and serialized bytes per snapshot. A first item
+        // is always allowed so the exclusive cursor can make progress.
+        static constexpr size_t MAX_PAGE_BYTES{4 * 1024 * 1024};
+        size_t bytes{0};
+        for (const auto& key : order) {
+            const auto& id = key.second;
+            if (result.size() >= std::min<size_t>(limit, 256)) break;
+            const auto cert = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock,
+                m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, id);
+            if (!cert) continue;
+            DataStream stream{};
+            stream << *cert;
+            if (!result.empty() && stream.size() > MAX_PAGE_BYTES - bytes) break;
+            bytes += stream.size();
+            result.emplace_back(key, std::vector<uint8_t>(UCharCast(stream.data()),
                 UCharCast(stream.data()) + stream.size()));
             if (bytes >= MAX_PAGE_BYTES) break;
         }

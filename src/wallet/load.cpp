@@ -299,7 +299,7 @@ struct AdvertisingSettlementWorker {
     std::optional<uint256> cursor;
     // Independent discovery cursor: a busy archived retry queue must not
     // pin discovery to the first 256 network certificates.
-    std::optional<uint256> discovery_cursor;
+    std::optional<std::pair<uint64_t, uint256>> discovery_cursor;
     struct Retry {
         Clock::time_point next;
         unsigned failures{0};
@@ -547,20 +547,22 @@ struct AdvertisingSettlementWorker {
         }
         if (!loaded) Load(context, name);
         if (!journal_readable) return;
-        auto page = node->peerman->ListAdvertisingPoADPayloads(discovery_cursor, 256);
+        auto page = node->peerman->ListAdvertisingPoADPayloadsByDeadline(discovery_cursor, 256);
         if (!page) return;
         if (page->empty() && discovery_cursor) {
             discovery_cursor.reset();
-            page = node->peerman->ListAdvertisingPoADPayloads(std::nullopt, 256);
+            page = node->peerman->ListAdvertisingPoADPayloadsByDeadline(std::nullopt, 256);
             if (!page) return;
         }
         // Keep the existing ID-based scheduling and cursor semantics while
         // transferring complete certificates in one bounded snapshot.
         auto ids = std::make_optional<std::vector<uint256>>();
         std::map<uint256, std::vector<uint8_t>> fetched;
-        for (auto& [commitment, payload] : *page) {
-            ids->push_back(commitment);
-            fetched.emplace(commitment, std::move(payload));
+        std::map<uint256, std::pair<uint64_t, uint256>> discovered_keys;
+        for (auto& [key, payload] : *page) {
+            ids->push_back(key.second);
+            discovered_keys.emplace(key.second, key);
+            fetched.emplace(key.second, std::move(payload));
         }
         // Advance discovery only as candidates are inspected below, not
         // merely because the network returned a page.
@@ -761,11 +763,11 @@ struct AdvertisingSettlementWorker {
             const auto commitment = *it;
             cursor = commitment;
             if (++it == ids->end()) it = ids->begin();
-            if (std::binary_search(discovered.begin(), discovered.end(), commitment)) {
+            if (discovered_keys.count(commitment)) {
                 inspected.insert(commitment);
                 while (discovery_progress < discovered.size() &&
                     inspected.count(discovered[discovery_progress])) {
-                    discovery_cursor = discovered[discovery_progress++];
+                    discovery_cursor = discovered_keys.at(discovered[discovery_progress++]);
                 }
             }
             if (!deadlines.count(commitment)) continue;
