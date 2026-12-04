@@ -1441,15 +1441,13 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
 
 // Called by the wallet scheduler. Never wait on validation callbacks here.
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
-    node::NodeContext& node, const uint256& commitment, CAmount max_fee)
+    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee)
 {
     if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
         !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||
         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return std::nullopt;
     try {
-        const auto payload = node.peerman->GetAdvertisingPoAD(commitment);
-        if (!payload) return std::nullopt;
-        const auto result = BuildAdvertisingSettlement(wallet, &node, HexStr(*payload),
+        const auto result = BuildAdvertisingSettlement(wallet, &node, HexStr(payload),
             COutPoint{}, true, true, 0, true, false, max_fee);
         LogPrint(BCLog::NET, "Automatic advertising settlement submitted: %s\n",
             result["txid"].get_str());
