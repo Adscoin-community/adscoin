@@ -59,7 +59,7 @@ inline bool CheckAdNodeUpdate(const uint256& genesis, const CTransaction& tx,
                               uint32_t height)
 {
     const auto p = DecodeAdNodeUpdate(tx);
-    if (!p || genesis.IsNull() || !state.ValidShape() || state.IsExited() ||
+    if (!p || genesis.IsNull() || !state.ValidShape() || !state.IsActive() ||
         p->node_id != state.registration.Id(genesis) ||
         height < state.registered_height || height < state.updated_height ||
         state.update_sequence == std::numeric_limits<uint32_t>::max() ||
