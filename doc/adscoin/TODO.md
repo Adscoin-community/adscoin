@@ -10,7 +10,8 @@
 - [ ] Verify DNS seeder with reachable AdsCoin nodes; deploy seed.ads.rin.vc after chain activation.
 - [x] Switch CBlockHeader::GetHash and all four base genesis constructors to RinHash; make dependency mandatory.
 - [x] Wire network magic, P2P/RPC/Tor ports, DNS seed, address prefixes and default data directories; remove inherited checkpoint/snapshot/assume-valid hashes and spork addresses.
-- [ ] Build and verify full Core; audit remaining X11 call sites, named devnet height-one genesis, activation rules, wallet replay and external mining tools.
+- [x] Full default Core and adapter build verified on 2026-12-04; AdsCoin CTest 5/5 passed, full inherited suite 124/185 passed (see build-verification-2026-12-04.md for scope and exact baseline).
+- [ ] Rebuild changes since the recorded verification; migrate incompatible inherited tests and audit remaining X11 call sites, named devnet height-one genesis, activation rules, wallet replay and external mining tools.
 - [x] Define integer-only 250 ADS / 2M-block subsidy schedule, 60/30/10 split and 1B money-range cap; add boundary tests.
 - [x] Replace historical difficulty-dependent issuance with transitional miner-only subsidy; disable new superblock subsidy accounting.
 - [x] Connect deterministic masternode payout construction to mining and validation, enforce distinct output matching, reserve unissued shares and remove legacy coinbase budget exceptions and platform subsidy.
@@ -26,7 +27,8 @@
 - [x] Enforce the closed treasury gate in ConnectBlock, DisconnectBlock and RollforwardBlock; use common reserved-type recognition, distinguish adapter DB errors via dedicated exceptions, add predicate regression test source.
 - [x] Correct misplaced treasury input rejection in sigop counting, guard input sum before addition, reserve disabled activation height and register dormant treasury profile on main/test; add activation boundary tests and local error guard.
 - [x] Use the existing bounded vector formatter for treasury proposal payouts; add wire-equivalence, count-boundary, truncation and trailing-byte regression test source; include treasury adapter headers in the normal bitcoin_node compilation target.
-- [ ] Compile and test all treasury adapters; wire active TreasuryBlockContext before UpdateCoins, stage after validation, DisconnectBlock undo and fJustCheck rollback; catch/classify local DB failures at chainstate boundaries; integrate mempool, ReplayBlocks, VerifyDB, snapshot/reindex and activation; verify quorum index coverage and parser allocation bounds.
+- [x] Wire scheduled governance-only proposal/vote admission into contextual and special transaction validation, run TreasuryBlockContext before UpdateCoins, stage after validation, restore block undo and remove activation tip on disconnect; leave spend and funding closed.
+- [ ] Complete governance runtime integration: exercise fJustCheck and VerifyDB rollback, classify local DB errors, mempool, block templates, ReplayBlocks and snapshot/reindex; enable and exercise on regtest, then add spend activation and issuance. Verify quorum index coverage and parser allocation bounds.
 - [ ] Implement consensus-governed treasury UTXO and spending rules; treasury remains unissued and no retroactive issuance is authorized.
 - [x] Implement integer-only per-block 24-interval difficulty retarget with bounded scaling and canonical compact target checks; add arithmetic tests.
 - [ ] Run difficulty tests, migrate inherited historical vectors, simulate low-hashrate, timestamp manipulation, testnet escape recovery and abrupt hash-rate changes; review bootstrap powLimit and run full subsidy/issuance regression suite.
@@ -51,4 +53,4 @@
 - [ ] Run adversarial consensus, integration, performance and testnet tests; external audit and legal review.
 - [ ] Enable public mainnet only after all launch gates pass.
 
-Core source now uses the independent base genesis and RinHash. Node startup is intentionally disabled until the remaining consensus migration is complete. Offline tools remain available. No full Core build/test claim. Transitional miner/masternode reward is not final tokenomics. Treasury remains unissued.
+Core source now uses the independent base genesis and RinHash. Node startup is intentionally disabled until the remaining consensus migration is complete. Offline tools remain available. Recorded full Core build and test results exist (2026-12-04); subsequent commits require incremental verification. Transitional miner/masternode reward is not final tokenomics. Treasury remains unissued.
