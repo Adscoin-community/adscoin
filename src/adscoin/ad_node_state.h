@@ -3,6 +3,7 @@
 #ifndef ADSCOIN_AD_NODE_STATE_H
 #define ADSCOIN_AD_NODE_STATE_H
 #include <adscoin/ad_node_update.h>
+#include <adscoin/ad_node_exit.h>
 #include <functional>
 #include <map>
 #include <utility>
@@ -49,6 +50,21 @@ public:
         state->current_operator_key = payload->operator_key;
         state->current_service_hash = payload->service_hash;
         if (!state->ValidShape()) return false;
+        changes.insert_or_assign(payload->node_id, *state);
+        return true;
+    }
+
+    [[nodiscard]] bool Exit(const CTransaction& tx, uint32_t height,
+                            std::optional<uint32_t> exit_not_before,
+                            const CCoinsViewCache& view) {
+        const auto payload = DecodeAdNodeExit(tx);
+        if (!payload) return false;
+        auto state = Read(payload->node_id);
+        if (!state || !CheckAdNodeExit(genesis, tx, *state, height, exit_not_before, view))
+            return false;
+        state->exit_txid = tx.GetHash().ToUint256();
+        state->exited_height = height;
+        if (!state->IsExited() || !state->ValidShape()) return false;
         changes.insert_or_assign(payload->node_id, *state);
         return true;
     }
