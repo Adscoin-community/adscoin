@@ -15,7 +15,6 @@ class AdPendingView {
     std::unique_ptr<AdChainState::Candidate> candidate;
     const CCoinsViewCache& confirmed;
     std::set<COutPoint> spent;
-    bool failed{false};
 public:
     AdPendingView(CEvoDB& database, const Consensus::Params& params,
                   const CBlockIndex& parent, const CCoinsViewCache& coins)
@@ -24,18 +23,34 @@ public:
         if (policy && db.IsAtTip(parent.GetBlockHash()))
             candidate = db.Begin(parent);
     }
-    [[nodiscard]] bool Ready() const { return candidate && !failed; }
+    [[nodiscard]] bool Ready() const { return bool(candidate); }
+    [[nodiscard]] bool ApplyPackage(const std::vector<CTransactionRef>& actions) {
+        if (!Ready()) return false;
+        auto previous = candidate->Fork();
+        if (!previous) return false;
+        auto previous_spent = spent;
+        for (const auto& tx : actions) {
+            if (!tx || !Apply(*tx)) {
+                candidate = std::move(previous);
+                spent = std::move(previous_spent);
+                return false;
+            }
+        }
+        return true;
+    }
     [[nodiscard]] bool Apply(const CTransaction& tx) {
         if (!Ready() || !IsAdTransaction(tx) || tx.IsCoinBase()) return false;
-        // Poison the projection on failure. A caller can rebuild from its
-        // accepted prefix instead of relying on partial transition rollback.
-        failed = true;
+        // Validate against a private copy and publish only on success.
+        auto trial = candidate->Fork();
+        if (!trial) return false;
+        std::set<COutPoint> inputs;
         for (const auto& in : tx.vin) {
             if (in.prevout.IsNull() || confirmed.AccessCoin(in.prevout).IsSpent() ||
-                !spent.insert(in.prevout).second) return false;
+                spent.count(in.prevout) || !inputs.insert(in.prevout).second) return false;
         }
-        if (!ProcessAdTransaction(*candidate, tx, confirmed, genesis, *policy)) return false;
-        failed = false;
+        if (!ProcessAdTransaction(*trial, tx, confirmed, genesis, *policy)) return false;
+        candidate = std::move(trial);
+        spent.insert(inputs.begin(), inputs.end());
         return true;
     }
 };
