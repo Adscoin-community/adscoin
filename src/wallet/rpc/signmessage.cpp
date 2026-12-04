@@ -854,8 +854,8 @@ RPCHelpMan signadvertisingdelegation()
         "Prepare or co-sign a delivery delegation for a confirmed award. Both advertiser and publisher must authorize the identical replacement. This certificate alone does not yet authorize consensus settlement.",
         {
             {"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed award ID"},
-            {"replacement", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Replacement delivery node"},
-            {"key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Replacement registered Ed25519 public key"},
+            {"replacement", RPCArg::Type::STR, RPCArg::Optional::NO, "Replacement delivery node, or auto to use the publisher wallet failover suggestion"},
+            {"key", RPCArg::Type::STR, RPCArg::Optional::NO, "Replacement registered Ed25519 public key, or auto with automatic replacement"},
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "advertiser or publisher"},
             {"previous", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Existing delegation to co-sign"},
         },
@@ -871,14 +871,44 @@ RPCHelpMan signadvertisingdelegation()
             auto* node = EnsureWalletContext(request.context).node_context;
             if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
             const auto award_id = ParseHashV(request.params[0], "award");
-            const auto replacement = ParseHashV(request.params[1], "replacement");
-            const auto key_hex = request.params[2].get_str();
             const auto role = request.params[3].get_str();
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            const bool automatic = request.params[1].get_str() == "auto";
+            uint256 replacement;
+            std::string key_hex;
+            std::optional<std::map<uint256, adscoin::AdDeliveryKey>> live;
+            if (automatic) {
+                if (role != "publisher" || !request.params[4].isNull() || request.params[2].get_str() != "auto")
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Automatic replacement is only for a new publisher authorization");
+                if (!node->peerman) throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+                const auto snapshot = node->peerman->LiveAdvertisingDeliveryKeys();
+                if (!snapshot || snapshot->empty())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Live delivery routes unavailable");
+                live.emplace(snapshot->begin(), snapshot->end());
+                std::vector<uint8_t> payload;
+                {
+                    LOCK(wallet->cs_wallet);
+                    WalletBatch journal(wallet->GetDatabase());
+                    if (!journal.ReadAdFailoverSuggestion(genesis, award_id, payload))
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Failover journal unreadable");
+                }
+                if (payload.empty())
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "No saved failover suggestion");
+                adscoin::AdDeliveryKey suggested_key{};
+                DataStream wire{Span<const uint8_t>{payload}};
+                wire >> replacement >> suggested_key;
+                if (!wire.empty() || replacement.IsNull() || !live->count(replacement) ||
+                    live->at(replacement) != suggested_key)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Suggested replacement is no longer live");
+                key_hex = HexStr(suggested_key);
+            } else {
+                replacement = ParseHashV(request.params[1], "replacement");
+                key_hex = request.params[2].get_str();
+            }
             if (key_hex.size() != 64 || (role != "advertiser" && role != "publisher"))
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid key or role");
             const auto key = TryParseHex<unsigned char>(key_hex);
             if (!key || key->size() != 32) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery key");
-            const auto genesis = Params().GetConsensus().hashGenesisBlock;
             adscoin::AdDeliveryDelegation delegation;
             const bool previous = !request.params[4].isNull();
             if (previous) {
@@ -914,6 +944,11 @@ RPCHelpMan signadvertisingdelegation()
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Award already has a confirmed delegation");
             const auto award = awards.Read(award_id);
             if (!award) throw JSONRPCError(RPC_INVALID_PARAMETER, "Award unavailable");
+            if (automatic && ((live->count(award->award.delivery_id) &&
+                live->at(award->award.delivery_id) == award->award.delivery_key) ||
+                static_cast<uint64_t>(now) < award->award.earliest_ms ||
+                static_cast<uint64_t>(now) >= award->award.latest_ms))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Original route recovered or award is outside delivery window");
             const auto campaign = campaigns.Read(award->award.campaign_id);
             const auto reservation = reservations.ReadRecord(block, award_id);
             const auto dispute = disputes.ReadRecord(block, award_id);
@@ -935,6 +970,9 @@ RPCHelpMan signadvertisingdelegation()
                 delegation.ends_ms = award->award.latest_ms;
                 std::copy(key->begin(), key->end(), delegation.replacement_key.begin());
             }
+            if (delegation.anchor_height > static_cast<uint32_t>(tip->nHeight) ||
+                static_cast<uint64_t>(now) >= delegation.ends_ms)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Delegation anchor or time window expired");
             const auto* anchor = tip->GetAncestor(static_cast<int>(delegation.anchor_height));
             if (!anchor || anchor->GetBlockHash() != delegation.anchor ||
                 !delegation.Matches(genesis, award->award, *replacement_state, award->recorded_height))
