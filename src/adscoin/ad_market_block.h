@@ -34,8 +34,8 @@ public:
           campaign_db(c), award_db(a), claim_db(p), reservation_db(r), dispute_db(d),
           campaigns([&c](const uint256& id) { return c.Read(id); }),
           awards(a, chain_genesis, candidate_parent), claims(p, candidate_parent),
-          reservations(chain_genesis, r.Read(candidate_parent)),
-          disputes(chain_genesis, d.Read(candidate_parent)) {
+          reservations(r.BeginLedger(candidate_parent)),
+          disputes(d.BeginLedger(candidate_parent)) {
         if (genesis.IsNull() || height == 0 || !c.IsAtTip(parent) ||
             !a.IsAtTip(parent) || !p.IsAtTip(parent) || !reservations.Valid())
             throw EvoDbInconsistencyError("Advertising market parent mismatch");
