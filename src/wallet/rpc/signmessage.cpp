@@ -18,6 +18,8 @@
 #include <rpc/util.h>
 #include <util/message.h>
 #include <wallet/rpc/util.h>
+#include <chrono>
+#include <map>
 #include <wallet/wallet.h>
 
 #include <univalue.h>
@@ -458,6 +460,118 @@ static void ApplyAdvertisingView(CWallet& wallet, const node::NodeContext* node,
             return durable.AdvanceCertified(params.hashGenesisBlock, quorum, certificate);
         }))
         throw JSONRPCError(RPC_WALLET_ERROR, "View certificate or durable transition rejected");
+}
+
+// Recovery scheduling is keyed by assignment, not proposal commitment:
+// competing proposals must share one timeout and one durable vote.
+bool TryAutomaticAdvertisingRecovery(CWallet& wallet, node::NodeContext& node,
+    const uint256& id, const std::vector<uint8_t>& bytes,
+    std::map<uint256, std::pair<uint32_t, std::chrono::steady_clock::time_point>>& deadlines)
+{
+    if (!node.peerman || !node.chainman || wallet.IsLocked() ||
+        wallet.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+    try {
+        DataStream input{Span<const uint8_t>{bytes}};
+        const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
+            input, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
+        if (!proposal || !proposal->ValidShape()) return false;
+        adscoin::AdPoADRoundState durable;
+        uint256 key;
+        uint256 genesis;
+        {
+            LOCK(cs_main);
+            const auto* tip = node.chainman->ActiveChain().Tip();
+            const auto& params = Params().GetConsensus();
+            genesis = params.hashGenesisBlock;
+            auto* evo = node.chainman->ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb || node.chainman->IsInitialBlockDownload() ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return false;
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdChainState state(*evo->evodb, genesis);
+            if (!policy || !state.IsAtTip(tip->GetBlockHash())) return false;
+            auto candidate = state.Begin(*tip);
+            const auto checked = adscoin::ValidateAdPoADProposal(genesis, *candidate, *policy, *proposal);
+            if (!checked) return false;
+            const auto& quorum = checked->quorum;
+            const auto member = std::find_if(quorum.members.begin(), quorum.members.end(),
+                [&](const auto& m) { return m.id == id; });
+            if (member == quorum.members.end()) return false;
+            const adscoin::AdVerifierSlot slot{quorum.anchor, quorum.assignment, member->id,
+                quorum.anchor_height, member->sequence};
+            key = adscoin::AdVerifierJournalKey(genesis, slot);
+            LOCK(wallet.cs_wallet);
+            WalletBatch journal(wallet.GetDatabase());
+            uint256 decision;
+            if (!journal.ReadAdVerifierDecision(key, decision) ||
+                !journal.ReadAdPoADRound(key, durable)) return false;
+            if (!decision.IsNull() || !durable.finalized.IsNull()) {
+                deadlines.erase(key);
+                return false;
+            }
+        }
+        if (durable.round == std::numeric_limits<uint32_t>::max()) return false;
+        const auto next = durable.round + 1;
+        // Apply a collected certificate immediately, even if the local
+        // timeout has not yet elapsed. No peer call holds wallet/chain locks.
+        if (const auto cert_bytes = node.peerman->GetAdvertisingViewCertificate(bytes, next)) {
+            DataStream cert_input{Span<const uint8_t>{*cert_bytes}};
+            const auto cert = adscoin::DecodeAdPeerPayload<adscoin::AdPoADViewCertificate>(cert_input, 4096);
+            if (cert && cert->next_round == next) {
+                ApplyAdvertisingView(wallet, &node, id, *proposal, *cert);
+                deadlines.erase(key);
+                return true;
+            }
+        }
+        const auto commitment = proposal->batch.Commitment(genesis);
+        const auto now = std::chrono::steady_clock::now();
+        // Bound local scheduling metadata independently of network pools.
+        if (!deadlines.count(key) && deadlines.size() >= 256) {
+            const auto oldest = std::min_element(deadlines.begin(), deadlines.end(),
+                [](const auto& a, const auto& b) { return a.second.second < b.second.second; });
+            deadlines.erase(oldest);
+        }
+        const auto delay = std::chrono::seconds{60 * (1U << std::min(durable.round, 4U))};
+        auto [it, inserted] = deadlines.try_emplace(key, std::make_pair(durable.round, now + delay));
+        if (!inserted && it->second.first != durable.round)
+            it->second = {durable.round, now + delay};
+        if (!durable.view_target && now < it->second.second) {
+            // Recovered rounds use the same durable prepare reservation as
+            // round zero. Never replace an already prepared or locked value.
+            if (durable.round && (durable.locked.IsNull() || durable.locked == commitment) &&
+                (durable.prepared.IsNull() || durable.prepared == commitment)) {
+                const auto vote = SignAdvertisingPrepare(wallet, &node, id, *proposal, durable.round);
+                DataStream output{};
+                output << vote;
+                return !node.peerman->SubmitAdvertising(NetMsgType::ADPOADPREP, output);
+            }
+            return false;
+        }
+        // A completed prepare quorum for this proposal gets a chance to
+        // finalize before the worker abandons its current round.
+        if (!durable.view_target && node.peerman->GetAdvertisingPrepareCertificate(bytes, commitment, durable.round)) {
+            it->second.second = now + std::chrono::seconds{30};
+            return false;
+        }
+        std::optional<adscoin::AdPoADPrepareCertificate> lock;
+        const auto& locked = durable.view_target ? durable.view_lock : durable.locked;
+        const auto lock_round = durable.view_target ? durable.view_lock_round : durable.lock_round;
+        if (!locked.IsNull()) {
+            const auto proof = node.peerman->GetAdvertisingPrepareCertificate(bytes, locked, lock_round);
+            if (!proof) return false;
+            DataStream proof_input{Span<const uint8_t>{*proof}};
+            lock = adscoin::DecodeAdPeerPayload<adscoin::AdPoADPrepareCertificate>(proof_input, 512);
+            if (!lock) return false;
+        }
+        const auto vote = SignAdvertisingView(wallet, &node, id, *proposal, next, lock);
+        DataStream output{};
+        output << vote;
+        return !node.peerman->SubmitAdvertising(NetMsgType::ADPOADVIEW, output);
+    } catch (const UniValue&) {
+        return false;
+    } catch (const std::exception& e) {
+        LogPrint(BCLog::NET, "Automatic PoAD recovery deferred: %s\n", e.what());
+        return false;
+    }
 }
 
 RPCHelpMan changeadvertisingpoadview()
