@@ -304,6 +304,7 @@ inline constexpr const char* ADREQUEST{"adrequest"};
 inline constexpr const char* ADBID{"adbid"};
 inline constexpr const char* ADAWARD{"adaward"};
 inline constexpr const char* ADAWARDSIG{"adawardsig"};
+inline constexpr const char* ADPOADPROP{"adpoadprop"};
 inline constexpr const char* ADPOADVOTE{"adpoadvote"};
 inline constexpr const char* ADPOADCERT{"adpoadcert"};
 }; // namespace NetMsgType
@@ -393,6 +394,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADAWARD,
     NetMsgType::ADAWARDSIG,
     NetMsgType::ADPOADCERT,
+    NetMsgType::ADPOADPROP,
     NetMsgType::ADPOADVOTE,
 })};
 
