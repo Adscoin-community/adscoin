@@ -55,6 +55,14 @@ public:
             throw EvoDbInconsistencyError("Invalid advertising award index");
         return record;
     }
+    // Read the existing per-block award index, including after restart.
+    // This is a read-only local discovery API, not a new consensus index.
+    [[nodiscard]] std::vector<uint256> AwardsInBlock(const uint256& block, uint32_t height) const {
+        AdAwardUndo undo;
+        if (!db.Read(UndoKey(block), undo) || undo.height != height)
+            throw EvoDbInconsistencyError("Unreadable advertising award block index");
+        return undo.ids;
+    }
     [[nodiscard]] bool OpportunityUsed(const uint256& opportunity) const {
         uint256 id;
         const auto key = OpportunityKey(opportunity);

@@ -674,6 +674,7 @@ public:
     void RelayInv(const CInv& inv, const int minProtoVersion) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
+    void PrefetchAdvertisingCreatives() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -954,6 +955,12 @@ private:
         std::set<NodeId> peers;
     };
     std::map<uint256, CreativeRequest> m_ad_creative_requests GUARDED_BY(g_msgproc_mutex);
+    // Scheduler-owned discovery and retry state. Rebuilt from confirmed
+    // awards on startup, without a separate persistent queue.
+    std::map<uint256, std::chrono::steady_clock::time_point> m_ad_creative_retry;
+    uint256 m_ad_creative_scan_tip;
+    uint32_t m_ad_creative_scan_height{0};
+    size_t m_ad_creative_scan_offset{0};
     std::chrono::steady_clock::time_point m_ad_creative_send_next GUARDED_BY(g_msgproc_mutex){};
     void PruneCreativeRequests(std::chrono::steady_clock::time_point now)
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
@@ -2355,6 +2362,7 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman, BanMan* ba
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 {
     scheduler.scheduleEvery([this] { FlushAdvertisingPoAD(false); }, std::chrono::seconds{30});
+    scheduler.scheduleEvery([this] { PrefetchAdvertisingCreatives(); }, std::chrono::seconds{2});
     // Stale tip checking and peer eviction are on two different timers, but we
     // don't want them to get out of sync due to drift in the scheduler, so we
     // combine them in one function and schedule at the quicker (peer-eviction)
@@ -6591,6 +6599,82 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
     }
 
     return true;
+}
+
+void PeerManagerImpl::PrefetchAdvertisingCreatives()
+{
+    const auto configured = gArgs.GetArg("-addeliverynode", "");
+    if (configured.size() != 64 || !IsHex(configured) ||
+        m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload()) return;
+    const auto delivery = uint256S(configured);
+    if (delivery.IsNull()) return;
+    const auto now = std::chrono::steady_clock::now();
+    std::map<uint256, uint64_t> active;
+    try {
+        LOCK(cs_main);
+        const auto* tip = m_chainman.ActiveChain().Tip();
+        const auto& params = m_chainparams.GetConsensus();
+        auto* evo = m_chainman.ActiveEvoIfLoaded();
+        const auto wall = GetTime<std::chrono::milliseconds>().count();
+        if (!tip || !evo || !evo->evodb || wall <= 0 ||
+            !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        if (!policy) return;
+        adscoin::AdAwardDb awards(*evo->evodb, params.hashGenesisBlock);
+        if (!awards.IsAtTip(tip->GetBlockHash())) return;
+        const auto height = static_cast<uint32_t>(tip->nHeight);
+        const auto floor = std::max(policy->epochs.activation_height,
+            height > policy->epochs.award_lifetime ? height - policy->epochs.award_lifetime : 0U);
+        if (m_ad_creative_scan_tip != tip->GetBlockHash() ||
+            m_ad_creative_scan_height < floor || m_ad_creative_scan_height > height) {
+            m_ad_creative_scan_tip = tip->GetBlockHash();
+            m_ad_creative_scan_height = height;
+            m_ad_creative_scan_offset = 0;
+        }
+        // Scan a bounded page backwards. Keep the cursor within a block
+        // so large blocks cannot hide awards behind a per-tick limit.
+        size_t visited{0};
+        size_t blocks{0};
+        while (visited < 128 && blocks < 16) {
+            const auto* index = tip->GetAncestor(static_cast<int>(m_ad_creative_scan_height));
+            if (!index) break;
+            const auto ids = awards.AwardsInBlock(index->GetBlockHash(), m_ad_creative_scan_height);
+            while (m_ad_creative_scan_offset < ids.size() && visited < 128) {
+                const auto record = awards.Read(ids[m_ad_creative_scan_offset++]);
+                ++visited;
+                if (!record || record->award.delivery_id != delivery ||
+                    record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
+                active.emplace(record->award.creative_hash, record->award.latest_ms);
+            }
+            if (m_ad_creative_scan_offset < ids.size()) break;
+            m_ad_creative_scan_offset = 0;
+            ++blocks;
+            if (m_ad_creative_scan_height == floor) {
+                m_ad_creative_scan_height = height;
+                break;
+            }
+            --m_ad_creative_scan_height;
+        }
+    } catch (const std::exception& e) {
+        LogPrint(BCLog::NET, "Creative prefetch discovery deferred: %s\n", e.what());
+        return;
+    }
+    // Never perform disk reads or network sends while holding cs_main.
+    for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {
+        if (it->second + std::chrono::minutes{5} < now) it = m_ad_creative_retry.erase(it);
+        else ++it;
+    }
+    size_t attempted{0};
+    for (const auto& [hash, deadline] : active) {
+        if (attempted >= 4) break;
+        const auto retry = m_ad_creative_retry.find(hash);
+        if (retry != m_ad_creative_retry.end() && retry->second > now) continue;
+        if (retry == m_ad_creative_retry.end() && m_ad_creative_retry.size() >= 4096) continue;
+        ++attempted;
+        const bool present = adscoin::AdCreativeStore(gArgs.GetDataDirNet()).Read(hash).has_value();
+        if (!present) (void)RequestAdvertisingCreative(hash);
+        m_ad_creative_retry[hash] = now + (present ? std::chrono::seconds{120} : std::chrono::seconds{25});
+    }
 }
 
 bool PeerManagerImpl::RequestAdvertisingCreative(const uint256& hash)
