@@ -7,6 +7,12 @@
 #include <wallet/load.h>
 #include <node/context.h>
 #include <net_processing.h>
+#include <txmempool.h>
+#include <chainparams.h>
+#include <hash.h>
+#include <streams.h>
+#include <util/fs_helpers.h>
+#include <random.h>
 #include <util/moneystr.h>
 #include <map>
 #include <optional>
@@ -31,7 +37,7 @@
 #include <system_error>
 
 namespace wallet {
-bool TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
+std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const uint256& commitment, CAmount max_fee);
 
 namespace {
@@ -41,8 +47,95 @@ struct AdvertisingSettlementWorker {
     struct Retry {
         Clock::time_point next;
         unsigned failures{0};
+        uint256 txid;
     };
     std::map<uint256, Retry> retry;
+    struct Record {
+        uint256 commitment;
+        uint256 txid;
+        uint32_t failures{0};
+        uint32_t delay{0};
+        SERIALIZE_METHODS(Record, obj) {
+            READWRITE(obj.commitment, obj.txid, obj.failures, obj.delay);
+        }
+    };
+    struct Journal {
+        uint8_t version{1};
+        uint256 genesis;
+        uint256 wallet;
+        std::vector<Record> records;
+        SERIALIZE_METHODS(Journal, obj) {
+            READWRITE(obj.version, obj.genesis, obj.wallet, LIMITED_VECTOR(obj.records, 256));
+        }
+    };
+    bool loaded{false};
+    bool dirty{false};
+
+    static uint256 WalletId(const std::string& name)
+    {
+        HashWriter writer;
+        writer << std::string_view{"AdsCoin/SettlementWorker/v1"} << name;
+        return writer.GetHash();
+    }
+
+    void Load(WalletContext& context, const std::string& name)
+    {
+        const auto path = context.args->GetDataDirNet() / "adsettlement.dat";
+        AutoFile file{fsbridge::fopen(path, "rb")};
+        if (file.IsNull()) { loaded = true; return; }
+        try {
+            Journal journal;
+            HashVerifier verifier{file};
+            verifier >> journal;
+            uint256 checksum;
+            file >> checksum;
+            if (checksum != verifier.GetHash() || std::fgetc(file.Get()) != EOF ||
+                std::ferror(file.Get()) || journal.version != 1 ||
+                journal.genesis != Params().GetConsensus().hashGenesisBlock ||
+                journal.wallet != WalletId(name))
+                throw std::runtime_error{"Invalid settlement journal"};
+            const auto now = Clock::now();
+            for (const auto& entry : journal.records) {
+                if (entry.commitment.IsNull() || entry.failures > 6 || entry.delay > 1920) continue;
+                retry.emplace(entry.commitment, Retry{now + std::chrono::seconds{entry.delay},
+                    entry.failures, entry.txid});
+            }
+        } catch (const std::exception& e) {
+            LogPrintf("Ignoring automatic settlement journal: %s\n", e.what());
+            retry.clear();
+        }
+        loaded = true;
+    }
+
+    bool Save(WalletContext& context, const std::string& name)
+    {
+        Journal journal;
+        journal.genesis = Params().GetConsensus().hashGenesisBlock;
+        journal.wallet = WalletId(name);
+        const auto now = Clock::now();
+        for (const auto& [commitment, state] : retry) {
+            const auto delay = std::chrono::duration_cast<std::chrono::seconds>(state.next - now).count();
+            journal.records.push_back(Record{commitment, state.txid, state.failures,
+                static_cast<uint32_t>(std::clamp<int64_t>(delay, 0, 1920))});
+        }
+        const auto dir = context.args->GetDataDirNet();
+        const auto tmp = dir / fs::u8path(strprintf("adsettlement.%016x.tmp", GetRand<uint64_t>()));
+        AutoFile file{fsbridge::fopen(tmp, "wb")};
+        if (file.IsNull()) return false;
+        bool written{false};
+        try {
+            HashedSourceWriter writer{file};
+            writer << journal;
+            file << writer.GetHash();
+            written = FileCommit(file.Get());
+        } catch (const std::exception& e) {
+            LogPrintf("Settlement journal write failed: %s\n", e.what());
+        }
+        const bool closed = file.fclose() == 0;
+        if (written && closed && RenameOver(tmp, dir / "adsettlement.dat")) return true;
+        remove(tmp);
+        return false;
+    }
 
     void Tick(WalletContext& context, const std::string& name, CAmount max_fee)
     {
@@ -53,13 +146,17 @@ struct AdvertisingSettlementWorker {
             if (wallet->GetName() == name) { selected = wallet; break; }
         }
         if (!selected || selected->IsLocked() || !selected->GetBroadcastTransactions()) return;
+        if (!loaded) Load(context, name);
         const auto ids = node->peerman->ListAdvertisingPoAD(std::nullopt, 256);
         if (!ids) return;
         const auto now = Clock::now();
         for (auto it = retry.begin(); it != retry.end();) {
-            if (std::find(ids->begin(), ids->end(), it->first) == ids->end()) it = retry.erase(it);
-            else ++it;
+            if (std::find(ids->begin(), ids->end(), it->first) == ids->end()) {
+                it = retry.erase(it);
+                dirty = true;
+            } else ++it;
         }
+        if (dirty && Save(context, name)) dirty = false;
         if (ids->empty()) { cursor.reset(); return; }
         auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
         if (it == ids->end()) it = ids->begin();
@@ -68,15 +165,20 @@ struct AdvertisingSettlementWorker {
             cursor = commitment;
             if (++it == ids->end()) it = ids->begin();
             auto& state = retry[commitment];
+            if (!state.txid.IsNull() && node->mempool->get(state.txid)) continue;
             if (now < state.next) continue;
-            const bool submitted = TryAutomaticAdvertisingSettlement(selected, *node, commitment, max_fee);
+            const auto submitted = TryAutomaticAdvertisingSettlement(selected, *node, commitment, max_fee);
             if (submitted) {
+                state.txid = *submitted;
                 state.failures = 0;
                 state.next = now + std::chrono::minutes{10};
             } else {
                 state.failures = std::min(state.failures + 1, 6U);
                 state.next = now + std::chrono::seconds{30 * (1U << state.failures)};
             }
+            dirty = true;
+            if (Save(context, name)) dirty = false;
+            else LogPrintf("Unable to persist automatic settlement journal; will retry\n");
             // One attempted transaction per scheduler tick.
             return;
         }
