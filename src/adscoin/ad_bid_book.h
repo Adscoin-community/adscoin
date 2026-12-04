@@ -184,6 +184,25 @@ public:
         });
         return result;
     }
+    // Count authenticated outstanding assignments from the local bid book.
+    // These observations are not global capacity claims or consensus facts.
+    [[nodiscard]] std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+    AssignmentLoad(uint64_t now, uint64_t max_close_age) const {
+        std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>> result;
+        for (const auto& [id, auction] : auctions) {
+            const auto& r = auction.request.opportunity;
+            if (now < r.opens_ms || now > r.delivery_end_ms) continue;
+            if (!auction.awarded && (now < r.closes_ms ||
+                (!auction.bids.empty() && now - r.closes_ms <= max_close_age)))
+                ++result.first[r.exchange_id];
+            // Include in-flight opportunities and completed awards retained
+            // in the book until delivery ends.
+            if (auction.awarded || now < r.closes_ms ||
+                (!auction.bids.empty() && now - r.closes_ms <= max_close_age))
+                ++result.second[r.delivery_id];
+        }
+        return result;
+    }
     [[nodiscard]] std::vector<uint256> ClosedOpportunities(uint64_t now, uint64_t max_age) const {
         std::vector<uint256> result;
         for (const auto& [id, auction] : auctions) {

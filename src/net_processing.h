@@ -6,6 +6,7 @@
 #ifndef BITCOIN_NET_PROCESSING_H
 #define BITCOIN_NET_PROCESSING_H
 
+#include <map>
 #include <set>
 #include <array>
 #include <utility>
@@ -237,6 +238,8 @@ public:
     virtual std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() { return {}; }
     virtual std::set<uint256> ActiveAdvertisingDeliveryNodes() { return {}; }
     virtual std::set<uint256> ActiveAdvertisingExchangeNodes() { return {}; }
+    virtual std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+        AdvertisingAssignmentLoad() { return {}; }
     virtual bool PublishAdvertisingExchangeHeartbeat(DataStream&) { return false; }
     virtual bool RequestAdvertisingCreative(const uint256& hash) { return false; }
     // Submit a serialized signed advertising message through normal admission.

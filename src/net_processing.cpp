@@ -682,6 +682,8 @@ public:
     void RefreshLocalAdvertisingDeliveryKey() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::set<uint256> ActiveAdvertisingDeliveryNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::set<uint256> ActiveAdvertisingExchangeNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+        AdvertisingAssignmentLoad() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool PublishAdvertisingExchangeHeartbeat(DataStream& wire) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool HandleExchangeHeartbeat(DataStream& wire, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     bool RequestAdvertisingCreative(const uint256& hash) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
@@ -6888,6 +6890,30 @@ bool PeerManagerImpl::PublishAdvertisingExchangeHeartbeat(DataStream& wire)
 {
     LOCK(g_msgproc_mutex);
     return HandleExchangeHeartbeat(wire, -1);
+}
+
+std::pair<std::map<uint256, uint32_t>, std::map<uint256, uint32_t>>
+PeerManagerImpl::AdvertisingAssignmentLoad()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    const auto& params = m_chainparams.GetConsensus();
+    const auto wall = GetTime<std::chrono::milliseconds>().count();
+    if (!tip || !evo || !evo->evodb || wall <= 0 ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return {};
+    try {
+        const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+        if (!policy) return {};
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+            *tip, *policy, static_cast<uint64_t>(wall));
+        if (!validator.Ready()) return {};
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            static_cast<uint64_t>(wall), policy->max_bids, validator);
+        return m_ad_bid_book.AssignmentLoad(static_cast<uint64_t>(wall), policy->max_clock_skew_ms);
+    } catch (const std::exception&) { return {}; }
 }
 
 std::set<uint256> PeerManagerImpl::ActiveAdvertisingExchangeNodes()

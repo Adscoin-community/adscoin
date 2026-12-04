@@ -4,6 +4,7 @@
 #define ADSCOIN_AD_PEER_VALIDATION_H
 
 #include <adscoin/ad_p2p.h>
+#include <tuple>
 #include <adscoin/ad_consensus_policy.h>
 
 namespace adscoin {
@@ -85,7 +86,9 @@ public:
     // never infer a public key from a hash or select an unknown preimage.
     [[nodiscard]] bool SelectAssignment(AdOpportunity& r,
         const std::vector<AdDeliveryKey>& keys, const std::set<uint256>& active = {},
-        const std::set<uint256>& active_exchange = {}) const {
+        const std::set<uint256>& active_exchange = {},
+        const std::map<uint256, uint32_t>& exchange_load = {},
+        const std::map<uint256, uint32_t>& delivery_load = {}) const {
         if (!Ready() || keys.empty() || keys.size() > 256) return false;
         const auto snapshot = nodes.ReadAt(parent, r.anchor_height, policy.epochs.max_history_depth);
         if (!snapshot) return false;
@@ -100,10 +103,17 @@ public:
                  << r.anchor << r.Id(genesis) << role << id;
             return std::make_pair(hash.GetHash(), id);
         };
-        std::optional<std::pair<uint256, uint256>> exchange, delivery;
+        // Coarse load bands prevent tiny observation differences from
+        // continuously overriding the stable rendezvous distribution.
+        const auto band = [](const std::map<uint256, uint32_t>& load, const uint256& id) {
+            const auto it = load.find(id);
+            const uint32_t count = it == load.end() ? 0 : it->second;
+            return std::min<uint32_t>(count / 4, 16);
+        };
+        using Rank = std::tuple<bool, uint32_t, uint256, uint256>;
+        std::optional<Rank> exchange, delivery;
         AdDeliveryKey chosen{};
-        bool chosen_active{false};
-        bool exchange_active{false};
+
         for (const auto& [id, state] : *snapshot) {
             if (!state.ValidShape() || !state.IsActive() || state.registration.Id(genesis) != id ||
                 state.registered_height > r.anchor_height || state.updated_height > r.anchor_height) continue;
@@ -114,30 +124,24 @@ public:
                 current->current_service_hash != state.current_service_hash) continue;
             if (state.registration.role == static_cast<uint8_t>(AdNodeRole::EXCHANGE) &&
                 (r.exchange_id.IsNull() || r.exchange_id == id)) {
-                const auto rank = score(id, state.registration.role);
-                const bool live = active_exchange.count(id) != 0;
-                if (!exchange || (live && !exchange_active) ||
-                    (live == exchange_active && rank < *exchange)) {
-                    exchange = rank;
-                    exchange_active = live;
-                }
+                const Rank rank{active_exchange.count(id) == 0,
+                    band(exchange_load, id), score(id, state.registration.role).first, id};
+                if (!exchange || rank < *exchange) exchange = rank;
             } else if (state.registration.role == static_cast<uint8_t>(AdNodeRole::DELIVERY) &&
                 (r.delivery_id.IsNull() || r.delivery_id == id)) {
                 const auto key = known.find(state.current_service_hash);
                 if (key == known.end()) continue;
-                const auto rank = score(id, state.registration.role);
-                const bool live = active.count(id) != 0;
-                if (!delivery || (live && !chosen_active) ||
-                    (live == chosen_active && rank < *delivery)) {
+                const Rank rank{active.count(id) == 0,
+                    band(delivery_load, id), score(id, state.registration.role).first, id};
+                if (!delivery || rank < *delivery) {
                     delivery = rank;
                     chosen = key->second;
-                    chosen_active = live;
                 }
             }
         }
-        if (!exchange || !delivery || exchange->second == delivery->second) return false;
-        r.exchange_id = exchange->second;
-        r.delivery_id = delivery->second;
+        if (!exchange || !delivery || std::get<3>(*exchange) == std::get<3>(*delivery)) return false;
+        r.exchange_id = std::get<3>(*exchange);
+        r.delivery_id = std::get<3>(*delivery);
         r.delivery_key = chosen;
         return Eligible(r, *snapshot);
     }
