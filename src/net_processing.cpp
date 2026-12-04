@@ -7098,50 +7098,44 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         auto* evo = m_chainman.ActiveEvoIfLoaded();
         if (!policy || !evo || !evo->evodb) return false;
         try {
-            // Capture independently verifiable evidence before the signing
-            // pool rejects a duplicate or runs out of space.
-            const auto capture_conflicts = [&](const adscoin::AdPoADBatch& batch,
+            // Locally discovered and remotely submitted proofs share the same
+            // chain-aware admission rules, including the challenge window.
+            const auto admit_evidence = [&](auto& candidate, const adscoin::AdEquivocationProof& proof) {
+                if (!proof.ValidShape() || m_ad_equivocation.size() >= 4096) return false;
+                const auto id = proof.Id(params.hashGenesisBlock);
+                if (m_ad_equivocation.count(id)) return false;
+                const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
+                if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, proof, candidate.Height(), end,
+                    [&](const adscoin::AdVerifierSlot& slot) {
+                        return adscoin::ResolveAdSlashAssignment(candidate, params.hashGenesisBlock,
+                            policy->epochs, policy->min_verifier_age, slot, proof.context);
+                    })) return false;
+                m_ad_equivocation.emplace(id, proof);
+                m_ad_poad_dirty = true;
+                accepted_evidence.push_back(proof);
+                LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
+                return true;
+            };
+            const auto capture_conflicts = [&](auto& candidate, const adscoin::AdPoADBatch& batch,
                     const adscoin::AdQuorum& quorum, const adscoin::AdQuorumSignature& vote) {
                 for (const auto& proof : m_ad_poad_signing.Conflicts(params.hashGenesisBlock, batch, quorum, vote)) {
-                    if (m_ad_equivocation.size() >= 4096) break;
-                    const auto id = proof.Id(params.hashGenesisBlock);
-                    if (m_ad_equivocation.try_emplace(id, proof).second) {
-                        m_ad_poad_dirty = true;
-                        accepted_evidence.push_back(proof);
-                        LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
-                    }
+                    (void)admit_evidence(candidate, proof);
                 }
             };
-            const auto capture_prepare_conflicts = [&](const adscoin::AdQuorum& quorum,
+            const auto capture_prepare_conflicts = [&](auto& candidate, const adscoin::AdQuorum& quorum,
                     const adscoin::AdPoADPrepareMessage& message) {
                 const auto proof = m_ad_poad_prepare.Conflicts(params.hashGenesisBlock, quorum, message);
-                if (!proof || m_ad_equivocation.size() >= 4096) return;
-                const auto id = proof->Id(params.hashGenesisBlock);
-                if (m_ad_equivocation.try_emplace(id, *proof).second) {
-                    m_ad_poad_dirty = true;
-                    accepted_evidence.push_back(*proof);
-                    LogPrintf("Authenticated same-round PoAD equivocation: %s\n", id.GetHex());
-                }
+                if (proof) (void)admit_evidence(candidate, *proof);
             };
             if (msg_type == NetMsgType::ADEQUIVOCATION) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto proof = adscoin::DecodeAdPeerPayload<adscoin::AdEquivocationProof>(
                     vRecv, adscoin::AdEquivocationProof::WIRE_SIZE);
-                if (!proof || !proof->ValidShape() || m_ad_equivocation.size() >= 4096) return false;
-                const auto id = proof->Id(params.hashGenesisBlock);
-                if (m_ad_equivocation.count(id)) return false;
+                if (!proof) return false;
                 adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
                 if (!state.IsAtTip(tip->GetBlockHash())) return false;
                 auto candidate = state.Begin(*tip);
-                const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof->slot.anchor_height);
-                if (!adscoin::VerifyAdEquivocation(params.hashGenesisBlock, *proof, candidate->Height(), end,
-                    [&](const adscoin::AdVerifierSlot& slot) {
-                        return adscoin::ResolveAdSlashAssignment(*candidate, params.hashGenesisBlock,
-                            policy->epochs, policy->min_verifier_age, slot, proof->context);
-                    })) return false;
-                m_ad_equivocation.emplace(id, *proof);
-                m_ad_poad_dirty = true;
-                accepted_evidence.push_back(*proof);
+                if (!admit_evidence(*candidate, *proof)) return false;
             } else if (msg_type == "adreceipt") {
                 const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(vRecv, 330);
                 if (!event || !event->ValidShape() || m_ad_receipts.size() >= 4096) return false;
@@ -7189,7 +7183,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
                 if (!validated) return false;
-                capture_prepare_conflicts(validated->quorum, *message);
+                capture_prepare_conflicts(*candidate, validated->quorum, *message);
                 if (!m_ad_poad_prepare.Accept(params.hashGenesisBlock, validated->quorum, *message)) {
                     if (accepted_evidence.empty()) return false;
                 } else {
@@ -7240,10 +7234,10 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                     !adscoin::VerifyAdSettlementCertificate(params.hashGenesisBlock, validated->quorum, *message))
                     return false;
                 for (const auto& vote : message->certificate.signatures)
-                    capture_conflicts(message->batch, validated->quorum, vote);
-                capture_conflicts(message->batch, validated->quorum, message->fourth);
+                    capture_conflicts(*candidate, message->batch, validated->quorum, vote);
+                capture_conflicts(*candidate, message->batch, validated->quorum, message->fourth);
                 for (const auto& vote : message->prepare.signatures)
-                    capture_prepare_conflicts(validated->quorum, adscoin::AdPoADPrepareMessage{
+                    capture_prepare_conflicts(*candidate, validated->quorum, adscoin::AdPoADPrepareMessage{
                         proposal, adscoin::AdPoADPrepare{1, message->prepare.round,
                             message->prepare.commitment, vote}});
                 // Stage both bounded pools before publishing either change.
@@ -7286,7 +7280,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                 const auto validated = adscoin::ValidateAdPoADProposal(params.hashGenesisBlock,
                     *candidate, *policy, message->proposal);
                 const bool was_complete = adscoin::CompleteAdPoADSettlement(params.hashGenesisBlock, m_ad_poad_signing, m_ad_poad_prepare, m_ad_poad_view, commitment).has_value();
-                if (validated) capture_conflicts(message->proposal.batch, validated->quorum, message->vote);
+                if (validated) capture_conflicts(*candidate, message->proposal.batch, validated->quorum, message->vote);
                 if (!validated) return false;
                 if (!m_ad_poad_signing.Accept(params.hashGenesisBlock,
                         message->proposal.batch, validated->quorum, message->vote, message->proposal.events)) {
