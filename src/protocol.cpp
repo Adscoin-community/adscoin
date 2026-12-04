@@ -110,6 +110,7 @@ const static std::string netMessageTypesViolateBlocksOnly[] = {
     NetMsgType::ADAWARDSIG,
     NetMsgType::ADBID,
     NetMsgType::ADHELLO,
+    NetMsgType::ADPOADVOTE,
     NetMsgType::ADREQUEST,
     NetMsgType::DSACCEPT,
     NetMsgType::DSCOMPLETE,
