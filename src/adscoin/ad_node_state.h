@@ -2,7 +2,7 @@
 // Distributed under the MIT software license, see COPYING.
 #ifndef ADSCOIN_AD_NODE_STATE_H
 #define ADSCOIN_AD_NODE_STATE_H
-#include <adscoin/ad_node.h>
+#include <adscoin/ad_node_update.h>
 #include <functional>
 #include <map>
 #include <utility>
@@ -37,6 +37,20 @@ public:
                 return false;
         }
         return changes.emplace(id, *state).second;
+    }
+
+    [[nodiscard]] bool Update(const CTransaction& tx, uint32_t height) {
+        const auto payload = DecodeAdNodeUpdate(tx);
+        if (!payload) return false;
+        auto state = Read(payload->node_id);
+        if (!state || !CheckAdNodeUpdate(genesis, tx, *state, height)) return false;
+        state->update_sequence = payload->sequence;
+        state->updated_height = height;
+        state->current_operator_key = payload->operator_key;
+        state->current_service_hash = payload->service_hash;
+        if (!state->ValidShape()) return false;
+        changes.insert_or_assign(payload->node_id, *state);
+        return true;
     }
 
     [[nodiscard]] const std::map<uint256, AdNodeState>& Changes() const {
