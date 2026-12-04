@@ -749,10 +749,50 @@ struct AdvertisingSettlementWorker {
                 DataStream stream{Span<const uint8_t>{state.payload}};
                 adscoin::AdSettlement settlement;
                 stream >> settlement;
+                const auto& params = Params().GetConsensus();
                 if (!stream.empty() || !settlement.ValidShape() ||
-                    settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) != commitment)
+                    settlement.batch.Commitment(params.hashGenesisBlock) != commitment)
                     continue;
                 campaign_id = settlement.batch.campaign_id;
+                if (attempted_campaigns.count(campaign_id)) continue;
+                // Check cheap chain and escrow constraints before consuming
+                // a funded attempt. Archived certificates can outlive their
+                // campaign, sequence or reservation after a reorganisation.
+                LOCK(cs_main);
+                const auto* tip = node->chainman->ActiveChain().Tip();
+                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload()) return;
+                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                adscoin::AdChainState chain(*evo->evodb, params.hashGenesisBlock);
+                if (!policy || !chain.IsAtTip(tip->GetBlockHash())) return;
+                auto candidate = chain.Begin(*tip);
+                const auto campaign = candidate->Market().ReadCampaign(campaign_id);
+                if (!campaign || !campaign->IsOpen() ||
+                    candidate->Height() >= campaign->campaign.expiry_height ||
+                    uint64_t{campaign->settlement_sequence} + 1 != settlement.batch.sequence ||
+                    !adscoin::ValidAdEpochAnchor(policy->epochs, *tip, settlement.batch.epoch,
+                        settlement.batch.anchor_height, settlement.batch.anchor) ||
+                    node->mempool->isSpent(campaign->escrow)) {
+                    state.next = now + std::chrono::seconds{60};
+                    continue;
+                }
+                bool available{true};
+                for (const auto& event : settlement.events) {
+                    const auto reservation = candidate->Market().ReadReservation(event.auction_id);
+                    if (!reservation || candidate->Height() > reservation->expires_height) {
+                        available = false;
+                        break;
+                    }
+                }
+                if (!available) {
+                    state.next = now + std::chrono::seconds{60};
+                    continue;
+                }
+                LOCK(selected->cs_wallet);
+                if (!(selected->IsMine(CTxDestination{PKHash(CKeyID{campaign->campaign.advertiser_key})}) & ISMINE_SPENDABLE)) {
+                    state.next = now + std::chrono::minutes{10};
+                    continue;
+                }
             } catch (const std::exception&) { continue; }
             if (!attempted_campaigns.insert(campaign_id).second) continue;
             ++attempts;
