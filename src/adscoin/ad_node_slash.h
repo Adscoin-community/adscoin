@@ -125,7 +125,7 @@ inline bool CheckAdSlashBond(const uint256& genesis, const AdEquivocationProof& 
                              const AdNodeState& state, const CCoinsViewCache& view)
 {
     if (genesis.IsNull() || !proof.ValidShape() || !state.ValidShape() ||
-        !state.IsActive() || state.bond.IsNull() ||
+        !state.HasLockedBond() || state.bond.IsNull() ||
         state.registration.Id(genesis) != proof.slot.node_id ||
         state.registration.role != static_cast<uint8_t>(AdNodeRole::VERIFIER))
         return false;
