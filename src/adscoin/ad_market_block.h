@@ -160,9 +160,7 @@ public:
         // refund cannot modify any reservation. Cancelled or timed-out
         // disputes never authorize payment; funds unlock at normal expiry.
         auto trial = reservations;
-        for (const auto& [id, record] : reservations.Records()) {
-            if (record.campaign != payload->campaign_id || record.released ||
-                record.Outstanding() == 0) continue;
+        for (const auto& id : reservations.OutstandingAwards(payload->campaign_id)) {
             if (disputes.PendingAward(id) || !trial.Release(id, height, true)) return false;
         }
         if (trial.Reserved(payload->campaign_id) != 0 ||
