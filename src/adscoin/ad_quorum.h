@@ -107,7 +107,8 @@ struct AdQuorumCertificate {
     uint256 commitment;
     std::array<AdQuorumSignature, AD_QUORUM_THRESHOLD> signatures{};
     SERIALIZE_METHODS(AdQuorumCertificate, obj) {
-        READWRITE(obj.version, obj.commitment, obj.signatures);
+        READWRITE(obj.version, obj.commitment);
+        for (auto& vote : obj.signatures) READWRITE(vote);
     }
 };
 
