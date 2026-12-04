@@ -58,6 +58,14 @@ public:
         }
     }
     [[nodiscard]] bool Valid() const { return valid; }
+    // Only replace with a validated trial derived from the same chain.
+    void ReplaceWith(AdReservedBudget&& trial) {
+        if (genesis != trial.genesis || !trial.valid)
+            throw EvoDbInconsistencyError("Invalid reservation trial ledger");
+        records.swap(trial.records);
+        totals.swap(trial.totals);
+        valid = true;
+    }
     [[nodiscard]] CAmount Reserved(const uint256& campaign) const {
         const auto it = totals.find(campaign);
         return it == totals.end() ? 0 : it->second;
