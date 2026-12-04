@@ -74,6 +74,12 @@ This is closed-gate integration only, not active treasury state processing. The 
 
 Consensus::Params::adscoinTreasuryHeight defaults to INT_MAX (unscheduled) for every network. TreasuryScheduledAt rejects zero, negative and unscheduled heights. Mainnet and Testnet register the dedicated quorum profile but its creation remains disabled by the existing quorum-type selector. ConnectBlock returns a local error if the reserved activation height is reached before integration is complete; it must not silently continue with legacy issuance. No network enables this height yet. The closed funding/spending restrictions remain unconditional. Corrected the misplaced input gate in GetP2SHSigOpCount by moving it to CheckTxInputs and bounding input accumulation before addition.
 
+## Governance-only chainstate integration
+
+The reserved activation height now gates proposal/vote admission separately from funding/spending. Contextual validation and block special-transaction dispatch recognize the two governance types only after the configured height. The special-transaction prepass checks payloads; Chainstate validates the actual proposal/vote transitions in transaction order immediately before UpdateCoins. Ordinary UTXO, fee and script rules still apply. ConnectBlock initializes the treasury tip at activation, stages changes only after block validation and skips staging for fJustCheck. DisconnectBlock restores undo and erases the treasury tip when disconnecting the activation block. Mempool remains closed. Active-governance interrupted-flush rollforward explicitly refuses to proceed until recovery is implemented. Snapshot promotion and VerifyDB remain integration gates.
+
+All network activation heights remain unscheduled, the startup restriction remains, and treasury outputs and spend type 32 remain forbidden. This is actual chainstate wiring for the future governance phase, not a claim of a runnable treasury network.
+
 ## Required tests before funding
 
 Ordinary spends, alternate script encodings, malformed payloads, wrong network/domain/quorum, expired certificates, repeated proposal IDs, duplicate inputs, altered recipients/fees/change, overflows, coinbase maturity, missing/double/wrong allocation, absent quorum, branch reorg and restart/reindex. Verify miner and validator agree at activation and every halving boundary. Audit every UTXO insertion and spend path including snapshots, special transactions and external consensus library limitations.
