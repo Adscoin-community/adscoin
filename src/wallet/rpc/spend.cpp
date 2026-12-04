@@ -966,6 +966,56 @@ RPCHelpMan createadvertisingdispute()
     };
 }
 
+RPCHelpMan createadvertisingdelegationtx()
+{
+    return RPCHelpMan{"createadvertisingdelegationtx",
+        "Fund a jointly authorized delivery delegation transaction. Returns signed transaction hex for sendrawtransaction.",
+        {
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Complete delegation certificate"},
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Ordinary funding output address"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output amount"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction ID"},
+            {RPCResult::Type::STR_AMOUNT, "fee", "Funding fee"},
+            {RPCResult::Type::STR_HEX, "delegation", "Delegation commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+            const auto hex = request.params[0].get_str();
+            if (hex.size() != 2 * adscoin::AdDeliveryDelegation::WIRE_SIZE)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation length");
+            const auto raw = TryParseHex<unsigned char>(hex);
+            if (!raw) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation encoding");
+            DataStream wire{Span<const uint8_t>{*raw}};
+            adscoin::AdDeliveryDelegation delegation;
+            wire >> delegation;
+            if (!wire.empty() || !delegation.ValidShape())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delegation certificate");
+            const auto dest = DecodeDestination(request.params[1].get_str());
+            const auto amount = AmountFromValue(request.params[2]);
+            if (!IsValidDestination(dest) || amount <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary output");
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_DELEGATION;
+            SetAdWalletPayload(tx, delegation);
+            // FinishAdvertisingTransaction validates the funded transaction
+            // against the current pending consensus view before returning.
+            auto result = FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{amount, GetScriptForDestination(dest)}, *node,
+                [](CMutableTransaction&) { return true; });
+            result.pushKV("delegation", delegation.Commitment(Params().GetConsensus().hashGenesisBlock).GetHex());
+            return result;
+        },
+    };
+}
+
 RPCHelpMan createadvertisingresolution()
 {
     return RPCHelpMan{"createadvertisingresolution",

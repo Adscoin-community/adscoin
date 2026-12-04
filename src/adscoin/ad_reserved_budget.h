@@ -139,9 +139,10 @@ public:
         return true;
     }
     [[nodiscard]] std::optional<AdAuthorizedClaim> Consume(
-        const AdAwardRecord& award, const AdDeliveryEvent& event, uint32_t height) {
+        const AdAwardRecord& award, const AdDeliveryEvent& event, uint32_t height,
+        const AdDeliveryDelegation* delegation = nullptr) {
         if (!valid || !award.ValidShape() || height <= award.recorded_height) return std::nullopt;
-        const auto claim = ResolveAdAwardClaim(genesis, award.award, event);
+        const auto claim = ResolveAdAwardClaim(genesis, award.award, event, delegation);
         if (!claim) return std::nullopt;
         const auto* found = records.Find(event.auction_id);
         if (!found) return std::nullopt;

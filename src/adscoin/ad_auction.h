@@ -175,14 +175,25 @@ struct AdAuthorizedClaim {
     AdPricedClaim price;
 };
 inline std::optional<AdAuthorizedClaim> ResolveAdAwardClaim(const uint256& genesis,
-    const AdAuctionAward& award, const AdDeliveryEvent& event)
+    const AdAuctionAward& award, const AdDeliveryEvent& event,
+    const AdDeliveryDelegation* delegation = nullptr)
 {
     if (genesis.IsNull() || !award.ValidShape() || !event.ValidShape() ||
         event.auction_id != award.Id(genesis) || event.campaign_id != award.campaign_id ||
         event.publisher_id != award.publisher_id || event.placement_id != award.placement_id ||
-        event.creative_hash != award.creative_hash || event.delivery_node_id != award.delivery_id ||
+        event.creative_hash != award.creative_hash ||
         event.timestamp_ms < award.earliest_ms || event.timestamp_ms > award.latest_ms)
         return std::nullopt;
+    // A confirmed delegation permanently cuts over at its signed start.
+    // Earlier receipts retain their original signer; there is no fallback
+    // to the old signer after cutover, even if the replacement is unavailable.
+    const bool replaced = delegation && event.timestamp_ms >= delegation->starts_ms;
+    if (delegation && (!delegation->ValidShape() || delegation->award != award.Id(genesis) ||
+        delegation->award_commitment != award.Commitment(genesis))) return std::nullopt;
+    if (replaced && event.timestamp_ms > delegation->ends_ms) return std::nullopt;
+    const auto& delivery = replaced ? delegation->replacement : award.delivery_id;
+    const auto& delivery_key = replaced ? delegation->replacement_key : award.delivery_key;
+    if (event.delivery_node_id != delivery) return std::nullopt;
     const CAmount price = event.event_type == 1 ? award.impression :
         event.event_type == 2 ? award.click : award.conversion;
     if (price <= 0) return std::nullopt;
@@ -193,8 +204,9 @@ inline std::optional<AdAuthorizedClaim> ResolveAdAwardClaim(const uint256& genes
         << std::vector<unsigned char>(key.begin(), key.end()) << OP_EQUALVERIFY << OP_CHECKSIG;
     return AdAuthorizedClaim{
         AdDeliveryFacts{award.campaign_id, award.Id(genesis), award.publisher_id,
-            award.placement_id, award.creative_hash, award.delivery_id,
-            award.delivery_key, award.earliest_ms, award.latest_ms, mask},
+            award.placement_id, award.creative_hash, delivery,
+            delivery_key, replaced ? delegation->starts_ms : award.earliest_ms,
+            replaced ? delegation->ends_ms : award.latest_ms, mask},
         AdPricedClaim{event.ClaimKey(genesis), price, recipient}};
 }
 }

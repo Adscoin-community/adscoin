@@ -1260,6 +1260,7 @@ RPCHelpMan createadvertisingcampaign();
 RPCHelpMan createadvertisingawardtx();
 RPCHelpMan createadvertisingdispute();
 RPCHelpMan createadvertisingresolution();
+RPCHelpMan createadvertisingdelegationtx();
 RPCHelpMan createadvertisingnode();
 RPCHelpMan updateadvertisingnode();
 RPCHelpMan retireadvertisingnode();
@@ -1313,6 +1314,7 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &createadvertisingawardtx},
         {"wallet", &createadvertisingdispute},
         {"wallet", &createadvertisingresolution},
+        {"wallet", &createadvertisingdelegationtx},
         {"wallet", &createadvertisingnode},
         {"wallet", &updateadvertisingnode},
         {"wallet", &retireadvertisingnode},
