@@ -33,14 +33,6 @@ struct AdPoADPrepareCertificate {
     }
 };
 
-inline uint256 AdPoADPrepareHash(const uint256& genesis, const AdVerifierSlot& slot,
-    uint32_t round, const uint256& commitment)
-{
-    HashWriter h;
-    h << std::string_view{"AdsCoin/PoAD/Prepare/v1"} << genesis << slot << round << commitment;
-    return h.GetHash();
-}
-
 inline bool VerifyAdPoADPrepare(const uint256& genesis, const AdQuorum& quorum,
     const AdPoADPrepare& prepare)
 {
