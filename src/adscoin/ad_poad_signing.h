@@ -18,6 +18,57 @@ class AdPoADSigningPool {
     uint256 tip;
     static constexpr size_t MAX_PENDING = 256;
 public:
+    // Disk records contain signed data only; never trust a stored quorum.
+    struct SavedBatch {
+        AdPoADBatch batch;
+        std::vector<AdDeliveryEvent> events;
+        std::vector<AdQuorumSignature> votes;
+        SERIALIZE_METHODS(SavedBatch, obj) {
+            READWRITE(obj.batch, LIMITED_VECTOR(obj.events, 256),
+                      LIMITED_VECTOR(obj.votes, AD_QUORUM_SIZE));
+        }
+    };
+    struct Snapshot {
+        uint8_t version{1};
+        uint256 genesis;
+        std::vector<SavedBatch> batches;
+        SERIALIZE_METHODS(Snapshot, obj) {
+            READWRITE(obj.version, obj.genesis, LIMITED_VECTOR(obj.batches, MAX_PENDING));
+        }
+    };
+    [[nodiscard]] Snapshot Save(const uint256& genesis) const {
+        Snapshot result;
+        result.genesis = genesis;
+        for (const auto& [digest, entry] : pending) {
+            SavedBatch saved{entry.batch, entry.events, {}};
+            for (const auto& [index, vote] : entry.votes) saved.votes.push_back(vote);
+            result.batches.push_back(std::move(saved));
+        }
+        return result;
+    }
+    // Restore only against the current chain, not the tip at save time.
+    // Invalid records are discarded; database exceptions leave this pool intact.
+    template <typename Validator>
+    [[nodiscard]] bool Restore(const uint256& genesis, const uint256& next,
+                               const Snapshot& saved, Validator&& validate) {
+        if (genesis.IsNull() || next.IsNull() || saved.version != 1 ||
+            saved.genesis != genesis || saved.batches.size() > MAX_PENDING) return false;
+        AdPoADSigningPool trial;
+        trial.ResetTip(next);
+        for (const auto& entry : saved.batches) {
+            if (!entry.batch.ValidShape() || entry.events.size() != entry.batch.count ||
+                entry.events.size() > 256 || entry.votes.empty() ||
+                entry.votes.size() > AD_QUORUM_SIZE) continue;
+            const auto quorum = validate(entry.batch, entry.events);
+            if (!quorum) continue;
+            for (const auto& vote : entry.votes) {
+                (void)trial.Accept(genesis, entry.batch, *quorum, vote, entry.events);
+            }
+        }
+        pending.swap(trial.pending);
+        tip = next;
+        return true;
+    }
     void ResetTip(const uint256& next) {
         if (tip == next) return;
         pending.clear();
