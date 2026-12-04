@@ -9,10 +9,12 @@ using AdDisputeRecords = std::map<uint256, AdDisputeState>;
 struct AdDisputeUndo {
     uint256 parent;
     uint32_t height{0};
-    AdDisputeRecords previous;
+    AdDisputeRecords previous; // changed pre-existing records only
+    std::set<uint256> inserted;
+    uint256 previous_hash;
     uint256 next_hash;
     SERIALIZE_METHODS(AdDisputeUndo, obj) {
-        READWRITE(obj.parent, obj.height, obj.previous, obj.next_hash);
+        READWRITE(obj.parent, obj.height, obj.previous, obj.inserted, obj.previous_hash, obj.next_hash);
     }
 };
 class AdDisputeDb {
@@ -21,7 +23,7 @@ class AdDisputeDb {
     static std::string TipKey() { return "ads_ad_dispute_tip_v1"; }
     static std::string LedgerKey() { return "ads_ad_dispute_ledger_v1"; }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_dispute_undo_v1"}, block);
+        return std::make_pair(std::string{"ads_ad_dispute_undo_v2"}, block);
     }
     uint256 Hash(const AdDisputeRecords& records) const {
         HashWriter h;
@@ -90,8 +92,26 @@ public:
         const auto previous = Read(parent);
         const auto& next = ledger.Records();
         if (!ValidTransition(previous, next, height)) return false;
-        db.Write(UndoKey(block), AdDisputeUndo{parent, height, previous, Hash(next)});
-        db.Write(LedgerKey(), next);
+        AdDisputeUndo undo;
+        undo.parent = parent;
+        undo.height = height;
+        undo.previous_hash = Hash(previous);
+        undo.next_hash = Hash(next);
+        for (const auto& [id, now] : next) {
+            const auto it = previous.find(id);
+            if (it == previous.end()) {
+                undo.inserted.insert(id);
+                continue;
+            }
+            DataStream before{}, after{};
+            before << it->second;
+            after << now;
+            if (before.size() != after.size() ||
+                !std::equal(before.begin(), before.end(), after.begin()))
+                undo.previous.emplace(id, it->second);
+        }
+        db.Write(UndoKey(block), undo);
+        if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), next);
         db.Write(TipKey(), block);
         return true;
     }
@@ -102,14 +122,25 @@ public:
             block == parent || height == 0 || !db.Read(UndoKey(block), undo) ||
             undo.parent != parent || undo.height != height) return false;
         const auto current = Read(block);
-        if (Hash(current) != undo.next_hash || !ValidTransition(undo.previous, current, height) ||
-            (first_block && !undo.previous.empty())) return false;
+        if (Hash(current) != undo.next_hash) return false;
+        auto previous = current;
+        for (const auto& id : undo.inserted) {
+            if (undo.previous.count(id) || previous.erase(id) != 1) return false;
+        }
+        for (const auto& [id, old] : undo.previous) {
+            const auto it = previous.find(id);
+            if (it == previous.end()) return false;
+            it->second = old;
+        }
+        if (Hash(previous) != undo.previous_hash ||
+            !ValidTransition(previous, current, height) ||
+            (first_block && !previous.empty())) return false;
         db.Erase(UndoKey(block));
         if (first_block) {
             db.Erase(LedgerKey());
             db.Erase(TipKey());
         } else {
-            db.Write(LedgerKey(), undo.previous);
+            if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), previous);
             db.Write(TipKey(), parent);
         }
         return true;
