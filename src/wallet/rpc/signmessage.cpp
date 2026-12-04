@@ -250,14 +250,10 @@ static adscoin::AdPoADVoteMessage SignAdvertisingPoAD(CWallet& wallet, const nod
     // Never return a signature before the write-once decision commits.
     WalletBatch journal(wallet.GetDatabase());
     const auto journal_key = adscoin::AdVerifierJournalKey(params.hashGenesisBlock, slot);
-    // The legacy decision journal remains authoritative across upgrades.
-    // Reserve it first so a conflicting old signature cannot be bypassed.
-    if (!journal.ReserveAdVerifierDecision(journal_key, commitment))
-        throw JSONRPCError(RPC_WALLET_ERROR, "Conflicting verifier decision or journal failure");
-    if (!journal.UpdateAdPoADRound<adscoin::AdPoADRoundState>(journal_key, [&](auto& durable) {
+    if (!journal.FinalizeAdPoADRound<adscoin::AdPoADRoundState>(journal_key, commitment, [&](auto& durable) {
             return durable.Lock(params.hashGenesisBlock, quorum, certificate) && durable.Finalize(commitment);
         }))
-        throw JSONRPCError(RPC_WALLET_ERROR, "Prepare lock or final state journal rejected");
+        throw JSONRPCError(RPC_WALLET_ERROR, "Prepare lock or irreversible decision rejected");
     return message;
 }
 
