@@ -531,6 +531,118 @@ void adscoin::ReplayAdvertisingDeliverySessions(const node::NodeContext& node)
     }
 }
 
+RPCHelpMan getadvertisingdeliveryroute()
+{
+    return RPCHelpMan{"getadvertisingdeliveryroute",
+        "Resolve the confirmed delivery route and automatically rank live replacement candidates. Missing heartbeats are local observations, not proof of failure or permission to transfer an award.",
+        {{"award", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Confirmed award ID"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "award", "Award ID"},
+            {RPCResult::Type::STR_HEX, "delivery", "Current authorized delivery node"},
+            {RPCResult::Type::STR_HEX, "public_key", "Current authorized delivery key"},
+            {RPCResult::Type::STR, "health", "live, heartbeat_missing or unknown"},
+            {RPCResult::Type::STR, "delegation", "Confirmed delegation commitment, empty if absent"},
+            {RPCResult::Type::BOOL, "eligible", "Local candidate selection permitted"},
+            {RPCResult::Type::ARR, "candidates", "Ranked live replacements", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "node", "Replacement node ID"},
+                {RPCResult::Type::STR_HEX, "public_key", "Authenticated delivery key"},
+                {RPCResult::Type::NUM, "load", "Observed active request load"}
+            }}}}
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto award_id = ParseHashV(request.params[0], "award");
+            const auto& node = EnsureAnyNodeContext(request.context);
+            if (!node.chainman || !node.peerman) throw JSONRPCError(RPC_MISC_ERROR, "Advertising network unavailable");
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            uint256 observed_tip;
+            {
+                LOCK(cs_main);
+                const auto* tip = node.chainman->ActiveChain().Tip();
+                if (!tip || node.chainman->IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+                observed_tip = tip->GetBlockHash();
+            }
+            const auto live = node.peerman->LiveAdvertisingDeliveryKeys();
+            const auto load = node.peerman->AdvertisingAssignmentLoad().second;
+            LOCK(cs_main);
+            const auto* tip = node.chainman->ActiveChain().Tip();
+            auto* evo = node.chainman->ActiveEvoIfLoaded();
+            const auto now = GetTime<std::chrono::milliseconds>().count();
+            if (!tip || tip->GetBlockHash() != observed_tip || !evo || !evo->evodb || now <= 0)
+                throw JSONRPCError(RPC_MISC_ERROR, "Chainstate changed; retry");
+            adscoin::AdAwardDb awards(*evo->evodb, genesis);
+            adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+            if (!awards.IsAtTip(observed_tip) || !reservations.IsAtTip(observed_tip) ||
+                !disputes.IsAtTip(observed_tip) || !delegations.IsAtTip(observed_tip) ||
+                !nodes.IsAtTip(observed_tip) || !campaigns.IsAtTip(observed_tip))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+            const auto record = awards.Read(award_id);
+            if (!record) throw JSONRPCError(RPC_INVALID_PARAMETER, "Confirmed award unavailable");
+            const auto& award = record->award;
+            const auto reservation = reservations.ReadRecord(observed_tip, award_id);
+            const auto dispute = disputes.ReadRecord(observed_tip, award_id);
+            const auto delegated = delegations.Read(award_id);
+            const auto campaign = campaigns.Read(award.campaign_id);
+            if (!reservation || reservation->award_commitment != award.Commitment(genesis) ||
+                reservation->campaign != award.campaign_id || !campaign)
+                throw JSONRPCError(RPC_MISC_ERROR, "Award state inconsistent");
+            uint256 delivery = award.delivery_id;
+            auto key = award.delivery_key;
+            if (delegated && static_cast<uint64_t>(now) >= delegated->certificate.starts_ms) {
+                delivery = delegated->certificate.replacement;
+                key = delegated->certificate.replacement_key;
+            }
+            const bool healthy = live && live->count(delivery) && live->at(delivery) == key;
+            const bool eligible = live && !healthy && !delegated && campaign->IsOpen() &&
+                !reservation->released && reservation->Outstanding() > 0 &&
+                static_cast<uint64_t>(tip->nHeight) + 1 <= reservation->expires_height &&
+                static_cast<uint64_t>(tip->nHeight) + 1 < campaign->campaign.expiry_height &&
+                (!dispute || dispute->verdict == static_cast<uint8_t>(adscoin::AdDisputeVerdict::UPHOLD_AWARD)) &&
+                static_cast<uint64_t>(now) >= award.earliest_ms &&
+                static_cast<uint64_t>(now) < award.latest_ms;
+            // Rank by observed load, then domain-separated award-specific hash.
+            // Never use these local rankings as a consensus input.
+            std::map<std::pair<uint32_t, uint256>, std::pair<uint256, adscoin::AdDeliveryKey>> ranked;
+            if (eligible) for (const auto& [id, candidate_key] : *live) {
+                if (id == award.delivery_id || id == award.exchange_id) continue;
+                const auto state = nodes.Read(id);
+                if (!state || !state->ValidShape() || !state->IsActive() ||
+                    state->registration.Id(genesis) != id ||
+                    state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY) ||
+                    state->current_service_hash != adscoin::AdDeliveryKeyCommitment(candidate_key)) continue;
+                HashWriter rank;
+                rank << std::string_view{"AdsCoin/Delivery/ReplacementRank/v1"} << genesis << award_id << id;
+                const auto observed = load.find(id);
+                ranked.emplace(std::make_pair(observed == load.end() ? 0U : observed->second, rank.GetHash()),
+                    std::make_pair(id, candidate_key));
+            }
+            UniValue entries{UniValue::VARR};
+            for (const auto& [rank, candidate] : ranked) {
+                if (entries.size() >= 8) break;
+                UniValue item{UniValue::VOBJ};
+                item.pushKV("node", candidate.first.GetHex());
+                item.pushKV("public_key", HexStr(candidate.second));
+                item.pushKV("load", static_cast<int64_t>(rank.first));
+                entries.push_back(item);
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("award", award_id.GetHex());
+            result.pushKV("delivery", delivery.GetHex());
+            result.pushKV("public_key", HexStr(key));
+            result.pushKV("health", !live ? "unknown" : healthy ? "live" : "heartbeat_missing");
+            result.pushKV("delegation", delegated ? delegated->certificate.Commitment(genesis).GetHex() : "");
+            result.pushKV("eligible", eligible);
+            result.pushKV("candidates", entries);
+            return result;
+        },
+    };
+}
+
 RPCHelpMan serveadvertising()
 {
     return RPCHelpMan{"serveadvertising",
@@ -885,6 +997,7 @@ void RegisterAdvertisingDeliveryRPCCommands(CRPCTable& table)
         {"advertising", &encryptadvertisingdisputeevidence},
         {"advertising", &fetchadvertisingdisputeevidence},
         {"advertising", &serveadvertising},
+        {"advertising", &getadvertisingdeliveryroute},
         {"advertising", &prepareadvertisingevent},
         {"advertising", &submitadvertisingevent},
     };

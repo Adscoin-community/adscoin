@@ -235,6 +235,7 @@ public:
     /** Relay transaction to all peers. */
     virtual void RelayTransaction(const uint256& txid) = 0;
 
+    virtual std::optional<std::map<uint256, std::array<uint8_t, 32>>> LiveAdvertisingDeliveryKeys() { return std::nullopt; }
     virtual std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() { return {}; }
     virtual std::set<uint256> ActiveAdvertisingDeliveryNodes() { return {}; }
     virtual std::set<uint256> ActiveAdvertisingExchangeNodes() { return {}; }

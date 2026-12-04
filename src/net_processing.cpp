@@ -696,6 +696,7 @@ public:
     void RelayInv(const CInv& inv) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayInv(const CInv& inv, const int minProtoVersion) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    std::optional<std::map<uint256, std::array<uint8_t, 32>>> LiveAdvertisingDeliveryKeys() override;
     std::vector<std::array<uint8_t, 32>> AdvertisingDeliveryKeys() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex);
     void RefreshLocalAdvertisingDeliveryKey() EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::set<uint256> ActiveAdvertisingDeliveryNodes() override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -7194,6 +7195,19 @@ std::set<uint256> PeerManagerImpl::ActiveAdvertisingDeliveryNodes()
             for (const auto& [id, beat] : m_ad_delivery_beats) result.insert(id);
     } catch (const std::exception&) { result.clear(); }
     return result;
+}
+
+std::optional<std::map<uint256, std::array<uint8_t, 32>>> PeerManagerImpl::LiveAdvertisingDeliveryKeys()
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    if (m_chainman.IsInitialBlockDownload()) return std::nullopt;
+    try {
+        if (!RefreshAdvertisingDeliveryKeys()) return std::nullopt;
+        std::map<uint256, std::array<uint8_t, 32>> result;
+        for (const auto& [id, beat] : m_ad_delivery_beats) result.emplace(id, beat.key);
+        return result;
+    } catch (const std::exception&) { return std::nullopt; }
 }
 
 std::vector<std::array<uint8_t, 32>> PeerManagerImpl::AdvertisingDeliveryKeys()
