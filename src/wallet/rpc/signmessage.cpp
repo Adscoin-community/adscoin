@@ -3,6 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <key_io.h>
+#include <adscoin/ad_award_signing.h>
+#include <chainparams.h>
+#include <util/strencodings.h>
 #include <rpc/util.h>
 #include <util/message.h>
 #include <wallet/rpc/util.h>
@@ -64,6 +67,105 @@ RPCHelpMan signmessage()
             }
 
             return signature;
+        },
+    };
+}
+// Only sign typed advertising commitments, never an arbitrary caller hash.
+// This creates an authorization, not a reservation or an on-chain transaction.
+RPCHelpMan signadvertising()
+{
+    return RPCHelpMan{"signadvertising",
+        "Sign a structured advertising payload with a wallet key. "
+        "Inspect the price, campaign and recipient before authorizing. "
+        "The caller must submit the resulting payload separately." + HELP_REQUIRING_PASSPHRASE,
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Wallet P2PKH signing address"},
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "adrequest, adbid, advertiseraward or exchangeaward"},
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Unsigned serialized request, bid or award proposal"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR, "command", "Command for submitadvertising"},
+            {RPCResult::Type::STR_HEX, "payload", "Signed protocol payload"},
+            {RPCResult::Type::STR_HEX, "digest", "Signed advertising commitment"},
+        }},
+        RPCExamples{HelpExampleCli("signadvertising", "\"<address>\" \"adrequest\" \"<hex>\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pkhash = std::get_if<PKHash>(&dest);
+            if (!pkhash) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected a P2PKH signing address");
+            const auto keyid = ToKeyID(*pkhash);
+            const auto& command = request.params[1].get_str();
+            const auto& hex = request.params[2].get_str();
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            size_t limit{0};
+            if (command == "adrequest") limit = adscoin::AD_PEER_REQUEST_LIMIT;
+            else if (command == "adbid") limit = adscoin::AD_PEER_BID_LIMIT;
+            else if (command == "advertiseraward" || command == "exchangeaward") limit = adscoin::AD_PEER_AWARD_LIMIT;
+            else throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown advertising signing command");
+            if (hex.empty() || hex.size() > 2 * limit || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid payload hex");
+            DataStream input{Span<const uint8_t>{*bytes}}, output{};
+            uint256 digest;
+            const std::array<uint8_t, 65> empty{};
+            std::string wire_command = command;
+            LOCK(wallet->cs_wallet);
+            EnsureWalletIsUnlocked(*wallet);
+            const auto sign = [&](const uint256& hash, std::array<uint8_t, 65>& signature) {
+                std::vector<unsigned char> compact;
+                if (!wallet->SignSpecialTxPayload(hash, keyid, compact) || compact.size() != signature.size())
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Advertising signing key unavailable");
+                std::copy(compact.begin(), compact.end(), signature.begin());
+                if (!adscoin::VerifyAdAwardSignature(hash, keyid, signature))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Advertising signature requires a compressed key");
+                digest = hash;
+            };
+            if (command == "adrequest") {
+                auto p = adscoin::DecodeAdPeerRequest(input);
+                if (!p || p->opportunity.signature != empty || p->opportunity.publisher_key != keyid ||
+                    p->opportunity.publisher_id != adscoin::AdPublisherId(genesis, keyid) ||
+                    p->opportunity.placement_id != adscoin::AdPlacementId(genesis, p->opportunity.publisher_id, p->placement_nonce))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned publisher request");
+                sign(p->opportunity.Commitment(genesis), p->opportunity.signature);
+                output << *p;
+            } else if (command == "adbid") {
+                auto p = adscoin::DecodeAdPeerBid(input);
+                if (!p || p->bid.signature != empty || !p->request.Verify(genesis) ||
+                    p->bid.request != p->request.opportunity.Commitment(genesis) ||
+                    !p->terms.Allows(p->request.opportunity, p->bid))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned advertising bid");
+                sign(p->bid.Commitment(genesis), p->bid.signature);
+                output << *p;
+            } else {
+                auto p = adscoin::DecodeAdPeerAward(input);
+                if (!p || p->award.advertiser_signature != empty || p->award.exchange_signature != empty ||
+                    !adscoin::AdPeerRequest{1, p->request, p->placement_nonce}.Verify(genesis))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid unsigned award proposal");
+                const auto winner = std::max_element(p->bids.begin(), p->bids.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.price < b.price || (a.price == b.price && b.campaign_id < a.campaign_id);
+                    });
+                if (!adscoin::MatchAdWinningAward(genesis, p->request, *winner, p->award))
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Award does not match winning bid");
+                for (size_t i = 0; i < p->bids.size(); ++i)
+                    if (p->bids[i].request != p->request.Commitment(genesis) ||
+                        !p->terms[i].Allows(p->request, p->bids[i]))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid award bid terms");
+                adscoin::AdAwardSignatureMessage message;
+                message.role = command == "advertiseraward" ? 1 : 2;
+                message.proposal = std::move(*p);
+                sign(message.proposal.award.Commitment(genesis), message.signature);
+                output << message;
+                wire_command = "adawardsig";
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("command", wire_command);
+            result.pushKV("payload", HexStr(output));
+            result.pushKV("digest", digest.GetHex());
+            return result;
         },
     };
 }
