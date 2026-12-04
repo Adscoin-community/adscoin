@@ -34,6 +34,13 @@ public:
  */
 static const CRPCConvertParam vRPCConvertParams[] =
 {
+    {"listadvertisingequivocation", 1, "limit"},
+    {"listadvertisingpoad", 1, "limit"},
+    {"getadvertisingsettlementstatus", 1, "limit"},
+    {"createadvertisingpoad", 0, "events"},
+    {"settleadvertising", 2, "fee_vout"},
+    {"settleadvertising", 3, "fee"},
+    {"settleadvertising", 4, "broadcast"},
     { "setmocktime", 0, "timestamp" },
     { "mockscheduler", 0, "delta_time" },
     { "utxoupdatepsbt", 1, "descriptors" },
