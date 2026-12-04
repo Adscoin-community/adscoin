@@ -140,6 +140,7 @@
 #include <netfulfilledman.h>
 #include <spork.h>
 #include <stats/client.h>
+#include <adscoin/ad_delivery_service.h>
 
 #ifdef ENABLE_WALLET
 #include <coinjoin/client.h>
@@ -1393,10 +1394,16 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     nBytesPerSigOp = args.GetIntArg("-bytespersigop", nBytesPerSigOp);
 
-#ifndef ENABLE_WALLET
-    if (args.IsArgSet("-addeliverykeyfile"))
-        return InitError(Untranslated("Automatic delivery signing currently requires wallet support."));
+    if (args.IsArgSet("-addeliverykeyfile")) {
+#ifndef ADSCOIN_NATIVE_DELIVERY_SIGNER
+        return InitError(Untranslated("Automatic advertising delivery signing requires a build with OpenSSL Ed25519 support."));
+#else
+        const auto delivery = args.GetArg("-addeliverynode", "");
+        if (delivery.size() != 64 || !IsHex(delivery) || uint256S(delivery).IsNull() ||
+            args.GetArg("-addeliverykeyfile", "").empty())
+            return InitError(Untranslated("Automatic delivery signing requires a valid delivery node ID and key file."));
 #endif
+    }
     if (!g_wallet_init_interface.ParameterInteraction()) return false;
 
     // Option to startup with mocktime set (used for regression testing):
@@ -2911,6 +2918,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }, DUMP_BANS_INTERVAL);
 
     if (node.peerman) node.peerman->StartScheduledTasks(*node.scheduler);
+    if (args.IsArgSet("-addeliverynode")) {
+        node.scheduler->scheduleEvery([&node] {
+            adscoin::ReplayAdvertisingDeliverySessions(node);
+        }, std::chrono::seconds{10});
+    }
 
 #if HAVE_SYSTEM
     StartupNotify(args);

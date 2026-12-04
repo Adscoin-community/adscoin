@@ -52,7 +52,6 @@
 #include <system_error>
 
 namespace wallet {
-void ReplayAdvertisingDeliverySessions(node::NodeContext& node);
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(const CTransaction&, CAmount)>& reserve_fee);
@@ -1218,11 +1217,6 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
-    if (context.args->IsArgSet("-addeliverynode")) {
-        context.scheduler->scheduleEvery([&context] {
-            if (context.node_context) ReplayAdvertisingDeliverySessions(*context.node_context);
-        }, 10s);
-    }
     if (context.args->IsArgSet("-adawardwallet") &&
         context.args->GetArg("-adawardrole", "") == "advertiser" &&
         (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign"))) {

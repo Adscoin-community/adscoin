@@ -167,16 +167,6 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
 
 bool WalletInit::ParameterInteraction() const
 {
-    if (gArgs.IsArgSet("-addeliverykeyfile")) {
-#ifndef ADSCOIN_NATIVE_DELIVERY_SIGNER
-        return InitError(Untranslated("Automatic advertising delivery signing requires a build with OpenSSL Ed25519 support."));
-#else
-        const auto delivery = gArgs.GetArg("-addeliverynode", "");
-        if (delivery.size() != 64 || !IsHex(delivery) || gArgs.GetArg("-addeliverykeyfile", "").empty() ||
-            gArgs.GetBoolArg("-disablewallet", DEFAULT_DISABLE_WALLET))
-            return InitError(Untranslated("Automatic delivery signing requires an enabled wallet component, valid delivery node ID and key file."));
-#endif
-    }
 #ifdef USE_BDB
      if (!BerkeleyDatabaseSanityCheck()) {
          return InitError(Untranslated("A version conflict was detected between the run-time BerkeleyDB library and the one used during compilation."));

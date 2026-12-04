@@ -469,6 +469,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   pow.cpp
   rest.cpp
   rpc/blockchain.cpp
+  rpc/advertising_delivery.cpp
   rpc/coinjoin.cpp
   rpc/evo.cpp
   rpc/fees.cpp
@@ -520,6 +521,17 @@ target_link_libraries(bitcoin_node
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
 )
 
+
+# Native delivery signing is available automatically when a supported crypto
+# provider is present; verification and external signatures remain independent.
+find_package(OpenSSL 1.1.1 QUIET COMPONENTS Crypto)
+if(TARGET OpenSSL::Crypto)
+  target_link_libraries(bitcoin_node PRIVATE OpenSSL::Crypto)
+  target_compile_definitions(bitcoin_node PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
+  if(WIN32)
+    target_link_libraries(bitcoin_node PRIVATE advapi32)
+  endif()
+endif()
 
 # Bitcoin Core bitcoind.
 if(BUILD_DAEMON)
