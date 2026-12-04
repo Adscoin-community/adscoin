@@ -5412,6 +5412,24 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
 
     const auto& params = m_chainman.GetConsensus();
     const bool treasury_active = adscoin::TreasuryScheduledAt(pindex->nHeight, params);
+    const bool advertising_active = adscoin::AdvertisingScheduledAt(pindex->nHeight, params);
+    adscoin::AdChainState advertising_db{m_evoDb, params.hashGenesisBlock};
+    std::unique_ptr<adscoin::AdChainState::Candidate> advertising_candidate;
+    std::optional<adscoin::AdDispatchPolicy> advertising_policy;
+    if (advertising_active) {
+        if (!pindex->pprev || !m_evoDb.HasActiveTransaction() ||
+            !DeploymentActiveAt(*pindex, params, Consensus::DEPLOYMENT_DIP0003)) return false;
+        advertising_policy = adscoin::BuildAdConsensusPolicy(params, *pindex->pprev);
+        if (!advertising_policy) return false;
+        try {
+            if (pindex->nHeight == params.adscoinAdvertisingHeight &&
+                !advertising_db.Initialize(*pindex->pprev)) return false;
+            advertising_candidate = advertising_db.Begin(*pindex->pprev);
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Advertising replay initialization failed: %s\n", e.what());
+            return false;
+        }
+    }
     adscoin::TreasuryDb treasury_db{m_evoDb};
     std::optional<adscoin::TreasuryBlockContext> treasury_context;
     if (treasury_active) {
@@ -5424,7 +5442,7 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
             m_special_tx.DeterministicMNManager(), m_special_tx.QuorumBlockProcessor());
     }
     for (const auto& tx : block.vtx) {
-        if (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx)) return false;
+        if (!advertising_active && (adscoin::IsAdTransaction(*tx) || adscoin::HasAdEscrowOutput(*tx) || adscoin::HasAdNodeBondOutput(*tx))) return false;
         if (adscoin::ViolatesTreasuryGate(*tx, pindex->nHeight, params)) return false;
     }
     if (!adscoin::ValidTreasuryCoinbase(*block.vtx[0], adscoin::TreasuryIssuance(pindex->nHeight, params)))
@@ -5440,6 +5458,11 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         if (!m_blockman.UndoReadFromDisk(treasury_undo, *pindex) ||
             treasury_undo.vtxundo.size() + 1 != block.vtx.size()) return false;
     }
+
+    CBlockUndo advertising_undo;
+    if (advertising_active && block.vtx.size() > 1 &&
+        (!m_blockman.UndoReadFromDisk(advertising_undo, *pindex) ||
+         advertising_undo.vtxundo.size() + 1 != block.vtx.size())) return false;
 
     // MUST process special txes before updating UTXO to ensure consistency between mempool and block processing
     BlockValidationState state;
@@ -5457,6 +5480,28 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
 
     for (size_t i = 0; i < block.vtx.size(); i++) {
         const CTransactionRef& tx = block.vtx[i];
+
+        if (advertising_candidate) {
+            CCoinsView empty;
+            CCoinsViewCache historical(&empty);
+            if (!tx->IsCoinBase()) {
+                if (i == 0 || advertising_undo.vtxundo[i - 1].vprevout.size() != tx->vin.size())
+                    return false;
+                auto& undo = advertising_undo.vtxundo[i - 1].vprevout;
+                for (size_t j = 0; j < tx->vin.size(); ++j) {
+                    if (undo[j].IsSpent() || tx->vin[j].prevout.IsNull() ||
+                        historical.HaveCoin(tx->vin[j].prevout)) return false;
+                    historical.AddCoin(tx->vin[j].prevout, std::move(undo[j]), false);
+                }
+            }
+            try {
+                if (!adscoin::ProcessAdTransaction(*advertising_candidate, *tx, historical,
+                        params.hashGenesisBlock, *advertising_policy)) return false;
+            } catch (const EvoDbInconsistencyError& e) {
+                LogError("Advertising replay failed: %s\n", e.what());
+                return false;
+            }
+        }
 
         if (treasury_context && adscoin::IsTreasuryTransaction(*tx)) {
             // Isolated view: only the recorded pre-spend coins are visible.
@@ -5489,6 +5534,14 @@ bool Chainstate::RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& in
         AddCoins(inputs, *tx, pindex->nHeight, true);
     }
 
+    if (advertising_candidate) {
+        try {
+            if (!advertising_candidate->Stage(*pindex)) return false;
+        } catch (const EvoDbInconsistencyError& e) {
+            LogError("Advertising replay staging failed: %s\n", e.what());
+            return false;
+        }
+    }
     if (treasury_context) {
         try {
             if (!treasury_context->Stage(pindex->GetBlockHash())) return false;
