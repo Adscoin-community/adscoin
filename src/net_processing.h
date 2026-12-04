@@ -235,6 +235,9 @@ public:
     // Return nullopt on acceptance, otherwise a local diagnostic.
     virtual std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) { return std::string{"Advertising unavailable"}; }
 
+    // Retrieve a currently valid unsigned local award proposal as wire bytes.
+    virtual std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) { return std::nullopt; }
+
     /** Relay recovered sigs to all interested peers */
     virtual void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
 
