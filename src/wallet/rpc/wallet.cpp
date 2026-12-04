@@ -1256,6 +1256,8 @@ RPCHelpMan sendtoaddress();
 RPCHelpMan sendmany();
 RPCHelpMan settxfee();
 RPCHelpMan fundrawtransaction();
+RPCHelpMan createadvertisingcampaign();
+RPCHelpMan createadvertisingawardtx();
 RPCHelpMan send();
 RPCHelpMan sendall();
 RPCHelpMan walletprocesspsbt();
@@ -1280,6 +1282,8 @@ Span<const CRPCCommand> GetWalletRPCCommands()
 {
     static const CRPCCommand commands[]{
         {"rawtransactions", &fundrawtransaction},
+        {"wallet", &createadvertisingcampaign},
+        {"wallet", &createadvertisingawardtx},
         {"wallet", &abandontransaction},
         {"wallet", &abortrescan},
         {"wallet", &addmultisigaddress},
