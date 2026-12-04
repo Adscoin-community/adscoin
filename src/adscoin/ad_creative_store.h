@@ -11,7 +11,9 @@
 #include <util/fs_helpers.h>
 #include <tinyformat.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <set>
 #include <optional>
 #include <vector>
 
@@ -57,6 +59,40 @@ public:
         auto original = ReadFile(root / fs::u8path(hash.GetHex()), hash);
         if (original) return original;
         return ReadFile(root / fs::u8path("cache-" + hash.GetHex()), hash);
+    }
+    // Only invoke with a complete, authenticated active-award snapshot.
+    // Keep recent downloads to cover pending requests and new awards.
+    void ReclaimCache(const std::set<uint256>& protected_hashes) {
+        LOCK(mutex);
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(root, ec)) || ec) return;
+        struct Candidate { fs::path path; fs::file_time_type time; uint64_t size; };
+        std::vector<Candidate> candidates;
+        uint64_t used{0};
+        const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours{1};
+        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto status = it->symlink_status(ec);
+            if (ec || !fs::is_regular_file(status)) return;
+            const auto name = fs::path(it->path().filename()).utf8string();
+            if (name.size() != 70 || name.compare(0, 6, "cache-") != 0 ||
+                !IsHexName(name, 6, 64)) continue;
+            const auto size = it->file_size(ec);
+            if (ec || size > MAX_STORE_BYTES - used) return;
+            used += size;
+            const auto time = it->last_write_time(ec);
+            if (ec) return;
+            if (time <= cutoff && !protected_hashes.count(uint256S(name.substr(6))))
+                candidates.push_back({it->path(), time, size});
+        }
+        if (ec || used <= MAX_CACHE_BYTES * 3 / 4) return;
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+            return a.time < b.time;
+        });
+        for (const auto& candidate : candidates) {
+            if (used <= MAX_CACHE_BYTES / 2) break;
+            if (!fs::remove(candidate.path, ec) || ec) return;
+            used -= candidate.size;
+        }
     }
     [[nodiscard]] bool Put(const uint256& hash, const std::vector<uint8_t>& bytes, bool cache = false) {
         if (hash.IsNull() || bytes.empty() || bytes.size() > MAX_BYTES || Digest(bytes) != hash)

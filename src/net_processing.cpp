@@ -983,6 +983,9 @@ private:
     uint256 m_ad_creative_scan_tip;
     uint32_t m_ad_creative_scan_height{0};
     size_t m_ad_creative_scan_offset{0};
+    std::set<uint256> m_ad_creative_scan_protected;
+    bool m_ad_creative_scan_overflow{false};
+    std::chrono::steady_clock::time_point m_ad_creative_reclaim_next{};
     std::chrono::steady_clock::time_point m_ad_creative_send_next GUARDED_BY(g_msgproc_mutex){};
     void PruneCreativeRequests(std::chrono::steady_clock::time_point now)
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex)
@@ -6692,6 +6695,7 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
     if (delivery.IsNull()) return;
     const auto now = std::chrono::steady_clock::now();
     std::map<uint256, uint64_t> active;
+    std::optional<std::set<uint256>> reclaim;
     try {
         LOCK(cs_main);
         const auto* tip = m_chainman.ActiveChain().Tip();
@@ -6712,6 +6716,8 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
             m_ad_creative_scan_tip = tip->GetBlockHash();
             m_ad_creative_scan_height = height;
             m_ad_creative_scan_offset = 0;
+            m_ad_creative_scan_protected.clear();
+            m_ad_creative_scan_overflow = false;
         }
         // Scan a bounded page backwards. Keep the cursor within a block
         // so large blocks cannot hide awards behind a per-tick limit.
@@ -6727,12 +6733,24 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
                 if (!record || record->award.delivery_id != delivery ||
                     record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
                 active.emplace(record->award.creative_hash, record->award.latest_ms);
+                if (m_ad_creative_scan_protected.size() >= 65536 &&
+                    !m_ad_creative_scan_protected.count(record->award.creative_hash)) {
+                    m_ad_creative_scan_overflow = true;
+                } else {
+                    m_ad_creative_scan_protected.insert(record->award.creative_hash);
+                }
             }
             if (m_ad_creative_scan_offset < ids.size()) break;
             m_ad_creative_scan_offset = 0;
             ++blocks;
             if (m_ad_creative_scan_height == floor) {
                 m_ad_creative_scan_height = height;
+                if (!m_ad_creative_scan_overflow && now >= m_ad_creative_reclaim_next) {
+                    reclaim = std::move(m_ad_creative_scan_protected);
+                    m_ad_creative_reclaim_next = now + std::chrono::minutes{5};
+                }
+                m_ad_creative_scan_protected.clear();
+                m_ad_creative_scan_overflow = false;
                 break;
             }
             --m_ad_creative_scan_height;
@@ -6742,6 +6760,7 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
         return;
     }
     // Never perform disk reads or network sends while holding cs_main.
+    if (reclaim) adscoin::AdCreativeStore(gArgs.GetDataDirNet()).ReclaimCache(*reclaim);
     for (auto it = m_ad_creative_retry.begin(); it != m_ad_creative_retry.end();) {
         if (it->second + std::chrono::minutes{5} < now) it = m_ad_creative_retry.erase(it);
         else ++it;
