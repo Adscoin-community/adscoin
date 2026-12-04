@@ -303,6 +303,7 @@ inline constexpr const char* ADHELLO{"adhello"};
 inline constexpr const char* ADREQUEST{"adrequest"};
 inline constexpr const char* ADBID{"adbid"};
 inline constexpr const char* ADAWARD{"adaward"};
+inline constexpr const char* ADAWARDSIG{"adawardsig"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -388,6 +389,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::ADREQUEST,
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
+    NetMsgType::ADAWARDSIG,
 })};
 
 /* Whether the message type violates blocks-relay-only policy */
