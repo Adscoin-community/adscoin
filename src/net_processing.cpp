@@ -906,6 +906,8 @@ private:
     adscoin::AdAwardSigningPool m_ad_award_signing GUARDED_BY(g_msgproc_mutex);
     adscoin::AdPoADSigningPool m_ad_poad_signing GUARDED_BY(g_msgproc_mutex);
     std::map<uint256, adscoin::AdPoADProposal> m_ad_poad_proposals GUARDED_BY(g_msgproc_mutex);
+    std::map<uint256, adscoin::AdDeliveryEvent> m_ad_receipts GUARDED_BY(g_msgproc_mutex);
+    std::chrono::steady_clock::time_point m_ad_receipt_next GUARDED_BY(g_msgproc_mutex){};
     bool m_ad_poad_loaded GUARDED_BY(g_msgproc_mutex){false};
     std::optional<adscoin::AdPoADSigningPool::Snapshot> m_ad_poad_restore GUARDED_BY(g_msgproc_mutex);
     void FlushAdvertisingPoAD(bool final_save) EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -6690,7 +6692,10 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
     AssertLockHeld(g_msgproc_mutex);
     if (msg_type != NetMsgType::ADREQUEST && msg_type != NetMsgType::ADBID &&
         msg_type != NetMsgType::ADAWARD && msg_type != NetMsgType::ADAWARDSIG &&
-        msg_type != NetMsgType::ADPOADPROP && msg_type != NetMsgType::ADPOADVOTE && msg_type != NetMsgType::ADPOADCERT) return false;
+        msg_type != "adreceipt" && msg_type != NetMsgType::ADPOADPROP && msg_type != NetMsgType::ADPOADVOTE && msg_type != NetMsgType::ADPOADCERT) return false;
+    // Receipt ingestion is local to the delivery service RPC, not a new
+    // unauthenticated public P2P message type.
+    if (msg_type == "adreceipt" && source != -1) return false;
     if (m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
         !m_ad_peer_cache.Admit(source, vRecv.size())) return false;
         const size_t wire_bytes = vRecv.size();
@@ -6715,7 +6720,19 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
         auto* evo = m_chainman.ActiveEvoIfLoaded();
         if (!policy || !evo || !evo->evodb) return false;
         try {
-            if (msg_type == NetMsgType::ADPOADPROP) {
+            if (msg_type == "adreceipt") {
+                const auto event = adscoin::DecodeAdPeerPayload<adscoin::AdDeliveryEvent>(vRecv, 330);
+                if (!event || !event->ValidShape() || m_ad_receipts.size() >= 4096) return false;
+                const auto claim = event->ClaimKey(params.hashGenesisBlock);
+                if (m_ad_receipts.count(claim)) return false;
+                adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+                if (!state.IsAtTip(tip->GetBlockHash())) return false;
+                auto candidate = state.Begin(*tip);
+                if (!adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, {*event})) return false;
+                m_ad_receipts.emplace(claim, *event);
+                return true;
+            } else if (msg_type == NetMsgType::ADPOADPROP) {
                 if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return false;
                 const auto proposal = adscoin::DecodeAdPeerPayload<adscoin::AdPoADProposal>(
                     vRecv, adscoin::AdPoADProposal::MAX_WIRE_BYTES);
@@ -6914,6 +6931,7 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_award_signing.ResetTip(uint256{});
         m_ad_poad_signing.ResetTip(uint256{});
         m_ad_poad_proposals.clear();
+        m_ad_receipts.clear();
         m_ad_peer_store.ResetTip(uint256{});
         m_ad_peer_cache.ResetTip(uint256{});
         return;
@@ -6932,6 +6950,40 @@ void PeerManagerImpl::TickAdvertising()
         m_ad_peer_store.Prune(static_cast<uint64_t>(now));
         m_ad_award_signing.ResetTip(tip->GetBlockHash());
         if (!RevalidateAdvertisingPoAD(*tip, *evo->evodb, *policy)) return;
+        // Freeze one canonical proposal per campaign and confirmed sequence.
+        // Subsequent receipts wait for the next settlement rather than
+        // inducing competing signatures for an already proposed sequence.
+        if (steady_now >= m_ad_receipt_next && !m_ad_receipts.empty()) {
+            m_ad_receipt_next = steady_now + std::chrono::seconds{10};
+            adscoin::AdChainState state(*evo->evodb, params.hashGenesisBlock);
+            if (state.IsAtTip(tip->GetBlockHash())) {
+                auto candidate = state.Begin(*tip);
+                std::map<uint256, std::vector<adscoin::AdDeliveryEvent>> groups;
+                std::map<uint256, uint256> anchors;
+                for (auto it = m_ad_receipts.begin(); it != m_ad_receipts.end();) {
+                    const auto single = adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, {it->second});
+                    if (!single) { it = m_ad_receipts.erase(it); continue; }
+                    const auto& batch = single->batch;
+                    auto& events = groups[batch.campaign_id];
+                    auto anchor = anchors.try_emplace(batch.campaign_id, batch.anchor).first;
+                    if (anchor->second == batch.anchor && events.size() < policy->max_events)
+                        events.push_back(it->second);
+                    ++it;
+                }
+                for (auto& [campaign, events] : groups) {
+                    if (m_ad_poad_proposals.size() >= 256) break;
+                    if (std::any_of(m_ad_poad_proposals.begin(), m_ad_poad_proposals.end(),
+                            [&](const auto& item) { return item.second.batch.campaign_id == campaign; })) continue;
+                    auto proposal = adscoin::BuildValidatedAdPoADProposal(params.hashGenesisBlock,
+                        *candidate, *policy, std::move(events));
+                    if (!proposal) continue;
+                    const auto id = proposal->batch.Commitment(params.hashGenesisBlock);
+                    if (m_ad_poad_signing.Complete(params.hashGenesisBlock, id)) continue;
+                    m_ad_poad_proposals.emplace(id, std::move(*proposal));
+                }
+            }
+        }
         m_ad_award_signing.Prune(static_cast<uint64_t>(now), policy->max_clock_skew_ms);
         const auto closed = m_ad_bid_book.CloseDue(static_cast<uint64_t>(now),
             policy->max_clock_skew_ms, 32);
