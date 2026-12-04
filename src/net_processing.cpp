@@ -16,6 +16,7 @@
 #include <adscoin/ad_poad_proposal.h>
 #include <adscoin/ad_peer_store.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delegation_db.h>
 #include <adscoin/ad_peer_validation.h>
 #include <banman.h>
 #include <blockencodings.h>
@@ -6896,7 +6897,8 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
         const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
         if (!policy) return;
         adscoin::AdAwardDb awards(*evo->evodb, params.hashGenesisBlock);
-        if (!awards.IsAtTip(tip->GetBlockHash())) return;
+        adscoin::AdDelegationDb delegations(*evo->evodb, params.hashGenesisBlock);
+        if (!awards.IsAtTip(tip->GetBlockHash()) || !delegations.IsAtTip(tip->GetBlockHash())) return;
         const auto height = static_cast<uint32_t>(tip->nHeight);
         const auto floor = std::max(policy->epochs.activation_height,
             height > policy->epochs.award_lifetime ? height - policy->epochs.award_lifetime : 0U);
@@ -6923,9 +6925,22 @@ void PeerManagerImpl::PrefetchAdvertisingCreatives()
                 ++m_ad_creative_scan_offset;
                 ++visited;
                 if (record->award.latest_ms <= static_cast<uint64_t>(wall)) continue;
-                if (!delivery.IsNull() && record->award.delivery_id == delivery) {
-                    auto& deadline = active[record->award.creative_hash];
-                    deadline = std::max(deadline, record->award.latest_ms);
+                if (!delivery.IsNull()) {
+                    const auto delegation = delegations.Read(record->award.Id(params.hashGenesisBlock));
+                    const bool replaced = delegation && static_cast<uint64_t>(wall) >= delegation->certificate.starts_ms;
+                    // Prefetch for a confirmed future replacement as well, so
+                    // content is ready at cutover. Never route to an old node
+                    // after cutover or extend a delegated delivery window.
+                    uint64_t deadline{0};
+                    if (!replaced && record->award.delivery_id == delivery)
+                        deadline = delegation ? delegation->certificate.starts_ms : record->award.latest_ms;
+                    if (delegation && delegation->certificate.replacement == delivery &&
+                        delegation->certificate.ends_ms > static_cast<uint64_t>(wall))
+                        deadline = delegation->certificate.ends_ms;
+                    if (deadline > static_cast<uint64_t>(wall)) {
+                        auto& expiry = active[record->award.creative_hash];
+                        expiry = std::max(expiry, deadline);
+                    }
                 }
                 // Relay caches may be the only reachable copy for another
                 // delivery node. Protect every live confirmed award.
