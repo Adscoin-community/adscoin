@@ -36,6 +36,23 @@ public:
         spent = std::move(previous_spent);
         return valid;
     }
+    // Preserve the cached prefix even if a later action fails or throws.
+    [[nodiscard]] bool ProbePackage(const std::vector<CTransactionRef>& actions) {
+        if (!Ready()) return false;
+        auto previous = candidate->Fork();
+        if (!previous) return false;
+        auto previous_spent = spent;
+        try {
+            const bool valid = ApplyPackage(actions);
+            candidate = std::move(previous);
+            spent = std::move(previous_spent);
+            return valid;
+        } catch (...) {
+            candidate = std::move(previous);
+            spent = std::move(previous_spent);
+            throw;
+        }
+    }
     [[nodiscard]] bool ApplyPackage(const std::vector<CTransactionRef>& actions) {
         if (!Ready()) return false;
         auto previous = candidate->Fork();
