@@ -761,14 +761,14 @@ public:
         consensus.DIP0003EnforcementHeight = 500;
         consensus.DIP0003EnforcementHash = uint256();
         consensus.DIP0008Height = 1; // Always active unless overridden
-        consensus.BRRHeight = 1;     // Always active unless overridden
+        consensus.BRRHeight = std::numeric_limits<int>::max();
         consensus.DIP0020Height = 1; // Always active unless overridden
-        consensus.DIP0024Height = 1; // Always have dip0024 quorums unless overridden
-        consensus.DIP0024QuorumsHeight = 1; // Always have dip0024 quorums unless overridden
+        consensus.DIP0024Height = std::numeric_limits<int>::max();
+        consensus.DIP0024QuorumsHeight = std::numeric_limits<int>::max();
         consensus.V19Height = 1; // Always active unless overridden
-        consensus.V20Height = consensus.DIP0003Height; // Active not earlier than dip0003. Functional tests (DashTestFramework) uses height 100 (same as coinbase maturity)
+        consensus.V20Height = std::numeric_limits<int>::max(); // Platform credit pool disabled by default.
         consensus.MN_RRHeight = consensus.V20Height; // MN_RR does not really have effect before v20 activation
-        consensus.WithdrawalsHeight = 600;
+        consensus.WithdrawalsHeight = std::numeric_limits<int>::max();
         consensus.IPv4OptionalHeight = std::numeric_limits<int>::max(); // see -testactivationheight
         consensus.MinBIP9WarningHeight = 0;
         consensus.powLimit = uint256S("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
@@ -787,22 +787,22 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0; // No activation delay
 
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].bit = 13;
-        consensus.vDeployments[Consensus::DEPLOYMENT_V24].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_V24].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].nWindowSize = 250;
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].nThresholdStart = 250 / 5 * 4;     // 80% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].nThresholdMin = 250 / 5 * 3;       // 60% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_V24].nFalloffCoeff = 5;                 // this corresponds to 10 periods
-        consensus.vDeployments[Consensus::DEPLOYMENT_V24].useEHF = true;
+        consensus.vDeployments[Consensus::DEPLOYMENT_V24].useEHF = false;
 
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].bit = 14;
-        consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nWindowSize = 250;
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nThresholdStart = 250 / 5 * 4;     // 80% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nThresholdMin = 250 / 5 * 3;       // 60% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
-        consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
+        consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = false;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -825,7 +825,6 @@ public:
         consensus.hashGenesisBlock = genesis.GetHash();
 
         vFixedSeeds.clear(); //!< Regtest mode doesn't have any fixed seeds.
-        vSeeds.clear();
         vSeeds.clear();
 
         fDefaultConsistencyChecks = true;
@@ -871,8 +870,11 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_V17);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM);
-        consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_TEST;
-        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_TEST_DIP0024;
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_TREASURY_25_76);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_10_70);
+        AddLLMQ(Consensus::LLMQType::ADSCOIN_IS_10_70);
+        consensus.llmqTypeChainLocks = Consensus::LLMQType::ADSCOIN_10_70;
+        consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::ADSCOIN_IS_10_70;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_TEST_PLATFORM;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_TEST;
 
