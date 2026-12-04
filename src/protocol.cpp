@@ -90,6 +90,9 @@ static_assert(std::ranges::all_of(std::array{
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::ADREQUEST,
+    NetMsgType::ADBID,
+    NetMsgType::ADAWARD,
 }, [](std::string_view msg_type) { return msg_type.size() <= CMessageHeader::COMMAND_SIZE; }),
               "NetMsgType message types cannot be longer than COMMAND_SIZE");
 
@@ -100,6 +103,9 @@ static_assert(std::ranges::all_of(std::array{
  *  NOTE: Unlike ALL_NET_MESSAGE_TYPES in protocol.h, this list is sorted alphabetically.
  */
 const static std::string netMessageTypesViolateBlocksOnly[] = {
+    NetMsgType::ADAWARD,
+    NetMsgType::ADBID,
+    NetMsgType::ADREQUEST,
     NetMsgType::DSACCEPT,
     NetMsgType::DSCOMPLETE,
     NetMsgType::DSFINALTX,
