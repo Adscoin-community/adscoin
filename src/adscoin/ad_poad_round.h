@@ -188,11 +188,18 @@ struct AdPoADRoundState {
     uint256 locked;
     uint32_t lock_round{0};
     uint256 finalized;
+    uint32_t view_target{0};
+    uint256 view_lock;
+    uint32_t view_lock_round{0};
     SERIALIZE_METHODS(AdPoADRoundState, obj) {
         READWRITE(obj.version, obj.round, obj.prepared, obj.locked, obj.lock_round, obj.finalized);
+        if (obj.version == 2) READWRITE(obj.view_target, obj.view_lock, obj.view_lock_round);
     }
     [[nodiscard]] bool ValidShape() const {
-        return version == 1 && lock_round <= round &&
+        return (version == 1 || version == 2) && lock_round <= round &&
+            (view_target == 0 ? (view_lock.IsNull() && view_lock_round == 0) :
+                (version == 2 && view_target > round && view_lock_round < view_target &&
+                 (!view_lock.IsNull() || view_lock_round == 0))) &&
             (!locked.IsNull() || lock_round == 0) &&
             (locked.IsNull() || prepared.IsNull() || prepared == locked) &&
             (finalized.IsNull() || finalized == locked);
@@ -201,6 +208,9 @@ struct AdPoADRoundState {
         if (!ValidShape() || !finalized.IsNull() || next <= round) return false;
         round = next;
         prepared.SetNull();
+        view_target = 0;
+        view_lock.SetNull();
+        view_lock_round = 0;
         return true;
     }
     // Advance only with a verified four-member view certificate. Never
@@ -208,7 +218,7 @@ struct AdPoADRoundState {
     [[nodiscard]] bool AdvanceCertified(const uint256& genesis, const AdQuorum& quorum,
         const AdPoADViewCertificate& certificate) {
         const auto choice = VerifyAdPoADViewCertificate(genesis, quorum, certificate);
-        if (!choice || !ValidShape() || certificate.next_round <= round ||
+        if (!choice || !ValidShape() || certificate.next_round <= round || certificate.next_round < view_target ||
             !finalized.IsNull() ||
             (!locked.IsNull() && !choice->commitment.IsNull() && locked != choice->commitment))
             return false;
@@ -219,8 +229,18 @@ struct AdPoADRoundState {
         }
         return ValidShape();
     }
+    [[nodiscard]] bool ReserveView(uint32_t next) {
+        if (!ValidShape() || !finalized.IsNull() || round == std::numeric_limits<uint32_t>::max() ||
+            next != round + 1) return false;
+        if (view_target) return view_target == next;
+        version = 2;
+        view_target = next;
+        view_lock = locked;
+        view_lock_round = lock_round;
+        return ValidShape();
+    }
     [[nodiscard]] bool Prepare(const uint256& commitment) {
-        if (!ValidShape() || commitment.IsNull() ||
+        if (!ValidShape() || view_target || commitment.IsNull() ||
             (!finalized.IsNull() && finalized != commitment) ||
             (!locked.IsNull() && locked != commitment) ||
             (!prepared.IsNull() && prepared != commitment)) return false;
@@ -229,7 +249,7 @@ struct AdPoADRoundState {
     }
     [[nodiscard]] bool Lock(const uint256& genesis, const AdQuorum& quorum,
         const AdPoADPrepareCertificate& certificate) {
-        if (!ValidShape() || certificate.round != round ||
+        if (!ValidShape() || view_target || certificate.round != round ||
             (!prepared.IsNull() && prepared != certificate.commitment) ||
             (!locked.IsNull() && locked != certificate.commitment) ||
             !VerifyAdPoADPrepareCertificate(genesis, quorum, certificate)) return false;
