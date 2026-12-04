@@ -174,6 +174,20 @@ public:
             throw EvoDbInconsistencyError("Invalid dispute ledger");
         return records;
     }
+    // The loader is bound to the exact committed parent and directory.
+    // The DB adapter must outlive the returned candidate map. Callers hold cs_main.
+    [[nodiscard]] AdCowMap<AdDisputeState> ReadLazy(const uint256& parent) const {
+        if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
+        const auto hashes = ReadHashes();
+        std::bitset<256> occupied;
+        for (const auto& [shard, hash] : hashes) occupied.set(shard);
+        return AdCowMap<AdDisputeState>(
+            [this, parent, hashes](uint8_t shard) {
+                if (!IsAtTip(parent) || ReadHashes() != hashes)
+                    throw EvoDbInconsistencyError("Dispute lazy snapshot changed");
+                return ReadShard(shard, hashes);
+            }, occupied);
+    }
     // Verify just the requested shard; full ledger validation remains in Read().
     [[nodiscard]] std::optional<AdDisputeState> ReadRecord(const uint256& parent, const uint256& id) const {
         if (!IsAtTip(parent)) throw EvoDbInconsistencyError("Dispute ledger parent mismatch");
