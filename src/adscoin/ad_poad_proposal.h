@@ -245,6 +245,35 @@ public:
         }
         return it->second.votes.emplace(message.prepare.vote.member_index, message.prepare.vote).second;
     }
+    std::optional<AdEquivocationProof> Conflicts(const uint256& genesis, const AdQuorum& quorum,
+        const AdPoADPrepareMessage& message) const {
+        const auto& batch = message.proposal.batch;
+        const auto& prepare = message.prepare;
+        if (!message.ValidShape() || prepare.commitment != batch.Commitment(genesis) ||
+            batch.anchor != quorum.anchor || batch.anchor_height != quorum.anchor_height ||
+            batch.Assignment(genesis) != quorum.assignment ||
+            !VerifyAdPoADPrepare(genesis, quorum, prepare)) return std::nullopt;
+        const auto& member = quorum.members[prepare.vote.member_index];
+        for (const auto& [key, entry] : entries) {
+            if (key.first == prepare.commitment || key.second != prepare.round ||
+                entry.proposal.batch.anchor != quorum.anchor ||
+                entry.proposal.batch.anchor_height != quorum.anchor_height ||
+                entry.proposal.batch.Assignment(genesis) != quorum.assignment) continue;
+            const auto prior = entry.votes.find(prepare.vote.member_index);
+            if (prior == entry.votes.end() || !VerifyAdPoADPrepare(genesis, quorum,
+                AdPoADPrepare{1, key.second, key.first, prior->second})) continue;
+            AdEquivocationProof proof;
+            proof.version = 4;
+            proof.round = prepare.round;
+            proof.slot = {quorum.anchor, quorum.assignment, member.id, quorum.anchor_height, member.sequence};
+            proof.context = {1, batch.campaign_id, batch.epoch, batch.sequence};
+            proof.first = {key.first, prior->second.signature};
+            proof.second = {prepare.commitment, prepare.vote.signature};
+            if (proof.second.commitment < proof.first.commitment) std::swap(proof.first, proof.second);
+            if (proof.ValidShape()) return proof;
+        }
+        return std::nullopt;
+    }
     bool AcceptCertificate(const uint256& genesis, const AdQuorum& quorum,
         const AdPoADProposal& proposal, const AdPoADPrepareCertificate& cert) {
         if (!proposal.ValidShape() || cert.commitment != proposal.batch.Commitment(genesis) ||
