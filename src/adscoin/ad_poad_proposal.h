@@ -139,6 +139,37 @@ public:
             }
         entries.swap(trial.entries);
     }
+    using RelayCursor = std::tuple<uint256, uint256, uint32_t, uint8_t>;
+    std::vector<AdPoADViewMessage> Save() const {
+        std::vector<AdPoADViewMessage> saved;
+        for (const auto& [key, entry] : entries)
+            for (const auto& [index, message] : entry.votes) saved.push_back(message);
+        return saved;
+    }
+    template <typename Validator>
+    void Restore(const uint256& genesis, const std::vector<AdPoADViewMessage>& saved, Validator&& validate) {
+        if (saved.size() > 256 * AD_QUORUM_SIZE) return;
+        AdPoADViewPool trial;
+        for (const auto& message : saved) {
+            const auto quorum = validate(message.proposal.batch, message.proposal.events);
+            if (quorum) (void)trial.Accept(genesis, *quorum, message);
+        }
+        entries.swap(trial.entries);
+    }
+    std::optional<std::pair<RelayCursor, AdPoADViewMessage>> Next(
+        const std::optional<RelayCursor>& after) const {
+        auto it = after ? entries.lower_bound({std::get<0>(*after), std::get<1>(*after),
+            std::get<2>(*after)}) : entries.begin();
+        for (; it != entries.end(); ++it) {
+            const auto& [anchor, assignment, round] = it->first;
+            const bool same = after && anchor == std::get<0>(*after) &&
+                assignment == std::get<1>(*after) && round == std::get<2>(*after);
+            const auto vote = same ? it->second.votes.upper_bound(std::get<3>(*after)) : it->second.votes.begin();
+            if (vote != it->second.votes.end())
+                return std::make_pair(RelayCursor{anchor, assignment, round, vote->first}, vote->second);
+        }
+        return std::nullopt;
+    }
     void Clear() { entries.clear(); }
 };
 
