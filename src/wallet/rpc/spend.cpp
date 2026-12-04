@@ -17,6 +17,13 @@
 #include <wallet/fees.h>
 #include <wallet/rpc/util.h>
 #include <wallet/spend.h>
+#include <wallet/ad_transaction.h>
+#include <wallet/context.h>
+#include <node/context.h>
+#include <evo/evochainstate.h>
+#include <validation.h>
+#include <chainparams.h>
+#include <random.h>
 #include <wallet/wallet.h>
 
 #include <univalue.h>
@@ -749,6 +756,162 @@ static void SetOptionsInputWeights(const UniValue& inputs, UniValue& options)
         }
     }
     options.pushKV("input_sizes", sizes);
+}
+
+// Funding may consult the chain interface. Do not hold cs_main while
+// selecting coins or waiting for wallet synchronization.
+static UniValue FinishAdvertisingTransaction(CWallet& wallet, CMutableTransaction& tx,
+    const CTxOut& output, const node::NodeContext& node,
+    const std::function<bool(CMutableTransaction&)>& authorize)
+{
+    if (!node.chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+    auto& chainman = *node.chainman;
+    wallet.BlockUntilSyncedToCurrentChain();
+    CAmount fee{0};
+    bilingual_str error;
+    if (!FundAdWalletTransaction(wallet, tx, output, fee, error))
+        throw JSONRPCError(RPC_WALLET_ERROR, error.original);
+    LOCK(cs_main);
+    const auto* tip = chainman.ActiveChain().Tip();
+    const auto& params = Params().GetConsensus();
+    auto* evo = chainman.ActiveEvoIfLoaded();
+    if (!tip || chainman.IsInitialBlockDownload() || !evo || !evo->evodb ||
+        !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+    LOCK(wallet.cs_wallet);
+    EnsureWalletIsUnlocked(wallet);
+    if (!authorize(tx))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Advertising authorization failed");
+    if (!wallet.SignTransaction(tx))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Unable to sign advertising funding inputs");
+    const CTransaction signed_tx{tx};
+    adscoin::AdPendingView pending(*evo->evodb, params, *tip, chainman.ActiveChainstate().CoinsTip());
+    if (!pending.Ready() || !pending.Apply(signed_tx))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Advertising transaction rejected by current confirmed state");
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("hex", EncodeHexTx(signed_tx));
+    result.pushKV("txid", signed_tx.GetHash().GetHex());
+    result.pushKV("fee", ValueFromAmount(fee));
+    return result;
+}
+
+RPCHelpMan createadvertisingcampaign()
+{
+    return RPCHelpMan{"createadvertisingcampaign",
+        "Fund and sign an advertising campaign registration. Does not broadcast the transaction.",
+        {
+            {"advertiser", RPCArg::Type::STR, RPCArg::Optional::NO, "Advertiser wallet P2PKH address"},
+            {"publisher", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Publisher identifier"},
+            {"placement", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Placement identifier"},
+            {"creative", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Creative content hash"},
+            {"budget", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Locked advertising budget"},
+            {"expiry_height", RPCArg::Type::NUM, RPCArg::Optional::NO, "Campaign expiration block height"},
+            {"max_impression", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Maximum impression price"},
+            {"max_click", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Maximum click price"},
+            {"max_conversion", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Maximum conversion price"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed registration transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::STR_HEX, "campaign", "Campaign identifier"},
+            {RPCResult::Type::STR_HEX, "terms", "Campaign terms commitment"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            const auto dest = DecodeDestination(request.params[0].get_str());
+            const auto* pk = std::get_if<PKHash>(&dest);
+            if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected advertiser P2PKH address");
+            const auto key = ToKeyID(*pk);
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            adscoin::AdCampaignTerms terms;
+            terms.publisher_id = ParseHashV(request.params[1], "publisher");
+            terms.placement_id = ParseHashV(request.params[2], "placement");
+            terms.creative_hash = ParseHashV(request.params[3], "creative");
+            terms.max_impression = AmountFromValue(request.params[6]);
+            terms.max_click = AmountFromValue(request.params[7]);
+            terms.max_conversion = AmountFromValue(request.params[8]);
+            terms.event_mask = (terms.max_impression > 0 ? 1 : 0) |
+                (terms.max_click > 0 ? 2 : 0) | (terms.max_conversion > 0 ? 4 : 0);
+            if (!terms.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid campaign terms");
+            adscoin::AdCampaignRegistration registration;
+            auto& c = registration.campaign;
+            c.nonce = GetRandHash();
+            c.advertiser_key = key;
+            c.terms_hash = terms.Commitment(genesis);
+            c.verifier_policy_hash = adscoin::AdVerifierPolicyV1(genesis);
+            c.budget = AmountFromValue(request.params[4]);
+            const auto expiry = request.params[5].getInt<int64_t>();
+            if (expiry <= 0 || expiry > std::numeric_limits<int>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid expiration height");
+            c.expiry_height = static_cast<uint32_t>(expiry);
+            if (!c.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid campaign");
+            const auto id = c.Id(genesis);
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_CAMPAIGN;
+            SetAdWalletPayload(tx, registration);
+            auto result = FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{c.budget, adscoin::AdEscrowScript(id)}, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet,
+                        adscoin::AdCampaignSigningHash(genesis, CTransaction{funded}, c),
+                        key, registration.signature)) return false;
+                    SetAdWalletPayload(funded, registration);
+                    return true;
+                });
+            result.pushKV("campaign", id.GetHex());
+            result.pushKV("terms", c.terms_hash.GetHex());
+            return result;
+        },
+    };
+}
+
+RPCHelpMan createadvertisingawardtx()
+{
+    return RPCHelpMan{"createadvertisingawardtx",
+        "Fund and sign a fully authorized advertising award transaction. Does not broadcast.",
+        {
+            {"payload", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Fully signed award payload"},
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "Ordinary payment output address"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output amount (not advertising budget)"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed award transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            const auto& hex = request.params[0].get_str();
+            if (hex.empty() || hex.size() > 2 * adscoin::AD_PEER_AWARD_LIMIT || hex.size() % 2)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid award payload length");
+            const auto bytes = TryParseHex<unsigned char>(hex);
+            if (!bytes) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid award payload hex");
+            DataStream input{Span<const uint8_t>{*bytes}};
+            const auto award = adscoin::DecodeAdPeerAward(input);
+            if (!award) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid award payload");
+            const auto dest = DecodeDestination(request.params[1].get_str());
+            const auto amount = AmountFromValue(request.params[2]);
+            if (!IsValidDestination(dest) || amount <= 0)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid ordinary output");
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_AWARD;
+            SetAdWalletPayload(tx, *award);
+            return FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{amount, GetScriptForDestination(dest)}, *node,
+                [](CMutableTransaction&) { return true; });
+        },
+    };
 }
 
 RPCHelpMan fundrawtransaction()
