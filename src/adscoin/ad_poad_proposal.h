@@ -58,6 +58,30 @@ inline std::optional<AdPoADPreflight> ValidateAdPoADProposal(
     return AdPoADPreflight{*quorum, *amounts};
 }
 
+// Shared construction for manual submission and the receipt collector.
+// A proposal always belongs to the next confirmed campaign sequence and
+// the anchor of its authenticated award.
+inline std::optional<AdPoADProposal> BuildValidatedAdPoADProposal(
+    const uint256& genesis, AdChainState::Candidate& candidate,
+    const AdDispatchPolicy& policy, std::vector<AdDeliveryEvent> events)
+{
+    if (events.empty() || events.size() > policy.max_events) return std::nullopt;
+    const auto first = events.front();
+    const auto award = candidate.Market().ReadAward(first.auction_id);
+    const auto campaign = candidate.Market().ReadCampaign(first.campaign_id);
+    if (!award || !campaign || campaign->settlement_sequence == std::numeric_limits<uint32_t>::max())
+        return std::nullopt;
+    const auto batch = BuildAdPoADBatch(genesis, first.campaign_id,
+        award->award.anchor, award->award.anchor_height, award->award.epoch,
+        events, policy.max_events, campaign->settlement_sequence + 1);
+    if (!batch) return std::nullopt;
+    AdPoADProposal proposal;
+    proposal.batch = *batch;
+    proposal.events = std::move(events);
+    if (!ValidateAdPoADProposal(genesis, candidate, policy, proposal)) return std::nullopt;
+    return proposal;
+}
+
 inline uint256 AdVerifierJournalKey(const uint256& genesis, const AdVerifierSlot& slot)
 {
     HashWriter h;
