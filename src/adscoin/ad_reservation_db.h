@@ -10,14 +10,16 @@ using AdReservationRecords = std::map<uint256, AdBudgetReservation>;
 struct AdReservationUndo {
     uint256 parent;
     uint32_t height{0};
-    AdReservationRecords previous;
+    AdReservationRecords previous; // changed pre-existing records only
+    std::set<uint256> inserted;
+    uint256 previous_hash;
     uint256 next_hash;
     SERIALIZE_METHODS(AdReservationUndo, obj) {
-        READWRITE(obj.parent, obj.height, obj.previous, obj.next_hash);
+        READWRITE(obj.parent, obj.height, obj.previous, obj.inserted, obj.previous_hash, obj.next_hash);
     }
 };
 
-// Initial implementation stores a complete ledger per tip and undo.
+// Store one current ledger and per-block changed-record undo.
 // The enclosing EvoDB block transaction is shared with award and claim DBs.
 class AdReservationDb {
     CEvoDB& db;
@@ -25,7 +27,7 @@ class AdReservationDb {
     static std::string TipKey() { return "ads_ad_reservation_tip_v1"; }
     static std::string LedgerKey() { return "ads_ad_reservation_ledger_v1"; }
     static auto UndoKey(const uint256& block) {
-        return std::make_pair(std::string{"ads_ad_reservation_undo_v1"}, block);
+        return std::make_pair(std::string{"ads_ad_reservation_undo_v2"}, block);
     }
     uint256 Hash(const AdReservationRecords& records) const {
         HashWriter h;
@@ -82,8 +84,26 @@ public:
         const auto& next = ledger.Records();
         if (!AdReservedBudget(genesis, next).Valid() || !ValidTransition(previous, next, height))
             return false;
-        db.Write(UndoKey(block), AdReservationUndo{parent, height, previous, Hash(next)});
-        db.Write(LedgerKey(), next);
+        AdReservationUndo undo;
+        undo.parent = parent;
+        undo.height = height;
+        undo.previous_hash = Hash(previous);
+        undo.next_hash = Hash(next);
+        for (const auto& [id, now] : next) {
+            const auto it = previous.find(id);
+            if (it == previous.end()) {
+                undo.inserted.insert(id);
+                continue;
+            }
+            DataStream before{}, after{};
+            before << it->second;
+            after << now;
+            if (before.size() != after.size() ||
+                !std::equal(before.begin(), before.end(), after.begin()))
+                undo.previous.emplace(id, it->second);
+        }
+        db.Write(UndoKey(block), undo);
+        if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), next);
         db.Write(TipKey(), block);
         return true;
     }
@@ -92,17 +112,28 @@ public:
         AdReservationUndo undo;
         if (!db.HasActiveTransaction() || !IsAtTip(block) || parent.IsNull() ||
             parent == block || height == 0 || !db.Read(UndoKey(block), undo) ||
-            undo.parent != parent || undo.height != height ||
-            !AdReservedBudget(genesis, undo.previous).Valid()) return false;
+            undo.parent != parent || undo.height != height) return false;
         const auto current = Read(block);
-        if (Hash(current) != undo.next_hash || !ValidTransition(undo.previous, current, height) ||
-            (first_block && !undo.previous.empty())) return false;
+        if (Hash(current) != undo.next_hash) return false;
+        auto previous = current;
+        for (const auto& id : undo.inserted) {
+            if (undo.previous.count(id) || previous.erase(id) != 1) return false;
+        }
+        for (const auto& [id, old] : undo.previous) {
+            const auto it = previous.find(id);
+            if (it == previous.end()) return false;
+            it->second = old;
+        }
+        if (Hash(previous) != undo.previous_hash ||
+            !AdReservedBudget(genesis, previous).Valid() ||
+            !ValidTransition(previous, current, height) ||
+            (first_block && !previous.empty())) return false;
         db.Erase(UndoKey(block));
         if (first_block) {
             db.Erase(TipKey());
             db.Erase(LedgerKey());
         } else {
-            db.Write(LedgerKey(), undo.previous);
+            if (!undo.previous.empty() || !undo.inserted.empty()) db.Write(LedgerKey(), previous);
             db.Write(TipKey(), parent);
         }
         return true;
