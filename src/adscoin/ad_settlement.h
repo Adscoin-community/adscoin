@@ -78,7 +78,7 @@ inline std::optional<AdSettlementAmounts> ComputeAdSettlement(
     return result;
 }
 
-// Initial escrow spend only. The expected payouts must come exclusively
+// The expected payouts must come exclusively
 // from ComputeAdSettlement over verified claims and authenticated prices.
 // Ordinary UTXO signatures and consensus activation are separate.
 inline bool CheckAdSettlementValue(const uint256& genesis, const CTransaction& tx,
@@ -86,15 +86,15 @@ inline bool CheckAdSettlementValue(const uint256& genesis, const CTransaction& t
     const CCoinsViewCache& view, uint32_t height)
 {
     const auto payload = DecodeAdSettlement(tx);
-    if (!payload || genesis.IsNull() || !state.ValidShape() || state.IsRefunded() ||
+    if (!payload || genesis.IsNull() || !state.ValidShape() || !state.IsOpen() ||
         payload->batch.campaign_id != state.campaign.Id(genesis) ||
         height <= payload->batch.anchor_height || height <= state.registered_height ||
-        height >= state.campaign.expiry_height || tx.IsCoinBase() ||
-        amounts.gross <= 0 || amounts.gross > state.campaign.budget ||
-        amounts.remaining != state.campaign.budget - amounts.gross) return false;
+        height < state.last_settlement_height || height >= state.campaign.expiry_height || tx.IsCoinBase() ||
+        amounts.gross <= 0 || amounts.gross > state.remaining ||
+        amounts.remaining != state.remaining - amounts.gross) return false;
     const auto& escrow = view.AccessCoin(state.escrow);
-    if (escrow.IsSpent() || escrow.IsCoinBase() || escrow.nHeight != state.registered_height ||
-        escrow.out.nValue != state.campaign.budget ||
+    if (escrow.IsSpent() || escrow.IsCoinBase() || escrow.nHeight != state.escrow_height ||
+        escrow.out.nValue != state.remaining ||
         escrow.out.scriptPubKey != AdEscrowScript(payload->batch.campaign_id)) return false;
     std::set<COutPoint> seen;
     size_t escrow_count = 0;
@@ -112,7 +112,7 @@ inline bool CheckAdSettlementValue(const uint256& genesis, const CTransaction& t
             ordinary += coin.out.nValue;
         }
     }
-    if (escrow_count != 1 || ordinary > MAX_MONEY - state.campaign.budget) return false;
+    if (escrow_count != 1 || ordinary > MAX_MONEY - state.remaining) return false;
     // Canonical prefix: payouts in script order, then optional rollover.
     size_t index = 0;
     CAmount paid = 0;
@@ -135,6 +135,51 @@ inline bool CheckAdSettlementValue(const uint256& genesis, const CTransaction& t
             out.nValue > ordinary - change) return false;
         change += out.nValue;
     }
+    return true;
+}
+template <typename FactsResolver, typename StrictVerifier, typename PriceResolver>
+bool AdCampaignOverlay::Settle(const uint256& genesis, const CTransaction& tx,
+    uint32_t height, const CCoinsViewCache& view,
+    const std::vector<AdDeliveryEvent>& events, const AdQuorum& quorum,
+    uint32_t max_events, const CScript& fee_destination, AdClaimOverlay& claims,
+    FactsResolver&& facts, StrictVerifier&& verify, PriceResolver&& price)
+{
+    const auto p = DecodeAdSettlement(tx);
+    if (!p) return false;
+    auto state = Read(p->batch.campaign_id);
+    if (!state || !state->ValidShape() || !state->IsOpen() ||
+        p->batch.anchor_height < state->registered_height) return false;
+    const auto verified = VerifyAdPoADBatch(genesis, p->batch, events, quorum,
+        p->certificate, max_events, facts, verify,
+        [&](const uint256& key) { return claims.Claimed(key); });
+    if (!verified) return false;
+    std::vector<AdPricedClaim> prices;
+    prices.reserve(events.size());
+    for (const auto& event : events) {
+        const auto item = price(event);
+        if (!item || item->claim != event.ClaimKey(genesis)) return false;
+        prices.push_back(*item);
+    }
+    const auto amounts = ComputeAdSettlement(state->campaign, state->remaining,
+        *verified, prices, fee_destination);
+    if (!amounts || !CheckAdSettlementValue(genesis, tx, *state, *amounts, view, height))
+        return false;
+    const auto txid = tx.GetHash().ToUint256();
+    state->remaining = amounts->remaining;
+    state->settled += amounts->gross;
+    state->last_settlement_height = height;
+    state->last_settlement_txid = txid;
+    if (state->remaining > 0) {
+        if (amounts->payouts.size() >= COutPoint::NULL_INDEX) return false;
+        state->escrow = COutPoint{txid, static_cast<uint32_t>(amounts->payouts.size())};
+        state->escrow_height = height;
+    } else {
+        state->escrow.SetNull();
+        state->escrow_height = 0;
+    }
+    if (!state->ValidShape() || !claims.Stage(genesis, p->batch, *verified, txid, height))
+        return false;
+    changes.insert_or_assign(p->batch.campaign_id, *state);
     return true;
 }
 }
