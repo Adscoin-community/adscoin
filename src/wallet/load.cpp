@@ -23,6 +23,7 @@
 #include <random.h>
 #include <util/moneystr.h>
 #include <util/strencodings.h>
+#include <algorithm>
 #include <map>
 #include <set>
 #include <functional>
@@ -675,8 +676,72 @@ struct AdvertisingSettlementWorker {
             dirty = false;
         }
         if (ids->empty()) { cursor.reset(); return; }
-        auto it = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
-        if (it == ids->end()) it = ids->begin();
+        // Fetch network certificates outside cs_main. Archived certificates
+        // already carry their payload, so do not fetch them again.
+        std::map<uint256, std::vector<uint8_t>> fetched;
+        std::map<uint256, adscoin::AdSettlement> decoded;
+        for (const auto& commitment : *ids) {
+            const auto known = retry.find(commitment);
+            if (known != retry.end() && (known->second.confirmed_height ||
+                now < known->second.next ||
+                (!known->second.txid.IsNull() && node->mempool->get(known->second.txid)))) continue;
+            const std::vector<uint8_t>* bytes = nullptr;
+            if (known != retry.end() && !known->second.payload.empty()) {
+                bytes = &known->second.payload;
+            } else {
+                auto payload = node->peerman->GetAdvertisingPoAD(commitment);
+                if (!payload) continue;
+                bytes = &fetched.emplace(commitment, std::move(*payload)).first->second;
+            }
+            try {
+                DataStream stream{Span<const uint8_t>{*bytes}};
+                adscoin::AdSettlement settlement;
+                stream >> settlement;
+                if (stream.empty() && settlement.ValidShape() && !settlement.events.empty() &&
+                    settlement.batch.Commitment(Params().GetConsensus().hashGenesisBlock) == commitment)
+                    decoded.emplace(commitment, std::move(settlement));
+            } catch (const std::exception&) { continue; }
+        }
+        // Earliest last admissible block first. Campaign expiry is exclusive,
+        // reservation expiry inclusive, and the anchor is checked against the
+        // parent of the candidate block. Use wide arithmetic for the horizon.
+        std::map<uint256, uint64_t> deadlines;
+        {
+            LOCK(cs_main);
+            const auto* tip = node->chainman->ActiveChain().Tip();
+            auto* evo = node->chainman->ActiveEvoIfLoaded();
+            const auto& params = Params().GetConsensus();
+            if (!tip || !evo || !evo->evodb || node->chainman->IsInitialBlockDownload()) return;
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            adscoin::AdChainState chain(*evo->evodb, params.hashGenesisBlock);
+            if (!policy || !chain.IsAtTip(tip->GetBlockHash())) return;
+            auto candidate = chain.Begin(*tip);
+            for (const auto& [commitment, settlement] : decoded) {
+                const auto campaign = candidate->Market().ReadCampaign(settlement.batch.campaign_id);
+                if (!campaign || !campaign->IsOpen() || campaign->campaign.expiry_height == 0) continue;
+                uint64_t deadline = std::min<uint64_t>(campaign->campaign.expiry_height - 1,
+                    uint64_t{settlement.batch.anchor_height} + policy->epochs.max_history_depth + 1);
+                bool available{true};
+                for (const auto& event : settlement.events) {
+                    const auto reservation = candidate->Market().ReadReservation(event.auction_id);
+                    if (!reservation) { available = false; break; }
+                    deadline = std::min<uint64_t>(deadline, reservation->expires_height);
+                }
+                if (available && deadline >= candidate->Height())
+                    deadlines.emplace(commitment, deadline);
+            }
+        }
+        // Rotate equal-deadline candidates using the existing cursor. The
+        // discovery cursor remains independent of this local execution order.
+        auto start = cursor ? std::upper_bound(ids->begin(), ids->end(), *cursor) : ids->begin();
+        std::rotate(ids->begin(), start, ids->end());
+        std::stable_sort(ids->begin(), ids->end(), [&](const uint256& a, const uint256& b) {
+            const auto x = deadlines.find(a), y = deadlines.find(b);
+            if (x == deadlines.end()) return false;
+            if (y == deadlines.end()) return true;
+            return x->second < y->second;
+        });
+        auto it = ids->begin();
         // Bound funded work per scheduler tick. Serial admission makes each
         // accepted transaction visible to subsequent fee-input selection.
         static constexpr size_t MAX_SETTLEMENT_ATTEMPTS_PER_TICK{4};
@@ -696,6 +761,7 @@ struct AdvertisingSettlementWorker {
                     discovery_cursor = discovered[discovery_progress++];
                 }
             }
+            if (!deadlines.count(commitment)) continue;
             // Keep the journal bounded without silently dropping submitted history.
             if (!retry.count(commitment) && retry.size() >= MAX_HISTORY) {
                 LogPrint(BCLog::NET, "Automatic settlement history full; refusing new entries\n");
@@ -706,8 +772,9 @@ struct AdvertisingSettlementWorker {
             if (!state.txid.IsNull() && node->mempool->get(state.txid)) continue;
             if (now < state.next) continue;
             if (state.payload.empty()) {
-                const auto payload = node->peerman->GetAdvertisingPoAD(commitment);
-                if (!payload) continue;
+                const auto cached = fetched.find(commitment);
+                if (cached == fetched.end()) continue;
+                const auto* payload = &cached->second;
                 try {
                     DataStream stream{Span<const uint8_t>{*payload}};
                     adscoin::AdSettlement settlement;
