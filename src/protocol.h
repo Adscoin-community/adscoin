@@ -299,6 +299,7 @@ inline constexpr const char* HEADERS2{"headers2"};
 inline constexpr const char* GETQUORUMROTATIONINFO{"getqrinfo"};
 inline constexpr const char* QUORUMROTATIONINFO{"qrinfo"};
 inline constexpr const char* PLATFORMBAN{"platformban"};
+inline constexpr const char* ADHELLO{"adhello"};
 inline constexpr const char* ADREQUEST{"adrequest"};
 inline constexpr const char* ADBID{"adbid"};
 inline constexpr const char* ADAWARD{"adaward"};
@@ -383,6 +384,7 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::ADHELLO,
     NetMsgType::ADREQUEST,
     NetMsgType::ADBID,
     NetMsgType::ADAWARD,
