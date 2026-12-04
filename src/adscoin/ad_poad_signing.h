@@ -176,6 +176,18 @@ public:
         if (!VerifyAdQuorumCertificate(genesis, it->second.quorum, cert)) return std::nullopt;
         return cert;
     }
+    // Enumerate commitments without copying potentially large receipt vectors.
+    [[nodiscard]] std::vector<uint256> CertifiedCommitments(const uint256& genesis,
+        const std::optional<uint256>& after, size_t limit) const {
+        std::vector<uint256> result;
+        if (tip.IsNull() || !limit) return result;
+        for (auto it = after ? pending.upper_bound(*after) : pending.begin();
+             it != pending.end() && result.size() < limit; ++it) {
+            if (it->second.votes.size() >= AD_QUORUM_THRESHOLD &&
+                Complete(genesis, it->first)) result.push_back(it->first);
+        }
+        return result;
+    }
     [[nodiscard]] const AdPoADBatch* Batch(const uint256& commitment) const {
         const auto it = pending.find(commitment);
         return it == pending.end() ? nullptr : &it->second.batch;
