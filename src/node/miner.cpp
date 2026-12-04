@@ -7,6 +7,7 @@
 #include <common/args.h>
 #include <node/miner.h>
 #include <adscoin/subsidy.h>
+#include <adscoin/treasury.h>
 
 #include <chain.h>
 #include <chainparams.h>
@@ -195,7 +196,16 @@ void BlockAssembler::FillBlockPayments(CMutableTransaction& txNew, const CBlockI
         throw std::runtime_error("AdsCoin masternode payout total mismatch");
     }
     txNew.vout[0].nValue = shares.miner + feeReward;
+    for (const auto& output : txNew.vout)
+        if (adscoin::IsTreasuryScript(output.scriptPubKey))
+            throw std::runtime_error("Reserved treasury script cannot be a miner payout");
+    for (const auto& output : payments)
+        if (adscoin::IsTreasuryScript(output.scriptPubKey))
+            throw std::runtime_error("Reserved treasury script cannot be a masternode payout");
     txNew.vout.insert(txNew.vout.end(), payments.begin(), payments.end());
+    const auto treasury = adscoin::TreasuryIssuance(height, chainparams.GetConsensus());
+    if (treasury > 0)
+        txNew.vout.emplace_back(treasury, adscoin::TreasuryScript());
 }
 
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn)
