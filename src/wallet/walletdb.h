@@ -257,6 +257,36 @@ public:
         return TxnCommit();
     }
 
+    bool ReadAdVerifierDecision(const uint256& slot, uint256& decision)
+    {
+        const auto key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        decision.SetNull();
+        if (!m_batch->Exists(key)) return true;
+        return m_batch->Read(key, decision) && !decision.IsNull();
+    }
+
+    // Commit the round transition and irreversible final decision together.
+    template <typename State, typename Transition>
+    bool FinalizeAdPoADRound(const uint256& slot, const uint256& commitment, Transition&& transition)
+    {
+        if (slot.IsNull() || commitment.IsNull() || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adpoadroundv1"}, slot);
+        const auto decision_key = std::make_pair(std::string{"adverifierdecisionv1"}, slot);
+        State state;
+        const bool exists = m_batch->Exists(key);
+        if (exists && (!m_batch->Read(key, state) || !state.ValidShape())) return false;
+        uint256 previous;
+        if (!ReadAdVerifierDecision(slot, previous) ||
+            (!previous.IsNull() && previous != commitment)) return false;
+        if (!transition(state) || !state.ValidShape() || !TxnBegin()) return false;
+        if (!WriteIC(key, state, exists) ||
+            (previous.IsNull() && !WriteIC(decision_key, commitment, false))) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     // Round state is updated atomically under cs_wallet. A missing record
     // is distinguishable from an unreadable existing record.
     template <typename State, typename Transition>
