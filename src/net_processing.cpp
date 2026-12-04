@@ -7153,7 +7153,7 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
             // Locally discovered and remotely submitted proofs share the same
             // chain-aware admission rules, including the challenge window.
             const auto admit_evidence = [&](auto& candidate, const adscoin::AdEquivocationProof& proof) {
-                if (!proof.ValidShape() || m_ad_equivocation.size() >= 4096) return false;
+                if (!proof.ValidShape()) return false;
                 const auto id = proof.Id(params.hashGenesisBlock);
                 if (m_ad_equivocation.count(id)) return false;
                 const auto end = adscoin::AdChallengeEnd(policy->epochs, policy->liability, proof.slot.anchor_height);
@@ -7162,8 +7162,47 @@ bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream&
                         return adscoin::ResolveAdSlashAssignment(candidate, params.hashGenesisBlock,
                             policy->epochs, policy->min_verifier_age, slot, proof.context);
                     })) return false;
-                m_ad_equivocation.emplace(id, proof);
-                m_ad_evidence_order.emplace(proof.slot.anchor_height, id);
+                const auto key = std::make_pair(proof.slot.anchor_height, id);
+                if (m_ad_equivocation.size() >= 4096) {
+                    // Keep the earliest actionable proof for each accused node
+                    // whenever possible. Multiple signed pairs against one bond
+                    // must not crowd out evidence against a different bond.
+                    std::map<uint256, size_t> counts;
+                    for (const auto& [stored_id, stored] : m_ad_equivocation)
+                        ++counts[stored.slot.node_id];
+                    const bool known_node = counts.count(proof.slot.node_id) != 0;
+                    auto victim = m_ad_evidence_order.end();
+                    for (auto it = m_ad_evidence_order.rbegin(); it != m_ad_evidence_order.rend(); ++it) {
+                        const auto found = m_ad_equivocation.find(it->second);
+                        if (found == m_ad_equivocation.end()) continue;
+                        const auto& accused = found->second.slot.node_id;
+                        if (known_node) {
+                            // Replace only a later proof for the same node.
+                            if (accused != proof.slot.node_id || !(key < *it)) continue;
+                        } else if (counts.at(accused) <= 1) {
+                            continue;
+                        }
+                        victim = std::prev(it.base());
+                        break;
+                    }
+                    // If every node already has exactly one proof, prefer an
+                    // earlier deadline over the least urgent existing entry.
+                    if (victim == m_ad_evidence_order.end() && !known_node &&
+                        !m_ad_evidence_order.empty()) {
+                        const auto last = std::prev(m_ad_evidence_order.end());
+                        if (key < *last) victim = last;
+                    }
+                    if (victim == m_ad_evidence_order.end()) return false;
+                    const auto evicted = victim->second;
+                    // Allocate the replacement before erasing the old proof.
+                    m_ad_equivocation.emplace(id, proof);
+                    m_ad_evidence_order.emplace(key);
+                    m_ad_equivocation.erase(evicted);
+                    m_ad_evidence_order.erase(victim);
+                } else {
+                    m_ad_equivocation.emplace(id, proof);
+                    m_ad_evidence_order.emplace(key);
+                }
                 m_ad_poad_dirty = true;
                 accepted_evidence.push_back(proof);
                 LogPrintf("Authenticated advertising equivocation: %s\n", id.GetHex());
