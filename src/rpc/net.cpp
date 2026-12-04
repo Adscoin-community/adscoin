@@ -1602,6 +1602,34 @@ static RPCHelpMan getadvertisingpoad()
     };
 }
 
+static RPCHelpMan listadvertisingpoad()
+{
+    return RPCHelpMan{"listadvertisingpoad",
+        "List currently valid certified PoAD commitments awaiting confirmed settlement. "
+        "A listed commitment may already have a pending mempool transaction.",
+        {
+            {"after", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Exclusive pagination cursor"},
+            {"limit", RPCArg::Type::NUM, RPCArg::Default{32}, "Maximum number of commitments (1-256)"},
+        },
+        RPCResult{RPCResult::Type::ARR, "", "", {
+            {RPCResult::Type::STR_HEX, "", "PoAD commitment"},
+        }},
+        RPCExamples{HelpExampleCli("listadvertisingpoad", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            std::optional<uint256> after;
+            if (!request.params[0].isNull()) after = ParseHashV(request.params[0], "after");
+            const auto limit = request.params[1].isNull() ? 32 : request.params[1].getInt<int>();
+            if (limit < 1 || limit > 256)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Limit must be between 1 and 256");
+            const auto ids = EnsurePeerman(EnsureAnyNodeContext(request.context)).ListAdvertisingPoAD(after, limit);
+            if (!ids) throw JSONRPCError(RPC_MISC_ERROR, "Certified PoAD queue unavailable");
+            UniValue result{UniValue::VARR};
+            for (const auto& id : *ids) result.push_back(id.GetHex());
+            return result;
+        },
+    };
+}
+
 void RegisterNetRPCCommands(CRPCTable &t)
 {
     static const CRPCCommand commands[]{
@@ -1612,6 +1640,7 @@ void RegisterNetRPCCommands(CRPCTable &t)
         {"network", &createadvertisingbid},
         {"network", &createadvertisingpoad},
         {"network", &getadvertisingpoad},
+        {"network", &listadvertisingpoad},
         {"network", &getadvertisingproposal},
         {"network", &getpeerinfo},
         {"network", &addnode},
