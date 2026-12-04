@@ -145,6 +145,16 @@ public:
             now - r.closes_ms > max_close_age) return std::nullopt;
         return it->second.proposal;
     }
+    [[nodiscard]] std::vector<uint256> ClosedOpportunities(uint64_t now, uint64_t max_age) const {
+        std::vector<uint256> result;
+        for (const auto& [id, auction] : auctions) {
+            const auto& r = auction.request.opportunity;
+            if (!auction.awarded && !auction.bids.empty() && now >= r.closes_ms &&
+                now <= r.delivery_end_ms && now - r.closes_ms <= max_age)
+                result.push_back(id);
+        }
+        return result;
+    }
     // Produces an unsigned proposal only. Both award signatures and current
     // chain validation are still required before publication or settlement.
     [[nodiscard]] std::optional<AdAwardPayload> Propose(const uint256& id, uint64_t now) const {

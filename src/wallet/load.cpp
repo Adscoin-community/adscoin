@@ -13,6 +13,8 @@
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_poad_proposal.h>
+#include <adscoin/ad_award_signing.h>
+#include <wallet/ad_transaction.h>
 #include <key_io.h>
 #include <validation.h>
 #include <evo/evochainstate.h>
@@ -1214,6 +1216,66 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
+    if (context.args->IsArgSet("-adawardwallet") && context.args->IsArgSet("-adawardkey") &&
+        context.args->IsArgSet("-adawardrole")) {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        const auto* pk = std::get_if<PKHash>(&dest);
+        const auto role_name = context.args->GetArg("-adawardrole", "");
+        const uint8_t role = role_name == "advertiser" ? 1 : role_name == "exchange" ? 2 : 0;
+        if (pk && role) {
+            const CKeyID key = ToKeyID(*pk);
+            context.scheduler->scheduleEvery([&context, name, key, role] {
+                auto* node = context.node_context;
+                if (!node || !node->peerman || !node->chainman) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || wallet->IsLocked() ||
+                        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    const auto work = node->peerman->ListAdvertisingAwardWork(key, role, 16);
+                    if (!work) return;
+                    for (const auto& [id, bytes] : *work) {
+                        try {
+                            DataStream input{Span<const uint8_t>{bytes}};
+                            auto proposal = adscoin::DecodeAdPeerAward(input);
+                            if (!proposal) continue;
+                            adscoin::AdAwardSignatureMessage message;
+                            {
+                                LOCK(cs_main);
+                                const auto* tip = node->chainman->ActiveChain().Tip();
+                                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                                const auto& params = Params().GetConsensus();
+                                const auto now = GetTime<std::chrono::milliseconds>().count();
+                                if (!tip || !evo || !evo->evodb || now <= 0 ||
+                                    node->chainman->IsInitialBlockDownload()) return;
+                                const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+                                if (!policy) return;
+                                const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock,
+                                    *tip, *policy, static_cast<uint64_t>(now));
+                                if (!validator.Ready()) return;
+                                const auto signers = validator.ResolveAwardSigners(*proposal);
+                                if (!signers || (role == 1 ? signers->advertiser : signers->exchange) != key ||
+                                    proposal->award.Commitment(params.hashGenesisBlock) != id) continue;
+                                LOCK(wallet->cs_wallet);
+                                if (wallet->IsLocked()) return;
+                                message.role = role;
+                                message.proposal = std::move(*proposal);
+                                if (!SignAdWalletAuthorization(*wallet, id, key, message.signature)) continue;
+                                WalletBatch journal(wallet->GetDatabase());
+                                if (!journal.RecordAdAwardDecision(params.hashGenesisBlock,
+                                    message.proposal.request.Id(params.hashGenesisBlock), key, role, id)) continue;
+                            }
+                            DataStream output{};
+                            output << message;
+                            (void)node->peerman->SubmitAdvertising(NetMsgType::ADAWARDSIG, output);
+                        } catch (const std::exception& e) {
+                            LogPrint(BCLog::NET, "Automatic award signing deferred: %s\n", e.what());
+                        }
+                    }
+                    return;
+                }
+            }, 2s);
+        } else LogPrintf("Automatic advertising award signing: invalid signer or role\n");
+    }
     if (context.args->IsArgSet("-adverifierwallet") &&
         context.args->IsArgSet("-adverifiernode")) {
         const auto name = context.args->GetArg("-adverifierwallet", "");

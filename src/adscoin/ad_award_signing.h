@@ -132,6 +132,22 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] bool HasRole(const uint256& commitment, uint8_t role) const {
+        const auto it = pending.find(commitment);
+        return it != pending.end() && (role == 1 ? it->second.advertiser : it->second.exchange);
+    }
+    [[nodiscard]] std::vector<AdAwardPayload> UnsignedForRole(uint8_t role) const {
+        std::vector<AdAwardPayload> result;
+        for (const auto& [id, entry] : pending) {
+            if (role == 1 ? entry.advertiser : entry.exchange) continue;
+            auto proposal = entry.payload;
+            proposal.award.advertiser_signature = {};
+            proposal.award.exchange_signature = {};
+            result.push_back(std::move(proposal));
+        }
+        return result;
+    }
+
     [[nodiscard]] std::vector<AdAwardSignatureMessage> Save() const {
         std::vector<AdAwardSignatureMessage> result;
         for (const auto& [id, entry] : pending) {

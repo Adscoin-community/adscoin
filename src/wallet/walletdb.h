@@ -382,6 +382,24 @@ public:
             saved == fee;
     }
 
+    // One local authorization per opportunity, role and signer. Persist
+    // before releasing any signature, including across wallet restarts.
+    bool RecordAdAwardDecision(const uint256& genesis, const uint256& opportunity,
+        const uint160& signer, uint8_t role, const uint256& commitment)
+    {
+        if (genesis.IsNull() || opportunity.IsNull() || signer.IsNull() ||
+            commitment.IsNull() || (role != 1 && role != 2) || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adawarddecisionv1"},
+            std::make_pair(genesis, std::make_pair(opportunity, std::make_pair(signer, role))));
+        if (m_batch->Exists(key)) {
+            uint256 saved;
+            return m_batch->Read(key, saved) && saved == commitment;
+        }
+        if (!TxnBegin()) return false;
+        if (!WriteIC(key, commitment, false)) { TxnAbort(); return false; }
+        return TxnCommit();
+    }
+
     bool HasAdReservedTransaction(const uint256& genesis, const uint256& work, bool penalty)
     {
         return m_batch->Exists(std::make_pair(std::string{penalty ?

@@ -674,6 +674,7 @@ public:
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> ListAdvertisingAwardWork(const uint160& key, uint8_t role, size_t limit) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPoAD(const uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> NextAdvertisingRecovery(const uint256& verifier, const std::optional<uint256>& after, uint256& commitment) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     std::optional<std::vector<uint8_t>> GetAdvertisingPrepareCertificate(const std::vector<uint8_t>& proposal_bytes, const uint256& commitment, uint32_t round) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
@@ -6572,6 +6573,59 @@ std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(cons
         return std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
     } catch (const EvoDbInconsistencyError& e) {
         LogPrint(BCLog::NET, "Advertising proposal unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::pair<uint256, std::vector<uint8_t>>>> PeerManagerImpl::ListAdvertisingAwardWork(
+    const uint160& key, uint8_t role, size_t limit)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (key.IsNull() || (role != 1 && role != 2) || now <= 0 || !tip ||
+        !evo || !evo->evodb || m_opts.ignore_incoming_txs || m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    if (!policy) return std::nullopt;
+    try {
+        const uint64_t wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_bids, validator);
+        RestoreAdvertisingAwards(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        m_ad_award_signing.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(), wall, policy->max_clock_skew_ms, validator);
+        auto proposals = m_ad_award_signing.UnsignedForRole(role);
+        // Only the exchange initiates signing from its observed bid book.
+        // The advertiser responds to an authenticated exchange proposal.
+        if (role == 2) {
+            for (const auto& id : m_ad_bid_book.ClosedOpportunities(wall, policy->max_clock_skew_ms)) {
+                auto proposal = m_ad_bid_book.Propose(id, wall);
+                if (proposal) proposals.push_back(std::move(*proposal));
+            }
+        }
+        std::sort(proposals.begin(), proposals.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.request.closes_ms, a.award.opportunity) <
+                std::tie(b.request.closes_ms, b.award.opportunity);
+        });
+        std::vector<std::pair<uint256, std::vector<uint8_t>>> result;
+        std::set<uint256> seen;
+        for (const auto& proposal : proposals) {
+            if (result.size() >= std::min<size_t>(limit, 32)) break;
+            const auto id = proposal.award.Commitment(params.hashGenesisBlock);
+            if (m_ad_award_signing.HasRole(id, role) || !seen.insert(id).second) continue;
+            const auto signers = validator.ResolveAwardSigners(proposal);
+            if (!signers || (role == 1 ? signers->advertiser : signers->exchange) != key) continue;
+            DataStream stream{};
+            stream << proposal;
+            result.emplace_back(id, std::vector<uint8_t>(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()));
+        }
+        return result;
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising award work unavailable: %s\n", e.what());
         return std::nullopt;
     }
 }
