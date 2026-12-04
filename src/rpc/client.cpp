@@ -37,6 +37,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     {"listadvertisingequivocation", 1, "limit"},
     {"listadvertisingpoad", 1, "limit"},
     {"getadvertisingsettlementstatus", 1, "limit"},
+    {"getadvertisingpenaltystatus", 1, "limit"},
     {"createadvertisingpoad", 0, "events"},
     {"slashadvertisingverifier", 2, "fee_vout"},
     {"slashadvertisingverifier", 3, "fee"},
