@@ -78,11 +78,12 @@ public:
     [[nodiscard]] bool Verify(const AdPeerBid& p) const {
         return now < p.request.opportunity.closes_ms && Revalidate(p);
     }
-    [[nodiscard]] bool Verify(const AdAwardPayload& p) const {
+    struct AwardSigners { uint160 advertiser; uint160 exchange; };
+    [[nodiscard]] std::optional<AwardSigners> ResolveAwardSigners(const AdAwardPayload& p) const {
         if (!p.ValidShape() || p.bids.size() > policy.max_bids ||
-            !Request(AdPeerRequest{1, p.request, p.placement_nonce}, true)) return false;
+            !Request(AdPeerRequest{1, p.request, p.placement_nonce}, true)) return std::nullopt;
         const auto snapshot = nodes.ReadAt(parent, p.request.anchor_height, policy.epochs.max_history_depth);
-        if (!snapshot || !Eligible(p.request, *snapshot)) return false;
+        if (!snapshot || !Eligible(p.request, *snapshot)) return std::nullopt;
         std::map<uint256, const AdCampaignTerms*> terms;
         for (size_t i = 0; i < p.bids.size(); ++i) terms.emplace(p.bids[i].campaign_id, &p.terms[i]);
         const auto winner = SelectAdWinningBid(genesis, p.request, p.bids, policy.max_bids,
@@ -93,16 +94,21 @@ public:
                 return it != terms.end() && it->second->Authenticates(genesis, c.campaign) &&
                     it->second->Allows(r, b) && Budget(c, b);
             });
-        if (!winner || !MatchAdWinningAward(genesis, p.request, *winner, p.award)) return false;
+        if (!winner || !MatchAdWinningAward(genesis, p.request, *winner, p.award)) return std::nullopt;
         const auto campaign = campaigns.Read(winner->campaign_id);
-        if (!campaign) return false;
-        const AdAwardContext context{p.award.campaign_id, p.request.anchor,
-                                     p.request.anchor_height, p.request.epoch};
-        return VerifyAdAuctionAward(genesis, p.award, *campaign, context, *snapshot,
-            [&](const AdAuctionAward& award, const AdCampaign& c) {
-                const auto it = terms.find(award.campaign_id);
-                return it != terms.end() && it->second->Authenticates(genesis, c) && it->second->Allows(award);
-            });
+        if (!campaign) return std::nullopt;
+        const auto terms_it = terms.find(p.award.campaign_id);
+        if (terms_it == terms.end() || !terms_it->second->Authenticates(genesis, campaign->campaign) ||
+            !terms_it->second->Allows(p.award)) return std::nullopt;
+        return AwardSigners{campaign->campaign.advertiser_key,
+                            snapshot->at(p.award.exchange_id).current_operator_key};
+    }
+    [[nodiscard]] bool Verify(const AdAwardPayload& p) const {
+        const auto signers = ResolveAwardSigners(p);
+        if (!signers) return false;
+        const auto digest = p.award.Commitment(genesis);
+        return VerifyAdAwardSignature(digest, signers->advertiser, p.award.advertiser_signature) &&
+            VerifyAdAwardSignature(digest, signers->exchange, p.award.exchange_signature);
     }
 };
 }
