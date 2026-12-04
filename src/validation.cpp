@@ -460,7 +460,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
 
-        if (IsProviderTx(tx) || adscoin::IsTreasuryGovernance(tx)) {
+        if (IsProviderTx(tx) || adscoin::IsTreasuryTransaction(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
@@ -995,8 +995,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "non-BIP68-final");
     }
 
+    // Treasury coins may enter the generic value checker only after the
+    // full governance and mined-quorum authorization against confirmed state.
+    const bool treasury_spend = tx.nType == TRANSACTION_ADSCOIN_TREASURY_SPEND;
+    if (treasury_spend) {
+        const auto* treasury_tip = m_active_chainstate.m_chain.Tip();
+        if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(treasury_tip, m_active_chainstate.m_chainman), state))
+            return false;
+    }
     // The mempool holds txs for the next block, so pass height+1 to CheckTxInputs
-    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees)) {
+    if (!Consensus::CheckTxInputs(tx, state, m_view, m_active_chainstate.m_chain.Height() + 1, ws.m_base_fees, treasury_spend)) {
         return false; // state filled in by CheckTxInputs
     }
 
@@ -1097,16 +1105,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // mined
     // NOTE: we use UTXO here and do NOT allow mempool txes as masternode collaterals
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
-    if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+    if (!treasury_spend && !CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
-    if (adscoin::IsTreasuryGovernance(tx)) {
+    if (adscoin::IsTreasuryTransaction(tx)) {
         const auto& genesis = chainparams.GetConsensus().hashGenesisBlock;
         const auto key = adscoin::GetTreasuryConflictKey(tx, genesis);
         if (!key) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-governance-payload");
         // Conservative policy: no replacement of a pending governance action,
         // even if its funding inputs differ. Both locks are already held.
         for (const auto& held : m_pool.mapTx) {
-            if (adscoin::IsTreasuryGovernance(held.GetTx()) &&
+            if (adscoin::IsTreasuryTransaction(held.GetTx()) &&
                 adscoin::GetTreasuryConflictKey(held.GetTx(), genesis) == key) {
                 return state.Invalid(TxValidationResult::TX_CONFLICT, "treasury-governance-conflict");
             }
@@ -1473,7 +1481,7 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
     for (const auto& tx : package) {
         // Governance actions require single-transaction admission until
         // package-local conflict accounting and replacement are implemented.
-        if (package.size() > 1 && adscoin::IsTreasuryGovernance(*tx))
+        if (package.size() > 1 && adscoin::IsTreasuryTransaction(*tx))
             return state.Invalid(PackageValidationResult::PCKG_POLICY, "treasury-governance-single-admission");
         if (!tx->IsPlatformTransfer()) continue;
         const auto payload = GetTxPayload<CAssetUnlockPayload>(*tx);
@@ -3576,7 +3584,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         std::vector<CTransactionRef> stale_treasury;
         for (const auto& entry : m_mempool->mapTx) {
             const auto& tx = entry.GetTx();
-            if (!adscoin::IsTreasuryGovernance(tx)) continue;
+            if (!adscoin::IsTreasuryTransaction(tx)) continue;
             TxValidationState tx_state;
             if (!m_special_tx.CheckSpecialTx(tx, pindexNew, GetSpecialTxRules(pindexNew, m_chainman),
                                              CoinsTip(), /*check_sigs=*/true, tx_state)) {
