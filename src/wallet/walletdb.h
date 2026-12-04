@@ -284,6 +284,34 @@ public:
         return TxnCommit();
     }
 
+    // Independent lifetime budget for third-party verifier penalties.
+    // Call under cs_wallet; never decrease the durable reservation total.
+    bool HasAdPenaltyBudget(const uint256& genesis)
+    {
+        return m_batch->Exists(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis));
+    }
+
+    bool ReadAdPenaltyBudget(const uint256& genesis, int64_t& total)
+    {
+        return m_batch->Read(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis), total);
+    }
+
+    bool WriteAdPenaltyBudget(const uint256& genesis, int64_t total)
+    {
+        if (genesis.IsNull() || total < 0 || HasActiveTxn()) return false;
+        int64_t previous{0};
+        const bool exists = HasAdPenaltyBudget(genesis);
+        if (exists && (!ReadAdPenaltyBudget(genesis, previous) || previous < 0 ||
+            total < previous)) return false;
+        if (!TxnBegin()) return false;
+        if (!WriteIC(std::make_pair(std::string{"adpenaltybudgetv1"}, genesis), total, exists)) {
+            TxnAbort();
+            return false;
+        }
+        if (!TxnCommit()) return false;
+        return true;
+    }
+
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
 
