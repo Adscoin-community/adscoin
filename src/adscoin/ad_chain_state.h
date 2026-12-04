@@ -46,6 +46,7 @@ public:
         const uint32_t height;
         AdMarketBlock market;
         AdNodeOverlay node_overlay;
+        bool speculative{false};
         bool finished{false};
         bool failed{false};
         friend class AdChainState;
@@ -56,8 +57,16 @@ public:
               node_overlay(state.genesis, [&state](const uint256& id) {
                   return state.nodes.Read(id);
               }) {}
+        Candidate(const Candidate& source)
+            : owner(source.owner), parent(source.parent), height(source.height),
+              market(source.market), node_overlay(source.node_overlay),
+              speculative(true), finished(source.finished), failed(source.failed) {}
     public:
-        Candidate(const Candidate&) = delete;
+        // The owner must outlive every fork. Speculative forks cannot stage.
+        [[nodiscard]] std::unique_ptr<Candidate> Fork() const {
+            if (finished || failed) return nullptr;
+            return std::unique_ptr<Candidate>(new Candidate(*this));
+        }
         Candidate& operator=(const Candidate&) = delete;
         // The owner processes transactions in block order against a UTXO
         // view containing preceding transactions but not the current spend.
@@ -83,7 +92,7 @@ public:
         // Staging is not commit. The chainstate owner commits only after
         // ordinary inputs, scripts and every other block rule succeed.
         [[nodiscard]] bool Stage(const CBlockIndex& block) {
-            if (finished || failed || !owner.db.HasActiveTransaction() ||
+            if (speculative || finished || failed || !owner.db.HasActiveTransaction() ||
                 block.pprev != &parent || block.nHeight < 0 ||
                 static_cast<uint32_t>(block.nHeight) != height ||
                 !owner.IsAtTip(parent.GetBlockHash())) return false;
