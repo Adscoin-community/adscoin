@@ -51,7 +51,12 @@ class AdDisputeDb {
             if (!before.Pending()) {
                 if (before.verdict != after.verdict || before.resolution != after.resolution ||
                     before.resolved_height != after.resolved_height) return false;
-            } else if (!after.Pending() && after.resolved_height != height) return false;
+            } else {
+                if (after.Pending() && height > before.resolve_by) return false;
+                if (!after.Pending() && after.resolved_height != height) return false;
+                if (after.verdict == static_cast<uint8_t>(AdDisputeVerdict::EXPIRED) &&
+                    after.resolution != before.TimeoutCommitment(genesis)) return false;
+            }
         }
         for (const auto& [id, state] : next)
             if (!old.count(id) && (!state.Pending() || state.opened_height != height)) return false;
