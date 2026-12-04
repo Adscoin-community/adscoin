@@ -13,6 +13,10 @@
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
 #include <node/context.h>
+#include <netmessagemaker.h>
+#include <llmq/quorumsman.h>
+#include <llmq/quorums.h>
+#include <evo/evochainstate.h>
 #include <adscoin/treasury_payload.h>
 #include <chainparams.h>
 #include <core_io.h>
@@ -173,9 +177,20 @@ RPCHelpMan treasuryauthorize()
             result.pushKV("complete", false);
             if (submit) {
                 if (!node.active_ctx) throw JSONRPCError(RPC_MISC_ERROR, "Masternode mode required");
-                result.pushKV("submitted", node.active_ctx->shareman->AsyncSignIfMember(
-                    adscoin::TREASURY_QUORUM_TYPE, id, msg, auth->quorum_hash,
-                    /*allowReSign=*/false, /*allowDiffMsgHashSigning=*/false));
+                if (GetSerializeSize(tx) > 100000 || chainman.IsInitialBlockDownload())
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Treasury request exceeds limit or node is syncing");
+                const auto quorum = EnsureActiveEvo(node).qman->GetQuorum(adscoin::TREASURY_QUORUM_TYPE, auth->quorum_hash);
+                if (!quorum || !node.connman)
+                    throw JSONRPCError(RPC_MISC_ERROR, "Treasury quorum or networking unavailable");
+                result.pushKV("submitted", node.active_ctx->shareman->SubmitTreasuryCandidate(tx));
+                unsigned int sent{0};
+                node.connman->ForEachNode([&](CNode* peer) {
+                    const auto member = peer->GetVerifiedProRegTxHash();
+                    if (member.IsNull() || !quorum->IsValidMember(member)) return;
+                    node.connman->PushMessage(peer, NetMsg::Make(NetMsgType::TREASURYREQ, tx));
+                    ++sent;
+                });
+                result.pushKV("relayed_peers", sent);
             }
             return result;
         }};
