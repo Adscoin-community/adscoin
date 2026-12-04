@@ -306,6 +306,14 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
 
     try {
         switch (tx.nType) {
+        case TRANSACTION_ADSCOIN_TREASURY_SPEND:
+            // Block-only until mempool can reserve treasury inputs and proposal IDs.
+            // Full authorization must run in ConnectBlock before CheckTxInputs.
+            if (!chain || !pindexPrev ||
+                !adscoin::TreasurySpendActiveAt(int64_t{pindexPrev->nHeight} + 1, m_consensus_params) ||
+                tx.IsCoinBase() || !adscoin::DecodeTreasuryAuthorization(tx))
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-treasury-spend-payload-or-height");
+            return true;
         case TRANSACTION_ADSCOIN_TREASURY_PROPOSAL:
         case TRANSACTION_ADSCOIN_TREASURY_VOTE:
             // Block-ordered state validation is performed by Chainstate.
