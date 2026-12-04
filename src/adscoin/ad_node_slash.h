@@ -53,13 +53,16 @@ struct AdEquivocationProof {
     AdSlashAssignment context;
     AdVerifierDecision first;
     AdVerifierDecision second;
-    static constexpr size_t WIRE_SIZE = 1 + 32 * 3 + 4 * 2 + 1 + 32 + 4 + 4 + (32 + 65) * 2;
+    uint32_t round{0}; // v4: conflicting prepare votes within one round
+    static constexpr size_t LEGACY_WIRE_SIZE = 1 + 32 * 3 + 4 * 2 + 1 + 32 + 4 + 4 + (32 + 65) * 2;
+    static constexpr size_t WIRE_SIZE = LEGACY_WIRE_SIZE + 4;
     SERIALIZE_METHODS(AdEquivocationProof, obj) {
         READWRITE(obj.version, obj.slot, obj.context, obj.first, obj.second);
+        if (obj.version == 4) READWRITE(obj.round);
     }
     [[nodiscard]] bool ValidShape() const {
         // Strict ordering gives one encoding for either ordering of the votes.
-        return version == 3 && slot.ValidShape() && context.ValidShape() &&
+        return ((version == 3 && round == 0) || (version == 4 && context.kind == 1)) && slot.ValidShape() && context.ValidShape() &&
             !first.commitment.IsNull() && !second.commitment.IsNull() &&
             first.commitment < second.commitment;
     }
@@ -68,9 +71,18 @@ struct AdEquivocationProof {
         // Signature malleability cannot produce a different evidence ID.
         h << std::string_view{"AdsCoin/AdVerifier/Equivocation/v3"} << genesis
           << version << slot << context << first.commitment << second.commitment;
+        if (version == 4) h << round;
         return h.GetHash();
     }
 };
+
+inline uint256 AdPoADPrepareHash(const uint256& genesis, const AdVerifierSlot& slot,
+    uint32_t round, const uint256& commitment)
+{
+    HashWriter h;
+    h << std::string_view{"AdsCoin/PoAD/Prepare/v1"} << genesis << slot << round << commitment;
+    return h.GetHash();
+}
 
 inline uint256 AdVerifierDecisionHash(const uint256& genesis, const AdVerifierSlot& slot,
                                       const uint256& commitment)
@@ -96,7 +108,8 @@ inline std::optional<AdEquivocationProof> DecodeAdNodeSlash(const CTransaction& 
 {
     if (tx.nVersion != CTransaction::SPECIAL_VERSION ||
         tx.nType != TRANSACTION_ADSCOIN_AD_NODE_SLASH ||
-        tx.vExtraPayload.size() != AdEquivocationProof::WIRE_SIZE) return std::nullopt;
+        (tx.vExtraPayload.size() != AdEquivocationProof::WIRE_SIZE &&
+         tx.vExtraPayload.size() != AdEquivocationProof::LEGACY_WIRE_SIZE)) return std::nullopt;
     try {
         DataStream wire{Span<const uint8_t>{tx.vExtraPayload}};
         AdEquivocationProof proof;
@@ -129,6 +142,16 @@ template <typename AssignmentResolver>
         state->registered_height > proof.slot.anchor_height ||
         state->updated_height > proof.slot.anchor_height ||
         state->update_sequence != proof.slot.operator_sequence) return false;
+    if (proof.version == 4) {
+        const auto verify = [&](const AdVerifierDecision& vote) {
+            if (vote.signature[0] < 31 || vote.signature[0] > 34) return false;
+            CPubKey pub;
+            return pub.RecoverCompact(AdPoADPrepareHash(genesis, proof.slot, proof.round, vote.commitment),
+                std::vector<unsigned char>(vote.signature.begin(), vote.signature.end())) &&
+                pub.IsFullyValid() && pub.IsCompressed() && pub.GetID() == state->current_operator_key;
+        };
+        return verify(proof.first) && verify(proof.second);
+    }
     return VerifyAdVerifierDecision(genesis, proof.slot, proof.first, state->current_operator_key) &&
            VerifyAdVerifierDecision(genesis, proof.slot, proof.second, state->current_operator_key);
 }
