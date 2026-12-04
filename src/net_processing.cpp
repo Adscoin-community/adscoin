@@ -634,6 +634,7 @@ public:
     void RelayInv(const CInv& inv, const int minProtoVersion) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::optional<std::string> SubmitAdvertising(const std::string& command, DataStream& payload) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
+    std::optional<std::vector<uint8_t>> GetAdvertisingProposal(const uint256& opportunity) override EXCLUSIVE_LOCKS_REQUIRED(!g_msgproc_mutex, !cs_main);
     bool AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !cs_main);
     void RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void RelayDSQ(const CCoinJoinQueue& queue) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -6434,6 +6435,38 @@ std::optional<std::string> PeerManagerImpl::SubmitAdvertising(const std::string&
     if (!AcceptAdvertising(command, payload, -1))
         return std::string{"Advertising message rejected: invalid, duplicate, rate limited or chain unavailable"};
     return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> PeerManagerImpl::GetAdvertisingProposal(const uint256& opportunity)
+{
+    LOCK(g_msgproc_mutex);
+    LOCK(cs_main);
+    const auto now = GetTime<std::chrono::milliseconds>().count();
+    const auto* tip = m_chainman.ActiveChain().Tip();
+    const auto& params = m_chainparams.GetConsensus();
+    if (now <= 0 || !tip || opportunity.IsNull() || m_opts.ignore_incoming_txs ||
+        m_chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(int64_t{tip->nHeight}, params)) return std::nullopt;
+    const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+    auto* evo = m_chainman.ActiveEvoIfLoaded();
+    if (!policy || !evo || !evo->evodb) return std::nullopt;
+    try {
+        const auto wall = static_cast<uint64_t>(now);
+        const adscoin::AdPeerValidation validator(*evo->evodb, params.hashGenesisBlock, *tip, *policy, wall);
+        if (!validator.Ready()) return std::nullopt;
+        m_ad_bid_book.RevalidateTip(params.hashGenesisBlock, tip->GetBlockHash(),
+            wall, policy->max_bids, validator);
+        // Querying a specific auction must not depend on the periodic tick or
+        // on having an already connected remote peer.
+        const auto proposal = m_ad_bid_book.Propose(opportunity, wall);
+        if (!proposal || !validator.ResolveAwardSigners(*proposal)) return std::nullopt;
+        DataStream stream{};
+        stream << *proposal;
+        return std::vector<uint8_t>(stream.begin(), stream.end());
+    } catch (const EvoDbInconsistencyError& e) {
+        LogPrint(BCLog::NET, "Advertising proposal unavailable: %s\n", e.what());
+        return std::nullopt;
+    }
 }
 
 bool PeerManagerImpl::AcceptAdvertising(const std::string& msg_type, DataStream& vRecv, NodeId source)
