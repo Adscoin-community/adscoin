@@ -49,6 +49,8 @@ namespace wallet {
 std::optional<uint256> TryAutomaticAdvertisingPenalty(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
     const std::function<bool(CAmount)>& reserve_fee);
+bool TryAutomaticAdvertisingPrepare(CWallet& wallet, node::NodeContext& node,
+    const uint256& id, const std::vector<uint8_t>& bytes);
 bool TryAutomaticAdvertisingVote(CWallet& wallet, node::NodeContext& node,
     const uint256& id, const std::vector<uint8_t>& bytes);
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
@@ -930,6 +932,20 @@ void StartWallets(WalletContext& context)
         if (id_hex.size() == 64 && IsHex(id_hex)) {
             const auto id = uint256S(id_hex);
             if (!id.IsNull()) {
+                auto prepare_cursor = std::make_shared<std::optional<uint256>>();
+                context.scheduler->scheduleEvery([&context, name, id, prepare_cursor] {
+                    auto* node = context.node_context;
+                    if (!node || !node->peerman || !node->chainman) return;
+                    for (const auto& wallet : GetWallets(context)) {
+                        if (wallet->GetName() != name || wallet->IsLocked()) continue;
+                        uint256 commitment;
+                        const auto payload = node->peerman->NextAdvertisingPrepare(id, *prepare_cursor, commitment);
+                        if (!payload) { prepare_cursor->reset(); return; }
+                        *prepare_cursor = commitment;
+                        (void)TryAutomaticAdvertisingPrepare(*wallet, *node, id, *payload);
+                        return;
+                    }
+                }, 10s);
                 auto cursor = std::make_shared<std::optional<uint256>>();
                 context.scheduler->scheduleEvery([&context, name, id, cursor] {
                     auto* node = context.node_context;
