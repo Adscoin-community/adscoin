@@ -22,6 +22,8 @@ class AdPeerCache {
     };
     std::map<int64_t, Rate> peers;
     Rate global{};
+    Rate outbound{};
+    uint256 replay_tip;
     std::map<uint256, Time> replay;
     std::multimap<Time, uint256> expiry;
     static constexpr size_t MAX_PEERS = 4096;
@@ -42,6 +44,15 @@ class AdPeerCache {
         }
     }
 public:
+    void ResetTip(const uint256& tip) {
+        if (replay_tip == tip) return;
+        replay.clear();
+        expiry.clear();
+        replay_tip = tip;
+    }
+    [[nodiscard]] bool AdmitOutbound(size_t bytes, Time now = Clock::now()) {
+        return bytes > 0 && Charge(outbound, now, bytes, 2048, 8 * 1024 * 1024);
+    }
     [[nodiscard]] bool Admit(int64_t peer, size_t bytes, Time now = Clock::now()) {
         if (!bytes || bytes > 40448) return false;
         if (!Charge(global, now, bytes, 1024, 4 * 1024 * 1024)) return false;
