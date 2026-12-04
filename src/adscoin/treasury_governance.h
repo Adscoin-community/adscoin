@@ -8,6 +8,7 @@
 #include <hash.h>
 #include <serialize.h>
 #include <string_view>
+#include <ios>
 
 namespace adscoin {
 // Draft wire structures. No proposal or vote is accepted by consensus yet.
@@ -20,12 +21,21 @@ struct TreasuryProposal {
     uint32_t vote_end_height{0};
     uint32_t expiry_height{0};
     CAmount max_fee{0};
+    static constexpr size_t MAX_PAYOUTS = 128;
     std::vector<CTxOut> payouts;
 
     SERIALIZE_METHODS(TreasuryProposal, obj)
     {
         READWRITE(obj.version, obj.nonce, obj.description_hash, obj.snapshot_height,
-                  obj.vote_end_height, obj.expiry_height, obj.max_fee, obj.payouts);
+                  obj.vote_end_height, obj.expiry_height, obj.max_fee);
+        // Reject excessive vector counts before allocation. Wire encoding is
+        // unchanged: CompactSize count followed by serialized CTxOut items.
+        uint64_t count{0};
+        SER_WRITE(obj, count = obj.payouts.size());
+        READWRITE(COMPACTSIZE(count));
+        if (count > MAX_PAYOUTS) throw std::ios_base::failure("Too many treasury payouts");
+        SER_READ(obj, obj.payouts.resize(static_cast<size_t>(count)));
+        for (auto& output : obj.payouts) READWRITE(output);
     }
 
     [[nodiscard]] bool ValidShape() const
@@ -33,7 +43,7 @@ struct TreasuryProposal {
         if (version != 1 || nonce.IsNull() || description_hash.IsNull() ||
             snapshot_height == 0 || snapshot_height >= vote_end_height ||
             vote_end_height >= expiry_height || !MoneyRange(max_fee) ||
-            payouts.empty() || payouts.size() > 128) return false;
+            payouts.empty() || payouts.size() > MAX_PAYOUTS) return false;
         CAmount sum = 0;
         for (const auto& output : payouts) {
             if (output.nValue <= 0 || !MoneyRange(output.nValue) ||
