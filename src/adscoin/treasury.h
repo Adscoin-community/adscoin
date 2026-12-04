@@ -48,6 +48,19 @@ inline constexpr bool TreasuryScheduledAt(int64_t height, const Consensus::Param
            params.adscoinTreasuryHeight != std::numeric_limits<int>::max() &&
            height >= params.adscoinTreasuryHeight;
 }
+// Governance-only phase: proposal/vote transactions pay ordinary UTXO fees.
+// Treasury outputs and spends remain forbidden even after this activation.
+inline bool IsTreasuryGovernance(const CTransaction& tx)
+{
+    return tx.nType == TRANSACTION_ADSCOIN_TREASURY_PROPOSAL ||
+           tx.nType == TRANSACTION_ADSCOIN_TREASURY_VOTE;
+}
+inline bool ViolatesTreasuryGovernanceGate(const CTransaction& tx, bool active)
+{
+    return HasTreasuryOutput(tx) ||
+           (IsTreasuryTransaction(tx) && (!active || !IsTreasuryGovernance(tx) ||
+                                         !tx.IsSpecialTxVersion() || tx.IsCoinBase()));
+}
 // No minting or retrospective accumulation while the spend gate is closed.
 inline constexpr CAmount TreasuryIssuance(int64_t /*height*/) { return 0; }
 }
