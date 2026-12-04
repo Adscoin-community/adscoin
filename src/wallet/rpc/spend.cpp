@@ -914,6 +914,186 @@ RPCHelpMan createadvertisingawardtx()
     };
 }
 
+static CKeyID AdWalletKey(const UniValue& value)
+{
+    const auto dest = DecodeDestination(value.get_str());
+    const auto* pk = std::get_if<PKHash>(&dest);
+    if (!pk) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Expected P2PKH address");
+    return ToKeyID(*pk);
+}
+
+RPCHelpMan createadvertisingnode()
+{
+    return RPCHelpMan{"createadvertisingnode",
+        "Fund and sign a node registration with consensus-defined collateral. Does not broadcast.",
+        {
+            {"owner", RPCArg::Type::STR, RPCArg::Optional::NO, "Owner wallet address"},
+            {"operator", RPCArg::Type::STR, RPCArg::Optional::NO, "Operator address"},
+            {"role", RPCArg::Type::NUM, RPCArg::Optional::NO, "1 verifier, 2 exchange, 3 delivery"},
+            {"service_hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Service commitment"},
+            {"fee_output", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Ordinary owner output for zero-bond delivery nodes"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::STR_HEX, "node", "Node identifier"},
+            {RPCResult::Type::AMOUNT, "collateral", "Locked collateral"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            const auto owner = AdWalletKey(request.params[0]);
+            const auto role = request.params[2].getInt<int>();
+            if (role < 1 || role > 3) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid node role");
+            adscoin::AdNodeRegistration p;
+            p.role = static_cast<uint8_t>(role);
+            p.owner_key = owner;
+            p.operator_key = AdWalletKey(request.params[1]);
+            p.nonce = GetRandHash();
+            p.service_hash = ParseHashV(request.params[3], "service_hash");
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            const auto collateral = adscoin::AdNodeCollateral(p.role);
+            if (!collateral || !p.ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid registration");
+            const auto id = p.Id(genesis);
+            CTxOut output;
+            if (*collateral > 0) {
+                if (!request.params[4].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "fee_output is only for delivery nodes");
+                output = CTxOut{*collateral, adscoin::AdNodeBondScript(id)};
+            } else {
+                if (request.params[4].isNull()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery node requires an ordinary owner output");
+                const auto amount = AmountFromValue(request.params[4]);
+                if (amount <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid owner output amount");
+                output = CTxOut{amount, GetScriptForDestination(PKHash(owner))};
+            }
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_REGISTER;
+            SetAdWalletPayload(tx, p);
+            auto result = FinishAdvertisingTransaction(*wallet, tx, output, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet, adscoin::AdNodeRegistrationHash(genesis, CTransaction{funded}, p),
+                        owner, p.signature)) return false;
+                    SetAdWalletPayload(funded, p);
+                    return true;
+                });
+            result.pushKV("node", id.GetHex());
+            result.pushKV("collateral", ValueFromAmount(*collateral));
+            return result;
+        },
+    };
+}
+
+static adscoin::AdNodeState ReadAdWalletNode(const node::NodeContext& node, const uint256& id)
+{
+    if (!node.chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
+    LOCK(cs_main);
+    auto& chainman = *node.chainman;
+    const auto* tip = chainman.ActiveChain().Tip();
+    auto* evo = chainman.ActiveEvoIfLoaded();
+    if (!tip || !evo || !evo->evodb || chainman.IsInitialBlockDownload() ||
+        !adscoin::AdvertisingScheduledAt(tip->nHeight, Params().GetConsensus()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Advertising state unavailable");
+    const adscoin::AdNodeDb db(*evo->evodb, Params().GetConsensus().hashGenesisBlock);
+    if (!db.IsAtTip(tip->GetBlockHash())) throw JSONRPCError(RPC_MISC_ERROR, "Advertising node database unavailable");
+    const auto state = db.Read(id);
+    if (!state || !state->ValidShape()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown advertising node");
+    return *state;
+}
+
+RPCHelpMan updateadvertisingnode()
+{
+    return RPCHelpMan{"updateadvertisingnode",
+        "Create a signed operator/service update for an active advertising node. Does not broadcast.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Node identifier"},
+            {"operator", RPCArg::Type::STR, RPCArg::Optional::NO, "New operator address"},
+            {"service_hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "New service commitment"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output returned to owner"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            adscoin::AdNodeUpdate p;
+            p.node_id = ParseHashV(request.params[0], "node");
+            const auto state = ReadAdWalletNode(*node, p.node_id);
+            if (!state.IsActive() || state.update_sequence == std::numeric_limits<uint32_t>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node cannot be updated");
+            p.sequence = state.update_sequence + 1;
+            p.operator_key = AdWalletKey(request.params[1]);
+            p.service_hash = ParseHashV(request.params[2], "service_hash");
+            const auto amount = AmountFromValue(request.params[3]);
+            if (!p.ValidShape() || amount <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid update");
+            const CKeyID owner{state.registration.owner_key};
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_UPDATE;
+            SetAdWalletPayload(tx, p);
+            return FinishAdvertisingTransaction(*wallet, tx, CTxOut{amount, GetScriptForDestination(PKHash(owner))}, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet, adscoin::AdNodeUpdateHash(genesis, CTransaction{funded}, p),
+                        owner, p.signature)) return false;
+                    SetAdWalletPayload(funded, p);
+                    return true;
+                });
+        },
+    };
+}
+
+RPCHelpMan retireadvertisingnode()
+{
+    return RPCHelpMan{"retireadvertisingnode",
+        "Create a signed retirement transaction. Collateral remains locked until the challenge period ends.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Node identifier"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output returned to owner"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            const auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            adscoin::AdNodeRetire p;
+            p.node_id = ParseHashV(request.params[0], "node");
+            const auto state = ReadAdWalletNode(*node, p.node_id);
+            const auto amount = AmountFromValue(request.params[1]);
+            if (!state.IsActive() || amount <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid retirement");
+            p.expected_sequence = state.update_sequence;
+            const CKeyID owner{state.registration.owner_key};
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_RETIRE;
+            SetAdWalletPayload(tx, p);
+            return FinishAdvertisingTransaction(*wallet, tx, CTxOut{amount, GetScriptForDestination(PKHash(owner))}, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet, adscoin::AdNodeRetireHash(genesis, CTransaction{funded}, p),
+                        owner, p.signature)) return false;
+                    SetAdWalletPayload(funded, p);
+                    return true;
+                });
+        },
+    };
+}
+
 RPCHelpMan fundrawtransaction()
 {
     return RPCHelpMan{"fundrawtransaction",
