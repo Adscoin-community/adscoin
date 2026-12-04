@@ -34,6 +34,7 @@
 #include <univalue.h>
 
 #include <map>
+#include <functional>
 
 namespace wallet {
 std::vector<CRecipient> CreateRecipients(interfaces::Chain& chain, const UniValue& address_amounts, const UniValue& subtract_fee_outputs)
@@ -1282,7 +1283,8 @@ RPCHelpMan exitadvertisingnode()
 static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
     node::NodeContext* node, const std::string& hex, COutPoint fee_input,
     bool automatic, bool estimate_fee, CAmount fee, bool broadcast, bool wait_callback,
-    std::optional<CAmount> auto_fee_cap = std::nullopt)
+    std::optional<CAmount> auto_fee_cap = std::nullopt,
+    const std::function<bool(CAmount)>& reserve_fee = {})
 {
     if (!node || !node->chainman) throw JSONRPCError(RPC_MISC_ERROR, "Chainstate unavailable");
     constexpr size_t limit = adscoin::AdSettlement::HEADER_SIZE + 3 + adscoin::AdSettlement::MAX_EVENTS * 330;
@@ -1428,6 +1430,10 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
     result.pushKV("remaining", ValueFromAmount(amounts.remaining));
     } // release chain and wallet locks before mempool admission
     if (broadcast) {
+        // Reserve the exact signed fee durably before exposing the transaction
+        // to the mempool. Never refund an ambiguous or failed submission.
+        if (auto_fee_cap && (!reserve_fee || !reserve_fee(fee)))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Automatic settlement budget reservation failed");
         bilingual_str error;
         auto& broadcast_node = *node;
         const auto err = BroadcastTransaction(broadcast_node, MakeTransactionRef(std::move(tx)),
@@ -1441,14 +1447,15 @@ static UniValue BuildAdvertisingSettlement(const std::shared_ptr<CWallet>& walle
 
 // Called by the wallet scheduler. Never wait on validation callbacks here.
 std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<CWallet>& wallet,
-    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee)
+    node::NodeContext& node, const std::vector<uint8_t>& payload, CAmount max_fee,
+    const std::function<bool(CAmount)>& reserve_fee)
 {
     if (!node.peerman || !node.chainman || !node.mempool || max_fee <= 0 ||
         !wallet->GetBroadcastTransactions() || wallet->IsLocked() ||
         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return std::nullopt;
     try {
         const auto result = BuildAdvertisingSettlement(wallet, &node, HexStr(payload),
-            COutPoint{}, true, true, 0, true, false, max_fee);
+            COutPoint{}, true, true, 0, true, false, max_fee, reserve_fee);
         LogPrint(BCLog::NET, "Automatic advertising settlement submitted: %s\n",
             result["txid"].get_str());
         return ParseHashV(result["txid"], "txid");
