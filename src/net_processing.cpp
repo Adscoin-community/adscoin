@@ -7249,13 +7249,50 @@ void PeerManagerImpl::RefreshLocalAdvertisingDeliveryKey()
     if (id.size() != 64 || !IsHex(id) || path.empty() ||
         m_chainman.IsInitialBlockDownload()) return;
     try {
-        const auto key = adscoin::ReadDeliveryPublicKey(fs::u8path(path));
+        const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+        const auto node_id = uint256S(id);
+        uint256 commitment;
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainman.ActiveChain().Tip();
+            auto* evo = m_chainman.ActiveEvoIfLoaded();
+            if (!tip || !evo || !evo->evodb ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, m_chainparams.GetConsensus())) return;
+            const adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            if (!nodes.IsAtTip(tip->GetBlockHash())) return;
+            const auto state = nodes.Read(node_id);
+            if (!state || !state->IsActive() ||
+                state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY)) return;
+            commitment = state->current_service_hash;
+        }
+        // File I/O and password derivation must run outside chain locks.
+        // A staged or retired key becomes eligible only if its public
+        // commitment is current on the active chain (including after reorg).
+        auto key = adscoin::ReadDeliveryPublicKey(fs::u8path(path));
+        if (!key || adscoin::AdDeliveryKeyCommitment(*key) != commitment) {
+            key.reset();
+            const auto entries = gArgs.GetArgs("-addeliveryretiredkey");
+            if (entries.size() > 16) return;
+            for (const auto& entry : entries) {
+                const auto split = entry.find('|');
+                if (split != 64 || !IsHex(entry.substr(0, split))) continue;
+                const auto bytes = ParseHex(entry.substr(0, split));
+                adscoin::AdDeliveryKey candidate{};
+                if (bytes.size() != candidate.size()) continue;
+                std::copy(bytes.begin(), bytes.end(), candidate.begin());
+                if (adscoin::AdDeliveryKeyCommitment(candidate) == commitment) {
+                    key = candidate;
+                    break;
+                }
+            }
+        }
         if (!key) return;
         const auto wall = GetTime<std::chrono::milliseconds>().count();
         if (wall <= 0) return;
-        adscoin::AdDeliveryHeartbeat beat{uint256S(id), *key, static_cast<uint64_t>(wall), {}};
-        const auto genesis = m_chainparams.GetConsensus().hashGenesisBlock;
-        if (!adscoin::SignDeliveryEvent(fs::u8path(path), *key, beat.Digest(genesis), beat.signature)) return;
+        adscoin::AdDeliveryHeartbeat beat{node_id, *key, static_cast<uint64_t>(wall), {}};
+        if (!adscoin::SignHistoricalDeliveryEvent(*key, beat.Digest(genesis), beat.signature)) return;
+        // AcceptDeliveryHeartbeat rechecks the commitment under cs_main
+        // after signing, preventing stale-chain key announcements.
         LOCK(g_msgproc_mutex);
         {
             LOCK(cs_main);
