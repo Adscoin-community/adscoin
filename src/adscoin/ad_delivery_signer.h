@@ -281,9 +281,9 @@ inline bool SignDeliveryEvent(const fs::path& path, const AdDeliveryKey& expecte
         gArgs.GetArg("-addeliverykeypassfile", ""));
 }
 
-// Historical keys are only selected by the exact expected public key from
-// confirmed award state. They never participate in current-key heartbeats.
-// Each historical key has its own protected password file.
+// Additional keys are selected by the exact expected public key from
+// confirmed award state or the current on-chain service commitment.
+// Each additional key has its own protected password file.
 inline bool SignHistoricalDeliveryEvent(const AdDeliveryKey& expected,
     const uint256& digest, AdDeliverySignature& signature)
 {
