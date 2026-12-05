@@ -632,6 +632,43 @@ public:
     // can silently reserve additional fees after a crash.
     // Campaign principal is not an award fee. Reserve the entire funded
     // registration and its fee atomically before admission.
+    // Bind one exact rotation transaction to each node update sequence.
+    // A failed admission never releases an already authorized fee.
+    bool ReadAdKeyRotation(const uint256& genesis, const uint256& node, uint32_t sequence,
+        std::pair<int64_t, CMutableTransaction>& saved, bool& exists)
+    {
+        const auto key = std::make_pair(std::string{"adkeyrotationv1"},
+            std::make_pair(genesis, std::make_pair(node, sequence)));
+        exists = m_batch->Exists(key);
+        return !exists || m_batch->Read(key, saved);
+    }
+    bool ReserveAdKeyRotation(const uint256& genesis, const uint256& node, uint32_t sequence,
+        const CTransaction& tx, int64_t fee, int64_t limit)
+    {
+        if (genesis.IsNull() || node.IsNull() || !sequence ||
+            tx.nType != TRANSACTION_ADSCOIN_AD_NODE_UPDATE ||
+            fee <= 0 || limit < fee || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adkeyrotationv1"},
+            std::make_pair(genesis, std::make_pair(node, sequence)));
+        const auto budget = std::make_pair(std::string{"adkeyrotationfeesv1"}, genesis);
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit) return false;
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        if (fee > limit - total || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool ReadAutomaticAdRefund(const uint256& genesis, const uint256& campaign,
         std::pair<int64_t, CMutableTransaction>& saved, bool& exists)
     {
