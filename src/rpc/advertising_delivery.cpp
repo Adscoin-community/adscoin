@@ -438,7 +438,6 @@ void adscoin::ReplayAdvertisingDeliverySessions(const node::NodeContext& node)
     if (configured.size() != 64 || !IsHex(configured)) return;
     const auto delivery = uint256S(configured);
     if (delivery.IsNull()) return;
-    const auto key_path = gArgs.GetArg("-addeliverykeyfile", "");
     static std::optional<uint256> cursor;
     std::vector<std::pair<uint256, adscoin::AdDeliveryEvent>> page;
     {
@@ -506,7 +505,7 @@ void adscoin::ReplayAdvertisingDeliverySessions(const node::NodeContext& node)
         if (eligible && needs_signature) {
             // Only a locally prepared, publisher-authorized event can reach
             // this point. The current confirmed award selects the public key.
-            if (key_path.empty() || !adscoin::SignDeliveryEvent(fs::u8path(key_path), expected_key,
+            if (!adscoin::SignHistoricalDeliveryEvent(expected_key,
                 unsigned_id, event.delivery_signature)) continue;
         }
         {
