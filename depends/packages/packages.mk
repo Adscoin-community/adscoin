@@ -1,4 +1,4 @@
-packages:=backtrace
+packages:=backtrace openssl
 
 boost_packages = boost
 
