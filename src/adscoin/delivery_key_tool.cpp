@@ -22,9 +22,23 @@ int main(int argc, char* argv[])
 #if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
         std::fprintf(stderr, "  adscoin-delivery-key import-keyring <raw-seed>\n");
 #endif
+#ifdef ADSCOIN_SECRET_SERVICE
+        std::fprintf(stderr, "  adscoin-delivery-key import-secretservice <raw-seed>\n");
+#endif
         return 1;
     };
     try {
+#ifdef ADSCOIN_SECRET_SERVICE
+        if (argc == 3 && std::string_view{argv[1]} == "import-secretservice") {
+            const auto key = adscoin::ImportSecretServiceDeliveryKey(fs::u8path(argv[2]));
+            if (!key) {
+                std::fprintf(stderr, "Secret Service import failed. Check service availability and file permissions.\n");
+                return 1;
+            }
+            std::printf("%s\n", HexStr(*key).c_str());
+            return 0;
+        }
+#endif
 #if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
         if (argc == 3 && std::string_view{argv[1]} == "import-keyring") {
             const auto key = adscoin::ImportLinuxKeyringDeliveryKey(fs::u8path(argv[2]));
