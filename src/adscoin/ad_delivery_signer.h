@@ -16,6 +16,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
+#include <wincrypt.h>
+#include <openssl/rand.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -244,11 +246,11 @@ public:
     explicit EvpDeliveryKeyBackend(DeliveryPrivateKey key) : m_key(std::move(key)) {}
     bool PublicKey(AdDeliveryKey& result) override
     {
-        if (!m_key || EVP_PKEY_base_id(m_key.get()) != EVP_PKEY_ED25519) return nullptr;
+        if (!m_key || EVP_PKEY_base_id(m_key.get()) != EVP_PKEY_ED25519) return false;
         AdDeliveryKey candidate{};
         size_t size = candidate.size();
         if (EVP_PKEY_get_raw_public_key(m_key.get(), candidate.data(), &size) != 1 ||
-            size != candidate.size()) return nullptr;
+            size != candidate.size()) return false;
         result = candidate;
         return true;
     }
@@ -259,19 +261,85 @@ public:
         size_t size = candidate.size();
         if (!m_key || !ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, m_key.get()) != 1 ||
             EVP_DigestSign(ctx.get(), candidate.data(), &size, digest.begin(), digest.size()) != 1 ||
-            size != candidate.size()) return nullptr;
+            size != candidate.size()) return false;
         result = candidate;
         return true;
     }
 };
 
+#ifdef _WIN32
+// DPAPI protects the seed at rest under the Windows user identity.
+// The format is explicitly tagged and has a dedicated entropy domain.
+inline constexpr unsigned char DELIVERY_DPAPI_MAGIC[] = {'A','D','D','P','A','P','I',1};
+inline bool TransformDeliveryDpapi(SecureVector& input, SecureVector& output, bool protect)
+{
+    if (input.empty() || input.size() > 16384) return false;
+    unsigned char domain[] = "AdsCoin/Delivery/DPAPI/v1";
+    DATA_BLOB entropy{static_cast<DWORD>(sizeof(domain)-1), domain};
+    DATA_BLOB in{static_cast<DWORD>(input.size()), input.data()}, out{};
+    const BOOL ok = protect
+        ? CryptProtectData(&in, L"AdsCoin delivery key", &entropy, nullptr, nullptr,
+                           CRYPTPROTECT_UI_FORBIDDEN, &out)
+        : CryptUnprotectData(&in, nullptr, &entropy, nullptr, nullptr,
+                             CRYPTPROTECT_UI_FORBIDDEN, &out);
+    struct BlobGuard {
+        DATA_BLOB& value;
+        ~BlobGuard() {
+            if (value.pbData) {
+                SecureZeroMemory(value.pbData, value.cbData);
+                LocalFree(value.pbData);
+            }
+        }
+    } guard{out};
+    if (!ok || !out.pbData || !out.cbData || out.cbData > 16384 ||
+        (!protect && out.cbData != 32)) return false;
+    output.assign(out.pbData, out.pbData + out.cbData);
+    return true;
+}
+
+inline std::optional<AdDeliveryKey> ProvisionDpapiDeliveryKey(
+    const std::optional<fs::path>& raw_source, const fs::path& output)
+{
+    SecureVector seed(32);
+    if (raw_source) {
+        if (!ReadOwnerOnlyDeliverySecret(*raw_source, 32, seed) || seed.size() != 32)
+            return std::nullopt;
+    } else if (RAND_priv_bytes(seed.data(), static_cast<int>(seed.size())) != 1) {
+        return std::nullopt;
+    }
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    EvpDeliveryKeyBackend backend{std::move(key)};
+    AdDeliveryKey pub{};
+    SecureVector protected_seed, roundtrip;
+    if (!backend.PublicKey(pub) || !TransformDeliveryDpapi(seed, protected_seed, true) ||
+        !TransformDeliveryDpapi(protected_seed, roundtrip, false) || roundtrip != seed ||
+        protected_seed.size() > 16384 - sizeof(DELIVERY_DPAPI_MAGIC)) return std::nullopt;
+    SecureVector encoded(std::begin(DELIVERY_DPAPI_MAGIC), std::end(DELIVERY_DPAPI_MAGIC));
+    encoded.insert(encoded.end(), protected_seed.begin(), protected_seed.end());
+    if (!WriteNewDeliveryKeyFile(output, encoded)) return std::nullopt;
+    return pub;
+}
+#endif
+
 inline std::unique_ptr<DeliveryKeyBackend> OpenFileDeliveryKey(
     const fs::path& path, const std::string& password_path)
 {
     SecureVector encoded;
-    if (!ReadOwnerOnlyDeliverySecret(path, password_path.empty() ? 32 : 16384, encoded)) return nullptr;
+    if (!ReadOwnerOnlyDeliverySecret(path, 16384, encoded)) return nullptr;
     DeliveryPrivateKey key{nullptr, EVP_PKEY_free};
-    if (password_path.empty()) {
+    if (password_path == "@dpapi") {
+#ifdef _WIN32
+        if (encoded.size() <= sizeof(DELIVERY_DPAPI_MAGIC) ||
+            !std::equal(std::begin(DELIVERY_DPAPI_MAGIC), std::end(DELIVERY_DPAPI_MAGIC), encoded.begin()))
+            return nullptr;
+        SecureVector blob(encoded.begin() + sizeof(DELIVERY_DPAPI_MAGIC), encoded.end()), seed;
+        if (!TransformDeliveryDpapi(blob, seed, false)) return nullptr;
+        key.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size()));
+#else
+        return nullptr;
+#endif
+    } else if (password_path.empty()) {
         if (encoded.size() != 32) return nullptr;
         key.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, encoded.data(), encoded.size()));
     } else {
