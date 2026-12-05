@@ -632,6 +632,37 @@ public:
     // can silently reserve additional fees after a crash.
     // Campaign principal is not an award fee. Reserve the entire funded
     // registration and its fee atomically before admission.
+    bool ReadAutomaticAdRefund(const uint256& genesis, const uint256& campaign,
+        std::pair<int64_t, CMutableTransaction>& saved, bool& exists)
+    {
+        const auto key = std::make_pair(std::string{"adcampaignrefundv1"}, std::make_pair(genesis, campaign));
+        exists = m_batch->Exists(key);
+        return !exists || m_batch->Read(key, saved);
+    }
+    bool ReserveAutomaticAdRefund(const uint256& genesis, const uint256& campaign,
+        const CTransaction& tx, int64_t fee, int64_t limit)
+    {
+        if (genesis.IsNull() || campaign.IsNull() || tx.nType != TRANSACTION_ADSCOIN_AD_REFUND ||
+            fee <= 0 || limit < fee || HasActiveTxn()) return false;
+        const auto key = std::make_pair(std::string{"adcampaignrefundv1"}, std::make_pair(genesis, campaign));
+        const auto budget = std::make_pair(std::string{"adcampaignfeesv1"}, genesis);
+        if (m_batch->Exists(key)) {
+            std::pair<int64_t, CMutableTransaction> saved;
+            return m_batch->Read(key, saved) && saved.first == fee &&
+                CTransaction{saved.second}.GetHash() == tx.GetHash();
+        }
+        int64_t total{0};
+        const bool exists = m_batch->Exists(budget);
+        if (exists && !m_batch->Read(budget, total)) return false;
+        if (total < 0 || total > limit - fee || !TxnBegin()) return false;
+        if (!WriteIC(key, std::make_pair(fee, CMutableTransaction{tx}), false) ||
+            !WriteIC(budget, total + fee, exists)) {
+            TxnAbort();
+            return false;
+        }
+        return TxnCommit();
+    }
+
     bool ReadAutomaticAdCampaign(const uint256& genesis, const uint256& plan,
         std::pair<int64_t, CMutableTransaction>& saved, bool& exists)
     {
