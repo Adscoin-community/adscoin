@@ -2019,12 +2019,19 @@ void StartWallets(WalletContext& context)
                             if (entry.predecessor) {
                                 const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
                                 const auto predecessor = campaigns.Read(entry.predecessor->Id(genesis));
-                                // Wait out the configured history window before locking
-                                // more principal; never renew an unconfirmed predecessor.
-                                if (!policy || !predecessor ||
-                                    uint64_t{static_cast<uint32_t>(tip->nHeight)} <
-                                        uint64_t{entry.predecessor->expiry_height} + policy->epochs.max_history_depth)
-                                    return;
+                                // Only a fully settled predecessor may renew early.
+                                // Reserved or temporarily unavailable funds do not count.
+                                // Preserve the same history-depth wait for either trigger.
+                                if (!policy || !predecessor) return;
+                                const bool exhausted = !predecessor->IsRefunded() &&
+                                    predecessor->remaining == 0 &&
+                                    predecessor->settled == predecessor->campaign.budget &&
+                                    predecessor->last_settlement_height > 0;
+                                const uint64_t trigger = exhausted
+                                    ? predecessor->last_settlement_height
+                                    : predecessor->campaign.expiry_height;
+                                if (uint64_t{static_cast<uint32_t>(tip->nHeight)} <
+                                    trigger + policy->epochs.max_history_depth) return;
                             }
                         }
                         CMutableTransaction tx;
