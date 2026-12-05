@@ -34,6 +34,8 @@ public:
  */
 static const CRPCConvertParam vRPCConvertParams[] =
 {
+    {"rotateadvertisingdeliverykey", 2, "amount"},
+    {"rotateadvertisingdeliverykey", 3, "max_fee"},
     {"listadvertisingequivocation", 1, "limit"},
     {"listadvertisingpoad", 1, "limit"},
     {"getadvertisingsettlementstatus", 1, "limit"},
