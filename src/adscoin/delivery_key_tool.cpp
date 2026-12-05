@@ -19,9 +19,23 @@ int main(int argc, char* argv[])
             "  adscoin-delivery-key generate-dpapi <protected-output>\n"
             "  adscoin-delivery-key migrate-dpapi <raw-seed> <protected-output>\n");
 #endif
+#if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
+        std::fprintf(stderr, "  adscoin-delivery-key import-keyring <raw-seed>\n");
+#endif
         return 1;
     };
     try {
+#if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
+        if (argc == 3 && std::string_view{argv[1]} == "import-keyring") {
+            const auto key = adscoin::ImportLinuxKeyringDeliveryKey(fs::u8path(argv[2]));
+            if (!key) {
+                std::fprintf(stderr, "Keyring import failed. Check UID, permissions and kernel keyring availability.\n");
+                return 1;
+            }
+            std::printf("%s\n", HexStr(*key).c_str());
+            return 0;
+        }
+#endif
 #ifdef _WIN32
         if ((argc == 3 && std::string_view{argv[1]} == "generate-dpapi") ||
             (argc == 4 && std::string_view{argv[1]} == "migrate-dpapi")) {
