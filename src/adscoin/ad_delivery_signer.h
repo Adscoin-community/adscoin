@@ -22,6 +22,11 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/keyctl.h>
+#include <sys/syscall.h>
+#include <cerrno>
+#endif
 #endif
 #endif
 
@@ -322,6 +327,94 @@ inline std::optional<AdDeliveryKey> ProvisionDpapiDeliveryKey(
 }
 #endif
 
+#if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
+// Keyring names are derived from public keys, not arbitrary user input.
+// Use the UID keyring explicitly; no request_key upcalls or shell commands.
+inline std::string DeliveryKeyringName(const AdDeliveryKey& pub)
+{
+    return "adscoin:delivery:v1:" + HexStr(pub);
+}
+inline long FindDeliveryKeyringSecret(const std::string& name)
+{
+    return syscall(SYS_keyctl, static_cast<unsigned long>(KEYCTL_SEARCH),
+        static_cast<long>(KEY_SPEC_USER_KEYRING), "user", name.c_str(), 0UL);
+}
+inline bool ReadDeliveryKeyringSecret(long serial, SecureVector& seed)
+{
+    if (serial <= 0) return false;
+    // Verify owner and reject any group or other permissions.
+    char description[512]{};
+    const long size = syscall(SYS_keyctl, static_cast<unsigned long>(KEYCTL_DESCRIBE),
+        serial, description, sizeof(description), 0UL);
+    if (size <= 0 || size > static_cast<long>(sizeof(description)) ||
+        description[size - 1] != '\0') return false;
+    const std::string metadata(description);
+    const auto a = metadata.find(';');
+    const auto b = a == std::string::npos ? a : metadata.find(';', a + 1);
+    const auto c = b == std::string::npos ? b : metadata.find(';', b + 1);
+    const auto d = c == std::string::npos ? c : metadata.find(';', c + 1);
+    if (a != 4 || metadata.substr(0, a) != "user" || b == std::string::npos ||
+        c == std::string::npos || d == std::string::npos ||
+        metadata.substr(a + 1, b - a - 1) != std::to_string(geteuid())) return false;
+    const auto permissions = metadata.substr(c + 1, d - c - 1);
+    if (permissions.size() != 8 || !IsHex(permissions) ||
+        permissions.substr(4) != "0000") return false;
+    SecureVector candidate(32);
+    const long read = syscall(SYS_keyctl, static_cast<unsigned long>(KEYCTL_READ),
+        serial, candidate.data(), candidate.size(), 0UL);
+    if (read != static_cast<long>(candidate.size())) return false;
+    seed = std::move(candidate);
+    return true;
+}
+inline std::unique_ptr<DeliveryKeyBackend> OpenLinuxKeyringDeliveryKey(const std::string& public_hex)
+{
+    if (public_hex.size() != 64 || !IsHex(public_hex)) return nullptr;
+    const auto bytes = ParseHex(public_hex);
+    AdDeliveryKey expected{};
+    if (bytes.size() != expected.size()) return nullptr;
+    std::copy(bytes.begin(), bytes.end(), expected.begin());
+    SecureVector seed;
+    if (!ReadDeliveryKeyringSecret(FindDeliveryKeyringSecret(DeliveryKeyringName(expected)), seed))
+        return nullptr;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    auto backend = std::make_unique<EvpDeliveryKeyBackend>(std::move(key));
+    AdDeliveryKey actual{};
+    if (!backend->PublicKey(actual) || actual != expected) return nullptr;
+    return backend;
+}
+inline std::optional<AdDeliveryKey> ImportLinuxKeyringDeliveryKey(const fs::path& source)
+{
+    SecureVector seed;
+    if (!ReadOwnerOnlyDeliverySecret(source, 32, seed) || seed.size() != 32) return std::nullopt;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    EvpDeliveryKeyBackend backend{std::move(key)};
+    AdDeliveryKey pub{};
+    if (!backend.PublicKey(pub)) return std::nullopt;
+    const auto name = DeliveryKeyringName(pub);
+    long serial = FindDeliveryKeyringSecret(name);
+    if (serial > 0) {
+        SecureVector previous;
+        if (!ReadDeliveryKeyringSecret(serial, previous) || previous != seed) return std::nullopt;
+        return pub;
+    }
+    if (errno != ENOKEY) return std::nullopt;
+    serial = syscall(SYS_add_key, "user", name.c_str(), seed.data(), seed.size(),
+        static_cast<long>(KEY_SPEC_USER_KEYRING));
+    if (serial <= 0) return std::nullopt;
+    // Possessor/user only; no group or other access.
+    if (syscall(SYS_keyctl, static_cast<unsigned long>(KEYCTL_SETPERM),
+        serial, 0x3f3f0000UL, 0UL, 0UL) != 0) {
+        (void)syscall(SYS_keyctl, static_cast<unsigned long>(KEYCTL_REVOKE), serial, 0UL, 0UL, 0UL);
+        return std::nullopt;
+    }
+    SecureVector roundtrip;
+    if (!ReadDeliveryKeyringSecret(serial, roundtrip) || roundtrip != seed) return std::nullopt;
+    return pub;
+}
+#endif
+
 inline std::unique_ptr<DeliveryKeyBackend> OpenFileDeliveryKey(
     const fs::path& path, const std::string& password_path)
 {
@@ -382,7 +475,16 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
     const std::string& password_path)
 {
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
-    auto backend = OpenFileDeliveryKey(path, password_path);
+    std::unique_ptr<DeliveryKeyBackend> backend;
+    if (password_path == "@keyring") {
+#if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
+        backend = OpenLinuxKeyringDeliveryKey(fs::PathToString(path));
+#else
+        return false;
+#endif
+    } else {
+        backend = OpenFileDeliveryKey(path, password_path);
+    }
     return backend && UseDeliveryKeyBackend(*backend, expected, digest, signature, public_key);
 #else
     (void)path; (void)expected; (void)digest; (void)signature; (void)public_key; (void)password_path;
