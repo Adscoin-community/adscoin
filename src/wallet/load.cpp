@@ -76,6 +76,46 @@ std::optional<uint256> TryAutomaticAdvertisingSettlement(const std::shared_ptr<C
     const std::function<bool(const CTransaction&, CAmount)>& reserve_fee);
 
 namespace {
+// Both registration and bidding derive the same immutable campaign ID.
+// Never derive an ID from a local clock or mutable wallet state.
+struct AutomaticCampaignPlan {
+    adscoin::AdCampaignRegistration registration;
+    std::vector<uint8_t> terms;
+};
+static std::optional<AutomaticCampaignPlan> ParseAutomaticCampaignPlan(
+    const std::string& raw, const uint256& genesis, const CKeyID& key)
+{
+    const auto first = raw.find(':');
+    const auto second = first == std::string::npos ? first : raw.find(':', first + 1);
+    if (second == std::string::npos || raw.find(':', second + 1) != std::string::npos ||
+        first == 0 || first > 512 || first % 2 || !IsHex(raw.substr(0, first))) return std::nullopt;
+    const auto principal = ParseMoney(raw.substr(first + 1, second - first - 1));
+    const auto height_text = raw.substr(second + 1);
+    if (!principal || !MoneyRange(*principal) || *principal <= 0 ||
+        height_text.empty() || height_text.size() > 10 ||
+        !std::all_of(height_text.begin(), height_text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    const auto height = std::stoull(height_text);
+    if (height == 0 || height > static_cast<uint64_t>(std::numeric_limits<int>::max())) return std::nullopt;
+    AutomaticCampaignPlan plan;
+    plan.terms = ParseHex(raw.substr(0, first));
+    DataStream input{Span<const uint8_t>{plan.terms}};
+    const auto terms = adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256);
+    if (!terms || !input.empty() || !terms->ValidShape()) return std::nullopt;
+    auto& c = plan.registration.campaign;
+    c.advertiser_key = key;
+    c.terms_hash = terms->Commitment(genesis);
+    c.verifier_policy_hash = adscoin::AdVerifierPolicyV1(genesis);
+    c.budget = *principal;
+    c.expiry_height = static_cast<uint32_t>(height);
+    HashWriter nonce;
+    nonce << std::string_view{"AdsCoin/Wallet/CampaignPlan/v1"} << genesis
+          << c.advertiser_key << c.terms_hash << c.budget << c.expiry_height;
+    c.nonce = nonce.GetHash();
+    if (!c.ValidShape()) return std::nullopt;
+    return plan;
+}
+
 // Only absence or a confirmed spent input permits constructing a different
 // transaction. Temporary rejection, unreadable storage and policy changes
 // must not trigger an additional funded attempt.
@@ -1486,7 +1526,8 @@ void StartWallets(WalletContext& context)
     }, 10s);
     if (context.args->IsArgSet("-adawardwallet") &&
         context.args->GetArg("-adawardrole", "") == "advertiser" &&
-        (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign"))) {
+        (context.args->IsArgSet("-adbidprofile") || context.args->IsArgSet("-adbidcampaign") ||
+         context.args->IsArgSet("-adcampaignplan"))) {
         const auto name = context.args->GetArg("-adawardwallet", "");
         const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
         const auto* pk = std::get_if<PKHash>(&dest);
@@ -1531,6 +1572,29 @@ void StartWallets(WalletContext& context)
                 profile.substr(second + 1, third - second - 1), profile.substr(third + 1))) {
                 valid = false;
                 break;
+            }
+        }
+        // Plan IDs are stable before funding. The existing peer validator
+        // will refuse bids until registration is confirmed on the active chain.
+        // Explicit per-campaign bid profiles take precedence over plan defaults.
+        if (valid && context.args->IsArgSet("-adcampaignplan") &&
+            context.args->IsArgSet("-adbidmaxprice") && context.args->IsArgSet("-adbidbudget")) {
+            const auto genesis = Params().GetConsensus().hashGenesisBlock;
+            for (const auto& raw : context.args->GetArgs("-adcampaignplan")) {
+                const auto plan = ParseAutomaticCampaignPlan(raw, genesis, ToKeyID(*pk));
+                if (!plan) { valid = false; break; }
+                const auto& c = plan->registration.campaign;
+                const auto id = c.Id(genesis);
+                if (unique.count(id)) continue;
+                // The bid exposure ledger is per campaign. Never authorize
+                // more exposure than the explicitly funded plan principal.
+                const auto cap = ParseMoney(context.args->GetArg("-adbidbudget", ""));
+                if (!cap || !MoneyRange(*cap) || *cap <= 0 || *cap > c.budget ||
+                    !add(id.GetHex(), HexStr(plan->terms),
+                        context.args->GetArg("-adbidmaxprice", ""),
+                        context.args->GetArg("-adbidbudget", ""))) {
+                    valid = false; break;
+                }
             }
         }
         if (valid && !profiles.empty()) {
@@ -1862,40 +1926,12 @@ void StartWallets(WalletContext& context)
             MoneyRange(*principal_limit) && MoneyRange(*fee_limit) && MoneyRange(*max_fee) &&
             *principal_limit > 0 && *fee_limit > 0 && *max_fee > 0 && *max_fee <= *fee_limit;
         if (valid) for (const auto& raw : context.args->GetArgs("-adcampaignplan")) {
-            const auto first = raw.find(':');
-            const auto second = first == std::string::npos ? first : raw.find(':', first + 1);
-            if (second == std::string::npos || raw.find(':', second + 1) != std::string::npos ||
-                first == 0 || first > 512 || !IsHex(raw.substr(0, first))) { valid = false; break; }
-            const auto principal = ParseMoney(raw.substr(first + 1, second - first - 1));
-            uint32_t expiry{0};
-            const auto height_text = raw.substr(second + 1);
-            if (!principal || !MoneyRange(*principal) || *principal <= 0 || *principal > *principal_limit ||
-                height_text.empty() || height_text.size() > 10 ||
-                !std::all_of(height_text.begin(), height_text.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            const auto plan = ParseAutomaticCampaignPlan(raw, genesis, ToKeyID(*pk));
+            if (!plan || plan->registration.campaign.budget > *principal_limit ||
+                !unique.insert(plan->registration.campaign.Id(genesis)).second || plans.size() >= 64) {
                 valid = false; break;
             }
-            const auto height = std::stoull(height_text);
-            if (height == 0 || height > static_cast<uint64_t>(std::numeric_limits<int>::max())) { valid = false; break; }
-            expiry = static_cast<uint32_t>(height);
-            const auto bytes = ParseHex(raw.substr(0, first));
-            DataStream input{Span<const uint8_t>{bytes}};
-            const auto terms = adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256);
-            if (!terms || !input.empty() || !terms->ValidShape()) { valid = false; break; }
-            adscoin::AdCampaignRegistration plan;
-            auto& c = plan.campaign;
-            c.advertiser_key = ToKeyID(*pk);
-            c.terms_hash = terms->Commitment(genesis);
-            c.verifier_policy_hash = adscoin::AdVerifierPolicyV1(genesis);
-            c.budget = *principal;
-            c.expiry_height = expiry;
-            HashWriter nonce;
-            nonce << std::string_view{"AdsCoin/Wallet/CampaignPlan/v1"} << genesis
-                  << c.advertiser_key << c.terms_hash << c.budget << c.expiry_height;
-            c.nonce = nonce.GetHash();
-            if (!c.ValidShape() || !unique.insert(c.Id(genesis)).second || plans.size() >= 64) {
-                valid = false; break;
-            }
-            plans.push_back(plan);
+            plans.push_back(plan->registration);
         }
         if (valid && !plans.empty()) {
             const CKeyID key = ToKeyID(*pk);
