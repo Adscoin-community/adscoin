@@ -27,6 +27,7 @@
 #include <util/time.h>
 #include <adscoin/ad_exchange_heartbeat.h>
 #include <adscoin/ad_delivery_heartbeat.h>
+#include <adscoin/ad_delivery_signer.h>
 #include <adscoin/ad_node_update.h>
 #include <wallet/ad_transaction.h>
 #include <key_io.h>
@@ -2040,6 +2041,22 @@ void StartWallets(WalletContext& context)
                         update.sequence = state->update_sequence + 1;
                         update.operator_key = state->current_operator_key;
                         update.service_hash = *std::next(current);
+                        // Do not register a key unless the service can actually
+                        // use its protected secret. Prove possession locally,
+                        // without holding chain or wallet locks.
+                        adscoin::AdDeliveryKey next_key{};
+                        const auto raw_next = context.args->GetArgs("-adrotationkey");
+                        const auto index = static_cast<size_t>(std::distance(commitments.cbegin(), current)) + 1;
+                        if (index >= raw_next.size() || !IsHex(raw_next[index])) return;
+                        const auto next_bytes = ParseHex(raw_next[index]);
+                        if (next_bytes.size() != next_key.size()) return;
+                        std::copy(next_bytes.begin(), next_bytes.end(), next_key.begin());
+                        if (adscoin::AdDeliveryKeyCommitment(next_key) != update.service_hash) return;
+                        HashWriter challenge;
+                        challenge << std::string_view{"AdsCoin/Wallet/RotationPossession/v1"}
+                                  << genesis << id << update.sequence << update.service_hash;
+                        adscoin::AdDeliverySignature proof{};
+                        if (!adscoin::SignHistoricalDeliveryEvent(next_key, challenge.GetHash(), proof)) return;
                         const CKeyID owner{state->registration.owner_key};
                         const auto dest = PKHash(owner);
                         CMutableTransaction tx;
