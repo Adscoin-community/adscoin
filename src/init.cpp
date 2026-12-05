@@ -677,9 +677,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-asmap=<file>", strprintf("Specify asn mapping used for bucketing of the peers (default: %s). Relative paths will be prefixed by the net-specific datadir location.", DEFAULT_ASMAP_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addnode=<ip>", strprintf("Add a node to connect to and attempt to keep the connection open (see the addnode RPC help for more info). This option can be specified multiple times to add multiple nodes; connections are limited to %u at a time and are counted separately from the -maxconnections limit.", MAX_ADDNODE_CONNECTIONS), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
-    argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only Ed25519 seed or encrypted PKCS#8 DER key for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
-    argsman.AddArg("-addeliverykeypassfile=<path>", "Owner-only file containing exact passphrase bytes for encrypted PKCS#8 delivery key, or @dpapi for Windows user-protected keys (no newline trimming; never pass the passphrase itself as an argument)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
-    argsman.AddArg("-addeliveryretiredkey=<pubkey|keyfile|passfile>", "Repeatable staged or retired encrypted delivery key; used for existing awards or when its commitment is current on the active chain; at most 16, lowercase public key hex and separate protected passphrase files (or @dpapi on Windows)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only Ed25519 seed or encrypted key file, or public key hex for Linux keyring for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverykeypassfile=<path>", "Owner-only file containing exact passphrase bytes for encrypted PKCS#8 delivery key, or @dpapi for Windows user-protected keys, or @keyring for Linux public-key references (no newline trimming; never pass the passphrase itself as an argument)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliveryretiredkey=<pubkey|keyfile|passfile>", "Repeatable staged or retired encrypted delivery key; used for existing awards or when its commitment is current on the active chain; at most 16, lowercase public key hex and separate protected passphrase files (or @dpapi on Windows, or @keyring with public key hex as keyfile on Linux)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverypublickey=<hex>", "Known Ed25519 delivery public key for automatic assignment; repeatable, authenticated against registered service commitments", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverynode=<hex>", "Registered advertising delivery node ID for automatic confirmed-award creative prefetch", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-allowprivatenet", strprintf("Allow RFC1918 addresses to be relayed and connected to (default: %u)", DEFAULT_ALLOWPRIVATENET), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1406,6 +1406,25 @@ bool AppInitParameterInteraction(const ArgsManager& args)
             return InitError(Untranslated("DPAPI delivery keys require Windows."));
     }
 #endif
+    const auto valid_keyring_reference = [](const std::string& reference) {
+#ifdef __linux__
+        return reference.size() == 64 && IsHex(reference);
+#else
+        (void)reference;
+        return false;
+#endif
+    };
+    if (args.GetArg("-addeliverykeypassfile", "") == "@keyring" &&
+        !valid_keyring_reference(args.GetArg("-addeliverykeyfile", "")))
+        return InitError(Untranslated("Linux keyring delivery keys require a 32-byte public key reference and Linux."));
+    for (const auto& entry : args.GetArgs("-addeliveryretiredkey")) {
+        const auto first = entry.find('|');
+        const auto last = entry.rfind('|');
+        if (first != std::string::npos && last > first && entry.substr(last + 1) == "@keyring" &&
+            (!valid_keyring_reference(entry.substr(first + 1, last - first - 1)) ||
+             entry.substr(0, first) != entry.substr(first + 1, last - first - 1)))
+            return InitError(Untranslated("Invalid historical Linux keyring delivery reference."));
+    }
     if (args.IsArgSet("-addeliveryretiredkey")) {
         const auto entries = args.GetArgs("-addeliveryretiredkey");
         std::set<std::string> keys;
