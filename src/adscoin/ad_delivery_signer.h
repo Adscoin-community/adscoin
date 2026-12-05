@@ -6,9 +6,12 @@
 #include <crypto/ed25519_verify.h>
 #include <support/allocators/secure.h>
 #include <util/fs.h>
+#include <common/args.h>
 #include <memory>
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
 #include <openssl/evp.h>
+#include <openssl/pkcs12.h>
+#include <openssl/x509.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
@@ -20,13 +23,12 @@
 #endif
 
 namespace adscoin {
-// The key file contains exactly one raw 32-byte RFC 8032 seed. Never accept
-// secrets through RPC, command-line arguments, or an untrusted network peer.
-inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
-    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
-{
+// Read a bounded secret from the same handle whose ownership and access
+// permissions were checked. Neither secrets nor passphrases enter argv or RPC.
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
-    SecureVector seed(32);
+inline bool ReadOwnerOnlyDeliverySecret(const fs::path& path, size_t maximum, SecureVector& seed)
+{
+    SecureVector candidate;
 #ifdef _WIN32
     // Open without following reparse points, deny concurrent writers, and
     // inspect the same handle that is used for the secret read.
@@ -39,7 +41,9 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file.handle, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        info.nFileSizeHigh != 0 || info.nFileSizeLow != seed.size()) return false;
+        info.nFileSizeHigh != 0 || info.nFileSizeLow == 0 || info.nFileSizeLow > maximum ||
+        info.nNumberOfLinks != 1) return false;
+    candidate.resize(info.nFileSizeLow);
     PSID owner{nullptr};
     PACL acl{nullptr};
     PSECURITY_DESCRIPTOR descriptor{nullptr};
@@ -78,8 +82,8 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
         if (!IsValidSid(sid) || !EqualSid(sid, identity->User.Sid)) return false;
     }
     DWORD read_bytes{0};
-    if (!ReadFile(file.handle, seed.data(), static_cast<DWORD>(seed.size()), &read_bytes, nullptr) ||
-        read_bytes != seed.size()) return false;
+    if (!ReadFile(file.handle, candidate.data(), static_cast<DWORD>(candidate.size()), &read_bytes, nullptr) ||
+        read_bytes != candidate.size()) return false;
     unsigned char extra{};
     if (!ReadFile(file.handle, &extra, 1, &read_bytes, nullptr) || read_bytes != 0) return false;
 #else
@@ -89,19 +93,50 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
     } file{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
     struct stat st{};
     if (file.fd < 0 || fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_size != 32) return false;
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_nlink != 1 ||
+        st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > maximum) return false;
+    candidate.resize(static_cast<size_t>(st.st_size));
     size_t offset{0};
-    while (offset < seed.size()) {
-        const auto n = read(file.fd, seed.data() + offset, seed.size() - offset);
+    while (offset < candidate.size()) {
+        const auto n = read(file.fd, candidate.data() + offset, candidate.size() - offset);
         if (n <= 0) return false;
         offset += static_cast<size_t>(n);
     }
     unsigned char extra{};
     if (read(file.fd, &extra, 1) != 0) return false;
 #endif
-    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{
-        EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size()), EVP_PKEY_free};
-    if (!key) return false;
+    seed = std::move(candidate);
+    return true;
+}
+#endif
+
+inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
+    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
+{
+#ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+    const auto password_path = gArgs.GetArg("-addeliverykeypassfile", "");
+    SecureVector encoded;
+    if (!ReadOwnerOnlyDeliverySecret(path, password_path.empty() ? 32 : 16384, encoded)) return false;
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
+    if (password_path.empty()) {
+        if (encoded.size() != 32) return false;
+        key.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, encoded.data(), encoded.size()));
+    } else {
+        // EncryptedPrivateKeyInfo (DER), not an unencrypted PKCS#8 object.
+        // A configured password file must never silently fall back to raw keys.
+        SecureVector password;
+        if (!ReadOwnerOnlyDeliverySecret(fs::u8path(password_path), 1024, password)) return false;
+        const unsigned char* cursor = encoded.data();
+        std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)> encrypted{
+            d2i_X509_SIG(nullptr, &cursor, static_cast<long>(encoded.size())), X509_SIG_free};
+        if (!encrypted || cursor != encoded.data() + encoded.size()) return false;
+        std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> plain{
+            PKCS8_decrypt(encrypted.get(), reinterpret_cast<const char*>(password.data()),
+                static_cast<int>(password.size())), PKCS8_PRIV_KEY_INFO_free};
+        if (!plain) return false;
+        key.reset(EVP_PKCS82PKEY(plain.get()));
+    }
+    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) return false;
     adscoin::AdDeliveryKey actual{};
     size_t size = actual.size();
     if (EVP_PKEY_get_raw_public_key(key.get(), actual.data(), &size) != 1 ||
