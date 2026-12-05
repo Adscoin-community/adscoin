@@ -12,6 +12,8 @@
 #include <net_processing.h>
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
+#include <adscoin/ad_campaign.h>
+#include <adscoin/ad_terms.h>
 #include <adscoin/ad_dispute.h>
 #include <adscoin/ad_delegation_db.h>
 #include <adscoin/ad_creative_store.h>
@@ -1841,6 +1843,137 @@ void StartWallets(WalletContext& context)
                 }
             }, 2s);
         }
+    }
+    // Explicit one-shot campaign plans. Principal and fee limits are
+    // independent of bidding exposure and award transaction fees.
+    if (context.args->IsArgSet("-adcampaignplan") &&
+        context.args->IsArgSet("-adawardwallet") &&
+        context.args->GetArg("-adawardrole", "") == "advertiser") {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        const auto* pk = std::get_if<PKHash>(&dest);
+        const auto principal_limit = ParseMoney(context.args->GetArg("-adcampaignprincipal", ""));
+        const auto fee_limit = ParseMoney(context.args->GetArg("-adcampaignfees", ""));
+        const auto max_fee = ParseMoney(context.args->GetArg("-adcampaignmaxfee", ""));
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        std::vector<adscoin::AdCampaignRegistration> plans;
+        std::set<uint256> unique;
+        bool valid = pk && principal_limit && fee_limit && max_fee &&
+            MoneyRange(*principal_limit) && MoneyRange(*fee_limit) && MoneyRange(*max_fee) &&
+            *principal_limit > 0 && *fee_limit > 0 && *max_fee > 0 && *max_fee <= *fee_limit;
+        if (valid) for (const auto& raw : context.args->GetArgs("-adcampaignplan")) {
+            const auto first = raw.find(':');
+            const auto second = first == std::string::npos ? first : raw.find(':', first + 1);
+            if (second == std::string::npos || raw.find(':', second + 1) != std::string::npos ||
+                first == 0 || first > 512 || !IsHex(raw.substr(0, first))) { valid = false; break; }
+            const auto principal = ParseMoney(raw.substr(first + 1, second - first - 1));
+            uint32_t expiry{0};
+            const auto height_text = raw.substr(second + 1);
+            if (!principal || !MoneyRange(*principal) || *principal <= 0 || *principal > *principal_limit ||
+                height_text.empty() || height_text.size() > 10 ||
+                !std::all_of(height_text.begin(), height_text.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+                valid = false; break;
+            }
+            const auto height = std::stoull(height_text);
+            if (height == 0 || height > static_cast<uint64_t>(std::numeric_limits<int>::max())) { valid = false; break; }
+            expiry = static_cast<uint32_t>(height);
+            const auto bytes = ParseHex(raw.substr(0, first));
+            DataStream input{Span<const uint8_t>{bytes}};
+            const auto terms = adscoin::DecodeAdPeerPayload<adscoin::AdCampaignTerms>(input, 256);
+            if (!terms || !input.empty() || !terms->ValidShape()) { valid = false; break; }
+            adscoin::AdCampaignRegistration plan;
+            auto& c = plan.campaign;
+            c.advertiser_key = ToKeyID(*pk);
+            c.terms_hash = terms->Commitment(genesis);
+            c.verifier_policy_hash = adscoin::AdVerifierPolicyV1(genesis);
+            c.budget = *principal;
+            c.expiry_height = expiry;
+            HashWriter nonce;
+            nonce << std::string_view{"AdsCoin/Wallet/CampaignPlan/v1"} << genesis
+                  << c.advertiser_key << c.terms_hash << c.budget << c.expiry_height;
+            c.nonce = nonce.GetHash();
+            if (!c.ValidShape() || !unique.insert(c.Id(genesis)).second || plans.size() >= 64) {
+                valid = false; break;
+            }
+            plans.push_back(plan);
+        }
+        if (valid && !plans.empty()) {
+            const CKeyID key = ToKeyID(*pk);
+            auto cursor = std::make_shared<size_t>(0);
+            context.scheduler->scheduleEvery([&context, name, dest, key, genesis, plans = std::move(plans),
+                principal_limit = *principal_limit, fee_limit = *fee_limit, max_fee = *max_fee, cursor] {
+                auto* node = context.node_context;
+                if (!node || !node->chainman || !node->mempool || node->chainman->IsInitialBlockDownload()) return;
+                for (const auto& wallet : GetWallets(context)) {
+                    if (wallet->GetName() != name || !wallet->GetBroadcastTransactions() ||
+                        wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                    auto registration = plans[*cursor];
+                    *cursor = (*cursor + 1) % plans.size();
+                    const auto& c = registration.campaign;
+                    const auto id = c.Id(genesis);
+                    try {
+                        {
+                            LOCK(cs_main);
+                            const auto* tip = node->chainman->ActiveChain().Tip();
+                            auto* evo = node->chainman->ActiveEvoIfLoaded();
+                            if (!tip || !evo || !evo->evodb ||
+                                !adscoin::AdvertisingScheduledAt(tip->nHeight, Params().GetConsensus()) ||
+                                static_cast<uint64_t>(tip->nHeight) + 1 >= c.expiry_height) return;
+                            adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                            if (!campaigns.IsAtTip(tip->GetBlockHash()) || campaigns.Read(id)) return;
+                        }
+                        CMutableTransaction tx;
+                        CAmount actual_fee{0};
+                        bool replay{false};
+                        {
+                            LOCK(wallet->cs_wallet);
+                            if (!(wallet->IsMine(dest) & ISMINE_SPENDABLE)) return;
+                            WalletBatch journal(wallet->GetDatabase());
+                            std::pair<int64_t, CMutableTransaction> saved;
+                            if (!journal.ReadAutomaticAdCampaign(genesis, id, saved, replay)) return;
+                            if (replay) {
+                                actual_fee = saved.first;
+                                tx = std::move(saved.second);
+                                const auto prior = adscoin::DecodeAdCampaignRegistration(CTransaction{tx});
+                                if (!prior || prior->campaign.Id(genesis) != id ||
+                                    actual_fee <= 0 || actual_fee > max_fee) return;
+                            }
+                        }
+                        bilingual_str error;
+                        if (!replay) {
+                            if (wallet->IsLocked()) return;
+                            tx.nVersion = CTransaction::SPECIAL_VERSION;
+                            tx.nType = TRANSACTION_ADSCOIN_AD_CAMPAIGN;
+                            SetAdWalletPayload(tx, registration);
+                            if (!FundAdWalletTransaction(*wallet, tx,
+                                CTxOut{c.budget, adscoin::AdEscrowScript(id)}, actual_fee, error) ||
+                                actual_fee <= 0 || actual_fee > max_fee) return;
+                            LOCK(wallet->cs_wallet);
+                            if (wallet->IsLocked() || !SignAdWalletAuthorization(*wallet,
+                                adscoin::AdCampaignSigningHash(genesis, CTransaction{tx}, c),
+                                key, registration.signature)) return;
+                            SetAdWalletPayload(tx, registration);
+                            if (!wallet->SignTransaction(tx)) return;
+                        }
+                        const auto signed_tx = MakeTransactionRef(tx);
+                        if (node->mempool->get(signed_tx->GetHash())) return;
+                        const auto result = node::BroadcastTransactionWithAdmission(*node,
+                            signed_tx, error, max_fee, true, false, [&](CAmount exact_fee) {
+                                LOCK(wallet->cs_wallet);
+                                WalletBatch journal(wallet->GetDatabase());
+                                return exact_fee == actual_fee && exact_fee > 0 && exact_fee <= max_fee &&
+                                    journal.ReserveAutomaticAdCampaign(genesis, id, *signed_tx, c.budget,
+                                        exact_fee, principal_limit, fee_limit);
+                            });
+                        if (result != TransactionError::OK && result != TransactionError::ALREADY_IN_CHAIN)
+                            LogPrint(BCLog::NET, "Automatic campaign registration deferred: %s\n", error.original);
+                    } catch (const std::exception& e) {
+                        LogPrint(BCLog::NET, "Automatic campaign funding deferred: %s\n", e.what());
+                    }
+                    return;
+                }
+            }, 10s);
+        } else LogPrintf("Automatic campaign registration: invalid plan or funding authorization\n");
     }
     // Only the explicitly configured advertiser funds its jointly signed
     // awards. The ordinary output returns to its own signer address.
