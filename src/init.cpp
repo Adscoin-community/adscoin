@@ -677,7 +677,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-asmap=<file>", strprintf("Specify asn mapping used for bucketing of the peers (default: %s). Relative paths will be prefixed by the net-specific datadir location.", DEFAULT_ASMAP_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addnode=<ip>", strprintf("Add a node to connect to and attempt to keep the connection open (see the addnode RPC help for more info). This option can be specified multiple times to add multiple nodes; connections are limited to %u at a time and are counted separately from the -maxconnections limit.", MAX_ADDNODE_CONNECTIONS), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
-    argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only raw 32-byte Ed25519 seed file for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only Ed25519 seed or encrypted PKCS#8 DER key for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliverykeypassfile=<path>", "Owner-only file containing exact passphrase bytes for encrypted PKCS#8 delivery key (no newline trimming; never pass the passphrase itself as an argument)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverypublickey=<hex>", "Known Ed25519 delivery public key for automatic assignment; repeatable, authenticated against registered service commitments", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverynode=<hex>", "Registered advertising delivery node ID for automatic confirmed-award creative prefetch", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-allowprivatenet", strprintf("Allow RFC1918 addresses to be relayed and connected to (default: %u)", DEFAULT_ALLOWPRIVATENET), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1395,6 +1396,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     nBytesPerSigOp = args.GetIntArg("-bytespersigop", nBytesPerSigOp);
 
+    if (args.IsArgSet("-addeliverykeypassfile") &&
+        (!args.IsArgSet("-addeliverykeyfile") ||
+         args.GetArg("-addeliverykeypassfile", "").empty() ||
+         args.GetArg("-addeliverykeypassfile", "") == args.GetArg("-addeliverykeyfile", "")))
+        return InitError(Untranslated("Encrypted delivery signing requires separate nonempty key and passphrase file paths."));
     if (args.IsArgSet("-addeliverykeyfile")) {
 #ifndef ADSCOIN_NATIVE_DELIVERY_SIGNER
         return InitError(Untranslated("Automatic advertising delivery signing requires a build with OpenSSL Ed25519 support."));
