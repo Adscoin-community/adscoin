@@ -532,6 +532,16 @@ if(WIN32)
   target_link_libraries(bitcoin_node PRIVATE advapi32 crypt32 ws2_32 bcrypt)
 endif()
 
+# Offline service key provisioning must not require a running node or RPC.
+add_executable(adscoin-delivery-key adscoin/delivery_key_tool.cpp)
+target_compile_definitions(adscoin-delivery-key PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
+target_link_libraries(adscoin-delivery-key PRIVATE
+  core_interface bitcoin_consensus bitcoin_util OpenSSL::Crypto)
+if(WIN32)
+  target_link_libraries(adscoin-delivery-key PRIVATE advapi32 crypt32 ws2_32 bcrypt)
+endif()
+list(APPEND installable_targets adscoin-delivery-key)
+
 # Bitcoin Core bitcoind.
 if(BUILD_DAEMON)
   add_executable(bitcoind
