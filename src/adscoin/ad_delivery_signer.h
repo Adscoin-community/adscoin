@@ -7,6 +7,7 @@
 #include <support/allocators/secure.h>
 #include <util/fs.h>
 #include <common/args.h>
+#include <util/strencodings.h>
 #include <memory>
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
 #include <openssl/evp.h>
@@ -227,10 +228,10 @@ inline std::optional<AdDeliveryKey> ProvisionEncryptedDeliveryKey(
 #endif
 
 inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
-    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
+    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key,
+    const std::string& password_path)
 {
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
-    const auto password_path = gArgs.GetArg("-addeliverykeypassfile", "");
     SecureVector encoded;
     if (!ReadOwnerOnlyDeliverySecret(path, password_path.empty() ? 32 : 16384, encoded)) return false;
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
@@ -268,7 +269,7 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
     signature = candidate;
     return true;
 #else
-    (void)path; (void)expected; (void)digest; (void)signature; (void)public_key;
+    (void)path; (void)expected; (void)digest; (void)signature; (void)public_key; (void)password_path;
     return false;
 #endif
 }
@@ -276,14 +277,38 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
 inline bool SignDeliveryEvent(const fs::path& path, const AdDeliveryKey& expected,
     const uint256& digest, AdDeliverySignature& signature)
 {
-    return LoadOrSignDeliveryKey(path, &expected, digest, signature, nullptr);
+    return LoadOrSignDeliveryKey(path, &expected, digest, signature, nullptr,
+        gArgs.GetArg("-addeliverykeypassfile", ""));
+}
+
+// Historical keys are only selected by the exact expected public key from
+// confirmed award state. They never participate in current-key heartbeats.
+// Each historical key has its own protected password file.
+inline bool SignHistoricalDeliveryEvent(const AdDeliveryKey& expected,
+    const uint256& digest, AdDeliverySignature& signature)
+{
+    const auto active = gArgs.GetArg("-addeliverykeyfile", "");
+    if (!active.empty() && SignDeliveryEvent(fs::u8path(active), expected, digest, signature)) return true;
+    const auto entries = gArgs.GetArgs("-addeliveryretiredkey");
+    if (entries.size() > 16) return false;
+    const auto hex = HexStr(expected);
+    for (const auto& entry : entries) {
+        const auto first = entry.find('|');
+        const auto second = first == std::string::npos ? first : entry.find('|', first + 1);
+        if (first != 64 || second == std::string::npos || entry.find('|', second + 1) != std::string::npos ||
+            entry.substr(0, first) != hex || second == first + 1 || second + 1 == entry.size()) continue;
+        return LoadOrSignDeliveryKey(fs::u8path(entry.substr(first + 1, second - first - 1)),
+            &expected, digest, signature, nullptr, entry.substr(second + 1));
+    }
+    return false;
 }
 
 inline std::optional<AdDeliveryKey> ReadDeliveryPublicKey(const fs::path& path)
 {
     AdDeliveryKey key{};
     AdDeliverySignature unused{};
-    if (!LoadOrSignDeliveryKey(path, nullptr, uint256{}, unused, &key)) return std::nullopt;
+    if (!LoadOrSignDeliveryKey(path, nullptr, uint256{}, unused, &key,
+        gArgs.GetArg("-addeliverykeypassfile", ""))) return std::nullopt;
     return key;
 }
 }
