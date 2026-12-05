@@ -9,6 +9,14 @@
 #include <common/args.h>
 #include <util/strencodings.h>
 #include <memory>
+#ifdef ADSCOIN_SECRET_SERVICE
+#include <libsecret/secret.h>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#endif
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
 #include <openssl/evp.h>
 #include <openssl/pkcs12.h>
@@ -415,6 +423,123 @@ inline std::optional<AdDeliveryKey> ImportLinuxKeyringDeliveryKey(const fs::path
 }
 #endif
 
+#ifdef ADSCOIN_SECRET_SERVICE
+inline const SecretSchema& DeliverySecretSchema()
+{
+    static const SecretSchema schema = [] {
+        SecretSchema value{};
+        value.name = "org.adscoin.DeliveryKey.v1";
+        value.flags = SECRET_SCHEMA_NONE;
+        value.attributes[0].name = "public_key";
+        value.attributes[0].type = SECRET_SCHEMA_ATTRIBUTE_STRING;
+        return value;
+    }();
+    return schema;
+}
+
+// Bound synchronous calls even when the desktop service is locked or absent.
+// Cancellation is independent of the scheduler and does not require a GUI.
+class DeliverySecretDeadline {
+    GCancellable* m_cancel{g_cancellable_new()};
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_done{false};
+    std::thread m_thread;
+public:
+    DeliverySecretDeadline() : m_thread([this] {
+        std::unique_lock lock(m_mutex);
+        if (!m_cv.wait_for(lock, std::chrono::seconds{5}, [this] { return m_done; })) {
+            lock.unlock();
+            g_cancellable_cancel(m_cancel);
+        }
+    }) {}
+    ~DeliverySecretDeadline() {
+        { std::lock_guard lock(m_mutex); m_done = true; }
+        m_cv.notify_one();
+        m_thread.join();
+        g_object_unref(m_cancel);
+    }
+    GCancellable* Get() const { return m_cancel; }
+};
+inline bool ReadSecretServiceSeed(const AdDeliveryKey& pub, SecureVector& seed, bool& found)
+{
+    found = false;
+    const auto hex = HexStr(pub);
+    DeliverySecretDeadline deadline;
+    GError* error{nullptr};
+    gchar* raw = secret_password_lookup_sync(&DeliverySecretSchema(), deadline.Get(), &error,
+        "public_key", hex.c_str(), static_cast<const char*>(nullptr));
+    std::unique_ptr<gchar, decltype(&secret_password_free)> password{raw, secret_password_free};
+    if (error) { g_error_free(error); return false; }
+    if (!password) return true;
+    found = true;
+    if (std::strlen(password.get()) != 64) return false;
+    SecureVector candidate(32);
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < candidate.size(); ++i) {
+        const int a = nibble(password.get()[2*i]), b = nibble(password.get()[2*i+1]);
+        if (a < 0 || b < 0) return false;
+        candidate[i] = static_cast<unsigned char>((a << 4) | b);
+    }
+    seed = std::move(candidate);
+    return true;
+}
+inline std::unique_ptr<DeliveryKeyBackend> OpenSecretServiceDeliveryKey(const std::string& reference)
+{
+    if (reference.size() != 64 || !IsHex(reference)) return nullptr;
+    const auto bytes = ParseHex(reference);
+    AdDeliveryKey pub{};
+    if (bytes.size() != pub.size()) return nullptr;
+    std::copy(bytes.begin(), bytes.end(), pub.begin());
+    SecureVector seed;
+    bool found{false};
+    if (!ReadSecretServiceSeed(pub, seed, found) || !found) return nullptr;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    auto backend = std::make_unique<EvpDeliveryKeyBackend>(std::move(key));
+    AdDeliveryKey actual{};
+    if (!backend->PublicKey(actual) || actual != pub) return nullptr;
+    return backend;
+}
+inline std::optional<AdDeliveryKey> ImportSecretServiceDeliveryKey(const fs::path& source)
+{
+    SecureVector seed;
+    if (!ReadOwnerOnlyDeliverySecret(source, 32, seed) || seed.size() != 32) return std::nullopt;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    EvpDeliveryKeyBackend backend{std::move(key)};
+    AdDeliveryKey pub{};
+    if (!backend.PublicKey(pub)) return std::nullopt;
+    SecureVector previous;
+    bool found{false};
+    if (!ReadSecretServiceSeed(pub, previous, found)) return std::nullopt;
+    if (found) return previous == seed ? std::optional<AdDeliveryKey>{pub} : std::nullopt;
+    SecureString password(64, '0');
+    constexpr char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < seed.size(); ++i) {
+        password[2*i] = digits[seed[i] >> 4];
+        password[2*i+1] = digits[seed[i] & 15];
+    }
+    const auto hex = HexStr(pub);
+    {
+        DeliverySecretDeadline deadline;
+        GError* error{nullptr};
+        const bool stored = secret_password_store_sync(&DeliverySecretSchema(),
+            SECRET_COLLECTION_DEFAULT, "AdsCoin delivery key", password.c_str(),
+            deadline.Get(), &error, "public_key", hex.c_str(), static_cast<const char*>(nullptr));
+        if (error) { g_error_free(error); return std::nullopt; }
+        if (!stored) return std::nullopt;
+    }
+    SecureVector check;
+    if (!ReadSecretServiceSeed(pub, check, found) || !found || check != seed) return std::nullopt;
+    return pub;
+}
+#endif
+
 inline std::unique_ptr<DeliveryKeyBackend> OpenFileDeliveryKey(
     const fs::path& path, const std::string& password_path)
 {
@@ -476,7 +601,13 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
 {
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
     std::unique_ptr<DeliveryKeyBackend> backend;
-    if (password_path == "@keyring") {
+    if (password_path == "@secretservice") {
+#ifdef ADSCOIN_SECRET_SERVICE
+        backend = OpenSecretServiceDeliveryKey(fs::PathToString(path));
+#else
+        return false;
+#endif
+    } else if (password_path == "@keyring") {
 #if defined(__linux__) && defined(SYS_keyctl) && defined(SYS_add_key)
         backend = OpenLinuxKeyringDeliveryKey(fs::PathToString(path));
 #else
