@@ -522,15 +522,14 @@ target_link_libraries(bitcoin_node
 )
 
 
-# Native delivery signing is available automatically when a supported crypto
-# provider is present; verification and external signatures remain independent.
-find_package(OpenSSL 1.1.1 QUIET COMPONENTS Crypto)
-if(TARGET OpenSSL::Crypto)
-  target_link_libraries(bitcoin_node PRIVATE OpenSSL::Crypto)
-  target_compile_definitions(bitcoin_node PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
-  if(WIN32)
-    target_link_libraries(bitcoin_node PRIVATE advapi32)
-  endif()
+# Delivery signing, encrypted service keys and private dispute evidence
+# are core advertising functions, not opportunistic host features.
+# The depends toolchain supplies the pinned static OpenSSL release.
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+target_link_libraries(bitcoin_node PRIVATE OpenSSL::Crypto)
+target_compile_definitions(bitcoin_node PRIVATE ADSCOIN_NATIVE_DELIVERY_SIGNER=1)
+if(WIN32)
+  target_link_libraries(bitcoin_node PRIVATE advapi32 crypt32 ws2_32 bcrypt)
 endif()
 
 # Bitcoin Core bitcoind.
