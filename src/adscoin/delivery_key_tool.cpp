@@ -14,9 +14,30 @@ int main(int argc, char* argv[])
             "  adscoin-delivery-key migrate <raw-seed> <encrypted-output> <passphrase-file>\n"
             "Passphrase files contain exact bytes (16-1024), with owner-only permissions.\n"
             "Use a new output path in a trusted directory. Existing files are never replaced.\n");
+#ifdef _WIN32
+        std::fprintf(stderr,
+            "  adscoin-delivery-key generate-dpapi <protected-output>\n"
+            "  adscoin-delivery-key migrate-dpapi <raw-seed> <protected-output>\n");
+#endif
         return 1;
     };
     try {
+#ifdef _WIN32
+        if ((argc == 3 && std::string_view{argv[1]} == "generate-dpapi") ||
+            (argc == 4 && std::string_view{argv[1]} == "migrate-dpapi")) {
+            const auto output = fs::u8path(argv[argc - 1]);
+            std::optional<fs::path> source;
+            if (argc == 4) source = fs::u8path(argv[2]);
+            if (output.empty() || (source && (source->empty() || *source == output))) return usage();
+            const auto key = adscoin::ProvisionDpapiDeliveryKey(source, output);
+            if (!key) {
+                std::fprintf(stderr, "DPAPI key provisioning failed. Check account, file permissions and output path.\n");
+                return 1;
+            }
+            std::printf("%s\n", HexStr(*key).c_str());
+            return 0;
+        }
+#endif
         std::optional<fs::path> source;
         fs::path output, password;
         if (argc == 4 && std::string_view{argv[1]} == "generate") {
