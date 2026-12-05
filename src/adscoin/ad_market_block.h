@@ -117,9 +117,11 @@ public:
                 record->award.anchor_height != batch.anchor_height ||
                 record->award.epoch != batch.epoch) return std::nullopt;
             const auto delegation = ReadDelegation(event.auction_id);
-            // A replacement receipt must reference a delegation confirmed
-            // in an earlier block, not a speculative mempool transition.
-            if (delegation && delegation->height >= height) return std::nullopt;
+            // A pre-cutover receipt still belongs to the original signer.
+            // Replacement receipts require a delegation in an earlier block;
+            // a staged delegation is not yet replacement spending authority.
+            if (delegation && delegation->height >= height &&
+                event.timestamp_ms >= delegation->certificate.starts_ms) return std::nullopt;
             const auto item = trial.Consume(*record, event, height,
                 delegation ? &delegation->certificate : nullptr);
             if (!item || !VerifyAdDeliveryEvent(genesis, event, item->facts, verify) ||
@@ -159,9 +161,11 @@ public:
                 record->award.anchor_height != batch.anchor_height ||
                 record->award.epoch != batch.epoch) return false;
             const auto delegation = ReadDelegation(event.auction_id);
-            // A replacement receipt must reference a delegation confirmed
-            // in an earlier block, not a speculative mempool transition.
-            if (delegation && delegation->height >= height) return false;
+            // A pre-cutover receipt still belongs to the original signer.
+            // Replacement receipts require a delegation in an earlier block;
+            // a staged delegation is not yet replacement spending authority.
+            if (delegation && delegation->height >= height &&
+                event.timestamp_ms >= delegation->certificate.starts_ms) return false;
             const auto item = trial.Consume(*record, event, height,
                 delegation ? &delegation->certificate : nullptr);
             if (!item || item->price.gross > state->remaining - gross ||
