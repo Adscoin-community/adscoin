@@ -1016,6 +1016,107 @@ RPCHelpMan submitadvertisingevent()
 }
 
 
+// Advisory only: never delete a private key from an RPC. The reservation
+// and dispute ledgers are authoritative for live confirmed obligations,
+// while the durable session journal covers locally prepared evidence.
+RPCHelpMan getadvertisingdeliverykeyretirement()
+{
+    return RPCHelpMan{"getadvertisingdeliverykeyretirement",
+        "Inspect a delivery key for outstanding confirmed obligations and local sessions. "
+        "This is a conservative snapshot, not authorization to erase a secret.",
+        {{"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery node ID"},
+         {"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Historical Ed25519 public key"}},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "tip", "Inspected chain tip"},
+            {RPCResult::Type::NUM, "height", "Inspected height"},
+            {RPCResult::Type::BOOL, "current", "Currently registered key"},
+            {RPCResult::Type::NUM, "reservations", "Potentially live matching reservations"},
+            {RPCResult::Type::NUM, "disputes", "Matching dispute records"},
+            {RPCResult::Type::NUM, "sessions", "Matching durable local sessions"},
+            {RPCResult::Type::BOOL, "history_safe", "Current node update is past the history window"},
+            {RPCResult::Type::BOOL, "clear", "No blockers in the inspected confirmed and local state"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto id = ParseHashV(request.params[0], "node");
+            const auto bytes = ParseHexV(request.params[1], "public_key");
+            adscoin::AdDeliveryKey key{};
+            if (id.IsNull() || bytes.size() != key.size() ||
+                std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0; }))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery key identity");
+            std::copy(bytes.begin(), bytes.end(), key.begin());
+            auto& node = EnsureAnyNodeContext(request.context);
+            if (!node.chainman || node.chainman->IsInitialBlockDownload())
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+            LOCK(cs_main);
+            const auto* tip = node.chainman->ActiveChain().Tip();
+            auto* evo = node.chainman->ActiveEvoIfLoaded();
+            const auto& params = Params().GetConsensus();
+            if (!tip || tip->nHeight < 0 || !evo || !evo->evodb ||
+                !adscoin::AdvertisingScheduledAt(tip->nHeight, params))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising chainstate unavailable");
+            const auto policy = adscoin::BuildAdConsensusPolicy(params, *tip);
+            const auto genesis = params.hashGenesisBlock;
+            const auto parent = tip->GetBlockHash();
+            const uint64_t height = static_cast<uint32_t>(tip->nHeight);
+            adscoin::AdNodeDb nodes(*evo->evodb, genesis);
+            adscoin::AdAwardDb awards(*evo->evodb, genesis);
+            adscoin::AdDelegationDb delegations(*evo->evodb, genesis);
+            adscoin::AdReservationDb reservations(*evo->evodb, genesis);
+            adscoin::AdDisputeDb disputes(*evo->evodb, genesis);
+            if (!policy || !nodes.IsAtTip(parent) || !awards.IsAtTip(parent) ||
+                !delegations.IsAtTip(parent) || !reservations.IsAtTip(parent) ||
+                !disputes.IsAtTip(parent))
+                throw JSONRPCError(RPC_MISC_ERROR, "Advertising ledgers unavailable");
+            const auto state = nodes.Read(id);
+            if (!state || state->registration.role != static_cast<uint8_t>(adscoin::AdNodeRole::DELIVERY))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown delivery node");
+            const bool current = state->current_service_hash == adscoin::AdDeliveryKeyCommitment(key);
+            const bool history_safe = state->update_sequence != 0 &&
+                height >= uint64_t{state->updated_height} + policy->epochs.max_history_depth;
+            const auto matches = [&](const uint256& award_id) {
+                const auto record = awards.Read(award_id);
+                if (!record) throw JSONRPCError(RPC_MISC_ERROR, "Missing confirmed award");
+                const auto& award = record->award;
+                if (award.delivery_id == id && award.delivery_key == key) return true;
+                const auto delegated = delegations.Read(award_id);
+                return delegated && delegated->certificate.replacement == id &&
+                    delegated->certificate.replacement_key == key;
+            };
+            uint64_t live{0}, disputed{0}, sessions{0};
+            for (const auto& [award_id, reservation] : reservations.Read(parent)) {
+                if (height <= uint64_t{reservation.expires_height} + policy->epochs.max_history_depth &&
+                    matches(award_id)) ++live;
+            }
+            // Conservatively count all retained matching disputes, even if
+            // resolved. A separate retention policy can relax this later.
+            for (const auto& [award_id, dispute] : disputes.Read(parent)) {
+                (void)dispute;
+                if (matches(award_id)) ++disputed;
+            }
+            {
+                LOCK(g_ad_session_mutex);
+                if (!LoadAdSessions(genesis))
+                    throw JSONRPCError(RPC_MISC_ERROR, "Delivery session journal unavailable");
+                for (const auto& [token, session] : g_ad_sessions) {
+                    (void)token;
+                    if (session.event.delivery_node_id == id && session.delivery_key == key) ++sessions;
+                }
+            }
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("tip", parent.GetHex());
+            result.pushKV("height", height);
+            result.pushKV("current", current);
+            result.pushKV("reservations", live);
+            result.pushKV("disputes", disputed);
+            result.pushKV("sessions", sessions);
+            result.pushKV("history_safe", history_safe);
+            result.pushKV("clear", !current && history_safe && live == 0 && disputed == 0 && sessions == 0);
+            return result;
+        },
+    };
+}
+
 void RegisterAdvertisingDeliveryRPCCommands(CRPCTable& table)
 {
     static const CRPCCommand commands[]{
@@ -1027,6 +1128,7 @@ void RegisterAdvertisingDeliveryRPCCommands(CRPCTable& table)
         {"advertising", &fetchadvertisingdisputeevidence},
         {"advertising", &serveadvertising},
         {"advertising", &getadvertisingdeliveryroute},
+        {"advertising", &getadvertisingdeliverykeyretirement},
         {"advertising", &prepareadvertisingevent},
         {"advertising", &submitadvertisingevent},
     };
