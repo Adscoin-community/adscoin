@@ -549,6 +549,24 @@ if(WIN32)
 endif()
 list(APPEND installable_targets adscoin-delivery-key)
 
+# Desktop secret storage is detected on native Linux. Never pull host
+# libraries into cross-compiled or reproducible depends builds.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_TOOLCHAIN_FILE)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(ADSCOIN_LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
+    if(TARGET PkgConfig::ADSCOIN_LIBSECRET)
+      foreach(delivery_target bitcoin_node bitcoin_wallet adscoin-delivery-key)
+        if(TARGET ${delivery_target})
+          target_compile_definitions(${delivery_target} PRIVATE ADSCOIN_SECRET_SERVICE=1)
+          target_link_libraries(${delivery_target} PRIVATE PkgConfig::ADSCOIN_LIBSECRET)
+        endif()
+      endforeach()
+    endif()
+  endif()
+endif()
+
+
 # Bitcoin Core bitcoind.
 if(BUILD_DAEMON)
   add_executable(bitcoind
