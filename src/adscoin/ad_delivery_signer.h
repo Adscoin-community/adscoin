@@ -110,6 +110,122 @@ inline bool ReadOwnerOnlyDeliverySecret(const fs::path& path, size_t maximum, Se
 }
 #endif
 
+// Offline provisioning: never replace an existing path and never create a
+// plaintext seed file. The caller supplies an already protected passphrase.
+#ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+inline bool WriteNewDeliveryKeyFile(const fs::path& path, Span<const uint8_t> bytes)
+{
+    if (bytes.empty() || bytes.size() > 16384) return false;
+#ifdef _WIN32
+    HANDLE raw_token{nullptr};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token)) return false;
+    struct Token {
+        HANDLE handle;
+        ~Token() { CloseHandle(handle); }
+    } token{raw_token};
+    DWORD needed{0};
+    GetTokenInformation(token.handle, TokenUser, nullptr, 0, &needed);
+    if (!needed || needed > 65536) return false;
+    std::vector<unsigned char> user(needed);
+    if (!GetTokenInformation(token.handle, TokenUser, user.data(), needed, &needed)) return false;
+    auto* identity = reinterpret_cast<TOKEN_USER*>(user.data());
+    EXPLICIT_ACCESSW access{};
+    access.grfAccessPermissions = GENERIC_ALL;
+    access.grfAccessMode = SET_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(identity->User.Sid);
+    PACL acl{nullptr};
+    if (SetEntriesInAclW(1, &access, nullptr, &acl) != ERROR_SUCCESS || !acl) return false;
+    struct Acl {
+        PACL ptr;
+        ~Acl() { LocalFree(ptr); }
+    } owned_acl{acl};
+    SECURITY_DESCRIPTOR descriptor{};
+    if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&descriptor, identity->User.Sid, FALSE) ||
+        !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) ||
+        !SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) return false;
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, FALSE};
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &attributes,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written{0};
+    const bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+        written == bytes.size() && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file);
+    return ok && closed;
+#else
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    size_t offset{0};
+    while (offset < bytes.size()) {
+        const auto n = write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n <= 0) { ok = false; break; }
+        offset += static_cast<size_t>(n);
+    }
+    if (ok && fsync(fd) != 0) ok = false;
+    const bool closed = close(fd) == 0;
+    return ok && closed;
+#endif
+}
+
+inline std::optional<AdDeliveryKey> ProvisionEncryptedDeliveryKey(
+    const std::optional<fs::path>& raw_source, const fs::path& output, const fs::path& password_path)
+{
+    SecureVector password;
+    if (!ReadOwnerOnlyDeliverySecret(password_path, 1024, password) || password.size() < 16)
+        return std::nullopt;
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
+    if (raw_source) {
+        SecureVector seed;
+        if (!ReadOwnerOnlyDeliverySecret(*raw_source, 32, seed) || seed.size() != 32) return std::nullopt;
+        key.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed.data(), seed.size()));
+    } else {
+        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx{
+            EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), EVP_PKEY_CTX_free};
+        if (!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1) return std::nullopt;
+        EVP_PKEY* generated{nullptr};
+        if (EVP_PKEY_keygen(ctx.get(), &generated) != 1) return std::nullopt;
+        key.reset(generated);
+    }
+    if (!key) return std::nullopt;
+    AdDeliveryKey pub{};
+    size_t size = pub.size();
+    if (EVP_PKEY_get_raw_public_key(key.get(), pub.data(), &size) != 1 || size != pub.size())
+        return std::nullopt;
+    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> plain{
+        EVP_PKEY2PKCS8(key.get()), PKCS8_PRIV_KEY_INFO_free};
+    if (!plain) return std::nullopt;
+    // PBES2/PBKDF2 with a fresh provider-generated salt and IV.
+    std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)> encrypted{
+        PKCS8_encrypt(-1, EVP_aes_256_cbc(), reinterpret_cast<const char*>(password.data()),
+            static_cast<int>(password.size()), nullptr, 16, 600000, plain.get()), X509_SIG_free};
+    if (!encrypted) return std::nullopt;
+    const int length = i2d_X509_SIG(encrypted.get(), nullptr);
+    if (length <= 0 || length > 16384) return std::nullopt;
+    SecureVector encoded(static_cast<size_t>(length));
+    auto* cursor = encoded.data();
+    if (i2d_X509_SIG(encrypted.get(), &cursor) != length) return std::nullopt;
+    // Verify the generated container round-trips before creating any file.
+    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> decoded{
+        PKCS8_decrypt(encrypted.get(), reinterpret_cast<const char*>(password.data()),
+            static_cast<int>(password.size())), PKCS8_PRIV_KEY_INFO_free};
+    if (!decoded) return std::nullopt;
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> restored{
+        EVP_PKCS82PKEY(decoded.get()), EVP_PKEY_free};
+    AdDeliveryKey check{};
+    size = check.size();
+    if (!restored || EVP_PKEY_base_id(restored.get()) != EVP_PKEY_ED25519 ||
+        EVP_PKEY_get_raw_public_key(restored.get(), check.data(), &size) != 1 ||
+        size != check.size() || check != pub ||
+        !WriteNewDeliveryKeyFile(output, encoded)) return std::nullopt;
+    return pub;
+}
+#endif
+
 inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
     const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
 {
