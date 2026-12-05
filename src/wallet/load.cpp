@@ -13,6 +13,9 @@
 #include <txmempool.h>
 #include <adscoin/ad_settlement.h>
 #include <adscoin/ad_campaign.h>
+#include <adscoin/ad_refund.h>
+#include <wallet/fees.h>
+#include <policy/policy.h>
 #include <adscoin/ad_terms.h>
 #include <adscoin/ad_dispute.h>
 #include <adscoin/ad_delegation_db.h>
@@ -2076,6 +2079,108 @@ void StartWallets(WalletContext& context)
                 }
             }, 10s);
         } else LogPrintf("Automatic campaign registration: invalid plan or funding authorization\n");
+    }
+    // Refund only explicitly configured campaign plans, to their registered
+    // owner. Refund fees share the campaign fee authorization, but returned
+    // principal never replenishes the lifetime funding authorization.
+    if (context.args->IsArgSet("-adcampaignplan") &&
+        context.args->IsArgSet("-adawardwallet") &&
+        context.args->GetArg("-adawardrole", "") == "advertiser") {
+        const auto name = context.args->GetArg("-adawardwallet", "");
+        const auto dest = DecodeDestination(context.args->GetArg("-adawardkey", ""));
+        const auto* pk = std::get_if<PKHash>(&dest);
+        const auto max_fee = ParseMoney(context.args->GetArg("-adcampaignmaxfee", ""));
+        const auto fee_limit = ParseMoney(context.args->GetArg("-adcampaignfees", ""));
+        const auto genesis = Params().GetConsensus().hashGenesisBlock;
+        if (pk && max_fee && fee_limit && MoneyRange(*max_fee) && MoneyRange(*fee_limit) &&
+            *max_fee > 0 && *fee_limit >= *max_fee) {
+            const CKeyID key = ToKeyID(*pk);
+            const auto schedule = ExpandAutomaticCampaignPlans(*context.args, genesis, key);
+            if (schedule && !schedule->empty()) {
+                auto cursor = std::make_shared<size_t>(0);
+                context.scheduler->scheduleEvery([&context, name, dest, key, genesis, plans = *schedule,
+                    max_fee = *max_fee, fee_limit = *fee_limit, cursor] {
+                    auto* node = context.node_context;
+                    if (!node || !node->chainman || !node->mempool || node->chainman->IsInitialBlockDownload()) return;
+                    for (const auto& wallet : GetWallets(context)) {
+                        if (wallet->GetName() != name || !wallet->GetBroadcastTransactions() ||
+                            wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
+                        const auto id = plans[*cursor].plan.registration.campaign.Id(genesis);
+                        *cursor = (*cursor + 1) % plans.size();
+                        try {
+                            CMutableTransaction tx;
+                            CAmount fee{0};
+                            {
+                                LOCK(cs_main);
+                                const auto* tip = node->chainman->ActiveChain().Tip();
+                                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                                const auto& params = Params().GetConsensus();
+                                if (!tip || !evo || !evo->evodb ||
+                                    !adscoin::AdvertisingScheduledAt(tip->nHeight, params)) return;
+                                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                                if (!campaigns.IsAtTip(tip->GetBlockHash())) return;
+                                const auto state = campaigns.Read(id);
+                                if (!state || !state->IsOpen() || state->campaign.advertiser_key != key ||
+                                    int64_t{tip->nHeight} + 1 < state->campaign.expiry_height) return;
+                                LOCK(wallet->cs_wallet);
+                                if (!(wallet->IsMine(dest) & ISMINE_SPENDABLE)) return;
+                                WalletBatch journal(wallet->GetDatabase());
+                                std::pair<int64_t, CMutableTransaction> saved;
+                                bool exists{false};
+                                if (!journal.ReadAutomaticAdRefund(genesis, id, saved, exists)) return;
+                                if (exists) {
+                                    fee = saved.first;
+                                    tx = std::move(saved.second);
+                                    const auto payload = adscoin::DecodeAdRefund(CTransaction{tx});
+                                    if (!payload || payload->campaign_id != id || fee <= 0 || fee > max_fee ||
+                                        tx.vin.size() != 1 || tx.vin[0].prevout != state->escrow ||
+                                        tx.vout.size() != 1 || fee >= state->remaining ||
+                                        tx.vout[0].nValue != state->remaining - fee ||
+                                        tx.vout[0].scriptPubKey != GetScriptForDestination(dest)) return;
+                                } else {
+                                    if (wallet->IsLocked()) return;
+                                    tx.nVersion = CTransaction::SPECIAL_VERSION;
+                                    tx.nType = TRANSACTION_ADSCOIN_AD_REFUND;
+                                    tx.vin.emplace_back(state->escrow);
+                                    tx.vout.emplace_back(state->remaining, GetScriptForDestination(dest));
+                                    adscoin::AdRefund refund;
+                                    refund.campaign_id = id;
+                                    SetAdWalletPayload(tx, refund);
+                                    fee = GetRequiredFee(*wallet, GetSerializeSize(CTransaction{tx}));
+                                    if (fee <= 0 || fee > max_fee || fee >= state->remaining) return;
+                                    tx.vout[0].nValue -= fee;
+                                    if (IsDust(tx.vout[0], wallet->chain().relayDustFee()) ||
+                                        !SignAdWalletAuthorization(*wallet,
+                                            adscoin::AdRefundSigningHash(genesis, CTransaction{tx}, refund),
+                                            key, refund.signature)) return;
+                                    SetAdWalletPayload(tx, refund);
+                                }
+                                // Full consensus preflight includes outstanding reservations
+                                // and disputes. Never infer refund eligibility from expiry alone.
+                                adscoin::AdPendingView pending(*evo->evodb, params, *tip,
+                                    node->chainman->ActiveChainstate().CoinsTip());
+                                if (!pending.Ready() || !pending.Apply(CTransaction{tx})) return;
+                            }
+                            const auto signed_tx = MakeTransactionRef(tx);
+                            if (node->mempool->get(signed_tx->GetHash())) return;
+                            bilingual_str error;
+                            const auto result = node::BroadcastTransactionWithAdmission(*node,
+                                signed_tx, error, max_fee, true, false, [&](CAmount exact_fee) {
+                                    LOCK(wallet->cs_wallet);
+                                    WalletBatch journal(wallet->GetDatabase());
+                                    return exact_fee == fee && exact_fee > 0 && exact_fee <= max_fee &&
+                                        journal.ReserveAutomaticAdRefund(genesis, id, *signed_tx, exact_fee, fee_limit);
+                                });
+                            if (result != TransactionError::OK && result != TransactionError::ALREADY_IN_CHAIN)
+                                LogPrint(BCLog::NET, "Automatic campaign refund deferred: %s\n", error.original);
+                        } catch (const std::exception& e) {
+                            LogPrint(BCLog::NET, "Automatic campaign refund deferred: %s\n", e.what());
+                        }
+                        return;
+                    }
+                }, 10s);
+            }
+        }
     }
     // Only the explicitly configured advertiser funds its jointly signed
     // awards. The ordinary output returns to its own signer address.
