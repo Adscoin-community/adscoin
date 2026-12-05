@@ -116,6 +116,56 @@ static std::optional<AutomaticCampaignPlan> ParseAutomaticCampaignPlan(
     return plan;
 }
 
+// Expand a finite, explicitly authorized schedule. The initial ID is
+// unchanged; successors are derived from the same immutable plan fields.
+struct ScheduledCampaign {
+    AutomaticCampaignPlan plan;
+    std::optional<adscoin::AdCampaign> predecessor;
+};
+static std::optional<std::vector<ScheduledCampaign>> ExpandAutomaticCampaignPlans(
+    const ArgsManager& args, const uint256& genesis, const CKeyID& key)
+{
+    uint64_t interval{0}, count{0};
+    if (args.IsArgSet("-adcampaignrenew")) {
+        const auto raw = args.GetArg("-adcampaignrenew", "");
+        const auto split = raw.find(':');
+        if (split == std::string::npos || raw.find(':', split + 1) != std::string::npos) return std::nullopt;
+        const auto blocks = raw.substr(0, split), renewals = raw.substr(split + 1);
+        const auto numeric = [](const std::string& value) {
+            return !value.empty() && value.size() <= 10 &&
+                std::all_of(value.begin(), value.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
+        if (!numeric(blocks) || !numeric(renewals)) return std::nullopt;
+        interval = std::stoull(blocks);
+        count = std::stoull(renewals);
+        if (!interval || interval > static_cast<uint64_t>(std::numeric_limits<int>::max()) || !count || count > 63)
+            return std::nullopt;
+    }
+    std::vector<ScheduledCampaign> result;
+    std::set<uint256> seen;
+    for (const auto& raw : args.GetArgs("-adcampaignplan")) {
+        auto initial = ParseAutomaticCampaignPlan(raw, genesis, key);
+        if (!initial) return std::nullopt;
+        std::optional<adscoin::AdCampaign> predecessor;
+        auto plan = *initial;
+        for (uint64_t i = 0; i <= count; ++i) {
+            auto& c = plan.registration.campaign;
+            const uint64_t expiry = uint64_t{initial->registration.campaign.expiry_height} + i * interval;
+            if (expiry > static_cast<uint64_t>(std::numeric_limits<int>::max())) return std::nullopt;
+            c.expiry_height = static_cast<uint32_t>(expiry);
+            HashWriter nonce;
+            nonce << std::string_view{"AdsCoin/Wallet/CampaignPlan/v1"} << genesis
+                  << c.advertiser_key << c.terms_hash << c.budget << c.expiry_height;
+            c.nonce = nonce.GetHash();
+            if (!c.ValidShape() || !seen.insert(c.Id(genesis)).second || result.size() >= 64)
+                return std::nullopt;
+            result.push_back({plan, predecessor});
+            predecessor = c;
+        }
+    }
+    return result;
+}
+
 // Only absence or a confirmed spent input permits constructing a different
 // transaction. Temporary rejection, unreadable storage and policy changes
 // must not trigger an additional funded attempt.
@@ -1580,17 +1630,18 @@ void StartWallets(WalletContext& context)
         if (valid && context.args->IsArgSet("-adcampaignplan") &&
             context.args->IsArgSet("-adbidmaxprice") && context.args->IsArgSet("-adbidbudget")) {
             const auto genesis = Params().GetConsensus().hashGenesisBlock;
-            for (const auto& raw : context.args->GetArgs("-adcampaignplan")) {
-                const auto plan = ParseAutomaticCampaignPlan(raw, genesis, ToKeyID(*pk));
-                if (!plan) { valid = false; break; }
-                const auto& c = plan->registration.campaign;
+            const auto schedule = ExpandAutomaticCampaignPlans(*context.args, genesis, ToKeyID(*pk));
+            if (!schedule) valid = false;
+            if (schedule) for (const auto& entry : *schedule) {
+                const auto& plan = entry.plan;
+                const auto& c = plan.registration.campaign;
                 const auto id = c.Id(genesis);
                 if (unique.count(id)) continue;
                 // The bid exposure ledger is per campaign. Never authorize
                 // more exposure than the explicitly funded plan principal.
                 const auto cap = ParseMoney(context.args->GetArg("-adbidbudget", ""));
                 if (!cap || !MoneyRange(*cap) || *cap <= 0 || *cap > c.budget ||
-                    !add(id.GetHex(), HexStr(plan->terms),
+                    !add(id.GetHex(), HexStr(plan.terms),
                         context.args->GetArg("-adbidmaxprice", ""),
                         context.args->GetArg("-adbidbudget", ""))) {
                     valid = false; break;
@@ -1908,7 +1959,7 @@ void StartWallets(WalletContext& context)
             }, 2s);
         }
     }
-    // Explicit one-shot campaign plans. Principal and fee limits are
+    // Explicit finite campaign plans and optional successors. Principal and fee limits are
     // independent of bidding exposure and award transaction fees.
     if (context.args->IsArgSet("-adcampaignplan") &&
         context.args->IsArgSet("-adawardwallet") &&
@@ -1920,18 +1971,22 @@ void StartWallets(WalletContext& context)
         const auto fee_limit = ParseMoney(context.args->GetArg("-adcampaignfees", ""));
         const auto max_fee = ParseMoney(context.args->GetArg("-adcampaignmaxfee", ""));
         const auto genesis = Params().GetConsensus().hashGenesisBlock;
-        std::vector<adscoin::AdCampaignRegistration> plans;
-        std::set<uint256> unique;
+        std::vector<ScheduledCampaign> plans;
         bool valid = pk && principal_limit && fee_limit && max_fee &&
             MoneyRange(*principal_limit) && MoneyRange(*fee_limit) && MoneyRange(*max_fee) &&
             *principal_limit > 0 && *fee_limit > 0 && *max_fee > 0 && *max_fee <= *fee_limit;
-        if (valid) for (const auto& raw : context.args->GetArgs("-adcampaignplan")) {
-            const auto plan = ParseAutomaticCampaignPlan(raw, genesis, ToKeyID(*pk));
-            if (!plan || plan->registration.campaign.budget > *principal_limit ||
-                !unique.insert(plan->registration.campaign.Id(genesis)).second || plans.size() >= 64) {
-                valid = false; break;
+        if (valid) {
+            const auto schedule = ExpandAutomaticCampaignPlans(*context.args, genesis, ToKeyID(*pk));
+            if (!schedule) valid = false;
+            else {
+                CAmount total{0};
+                for (const auto& entry : *schedule) {
+                    const auto principal = entry.plan.registration.campaign.budget;
+                    if (principal > *principal_limit - total) { valid = false; break; }
+                    total += principal;
+                    plans.push_back(entry);
+                }
             }
-            plans.push_back(plan->registration);
         }
         if (valid && !plans.empty()) {
             const CKeyID key = ToKeyID(*pk);
@@ -1943,7 +1998,8 @@ void StartWallets(WalletContext& context)
                 for (const auto& wallet : GetWallets(context)) {
                     if (wallet->GetName() != name || !wallet->GetBroadcastTransactions() ||
                         wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) continue;
-                    auto registration = plans[*cursor];
+                    const auto& entry = plans[*cursor];
+                    auto registration = entry.plan.registration;
                     *cursor = (*cursor + 1) % plans.size();
                     const auto& c = registration.campaign;
                     const auto id = c.Id(genesis);
@@ -1957,6 +2013,16 @@ void StartWallets(WalletContext& context)
                                 static_cast<uint64_t>(tip->nHeight) + 1 >= c.expiry_height) return;
                             adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
                             if (!campaigns.IsAtTip(tip->GetBlockHash()) || campaigns.Read(id)) return;
+                            if (entry.predecessor) {
+                                const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
+                                const auto predecessor = campaigns.Read(entry.predecessor->Id(genesis));
+                                // Wait out the configured history window before locking
+                                // more principal; never renew an unconfirmed predecessor.
+                                if (!policy || !predecessor ||
+                                    uint64_t{static_cast<uint32_t>(tip->nHeight)} <
+                                        uint64_t{entry.predecessor->expiry_height} + policy->epochs.max_history_depth)
+                                    return;
+                            }
                         }
                         CMutableTransaction tx;
                         CAmount actual_fee{0};
