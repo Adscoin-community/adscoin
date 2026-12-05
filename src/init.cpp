@@ -679,6 +679,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-addnode=<ip>", strprintf("Add a node to connect to and attempt to keep the connection open (see the addnode RPC help for more info). This option can be specified multiple times to add multiple nodes; connections are limited to %u at a time and are counted separately from the -maxconnections limit.", MAX_ADDNODE_CONNECTIONS), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverykeyfile=<path>", "Owner-only Ed25519 seed or encrypted PKCS#8 DER key for automatic delivery receipt signing (native crypto provider required)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverykeypassfile=<path>", "Owner-only file containing exact passphrase bytes for encrypted PKCS#8 delivery key (no newline trimming; never pass the passphrase itself as an argument)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
+    argsman.AddArg("-addeliveryretiredkey=<pubkey|keyfile|passfile>", "Repeatable retired encrypted delivery key for existing awards only; at most 16, use lowercase public key hex and separate protected passphrase files", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverypublickey=<hex>", "Known Ed25519 delivery public key for automatic assignment; repeatable, authenticated against registered service commitments", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-addeliverynode=<hex>", "Registered advertising delivery node ID for automatic confirmed-award creative prefetch", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::CONNECTION);
     argsman.AddArg("-allowprivatenet", strprintf("Allow RFC1918 addresses to be relayed and connected to (default: %u)", DEFAULT_ALLOWPRIVATENET), ArgsManager::ALLOW_ANY, OptionsCategory::CONNECTION);
@@ -1396,6 +1397,23 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     nBytesPerSigOp = args.GetIntArg("-bytespersigop", nBytesPerSigOp);
 
+    if (args.IsArgSet("-addeliveryretiredkey")) {
+        const auto entries = args.GetArgs("-addeliveryretiredkey");
+        std::set<std::string> keys;
+        if (!args.IsArgSet("-addeliverykeyfile") || entries.size() > 16)
+            return InitError(Untranslated("Retired delivery keys require an active key and at most 16 historical keys."));
+        for (const auto& entry : entries) {
+            const auto first = entry.find('|');
+            const auto second = first == std::string::npos ? first : entry.find('|', first + 1);
+            if (first != 64 || second == std::string::npos || entry.find('|', second + 1) != std::string::npos ||
+                second == first + 1 || second + 1 == entry.size() ||
+                !IsHex(entry.substr(0, first)) ||
+                entry.substr(0, first).find_first_not_of("0123456789abcdef") != std::string::npos ||
+                !keys.insert(entry.substr(0, first)).second ||
+                entry.substr(first + 1, second - first - 1) == entry.substr(second + 1))
+                return InitError(Untranslated("Invalid or duplicate retired delivery key configuration."));
+        }
+    }
     if (args.IsArgSet("-addeliverykeypassfile") &&
         (!args.IsArgSet("-addeliverykeyfile") ||
          args.GetArg("-addeliverykeypassfile", "").empty() ||
