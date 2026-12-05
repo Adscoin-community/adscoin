@@ -227,47 +227,95 @@ inline std::optional<AdDeliveryKey> ProvisionEncryptedDeliveryKey(
 }
 #endif
 
-inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
-    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key,
-    const std::string& password_path)
-{
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+using DeliveryPrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+
+// A backend owns the private key handle. Consumers never require seed export.
+class DeliveryKeyBackend {
+public:
+    virtual ~DeliveryKeyBackend() = default;
+    virtual bool PublicKey(AdDeliveryKey& result) = 0;
+    virtual bool Sign(const uint256& digest, AdDeliverySignature& result) = 0;
+};
+
+class EvpDeliveryKeyBackend final : public DeliveryKeyBackend {
+    DeliveryPrivateKey m_key;
+public:
+    explicit EvpDeliveryKeyBackend(DeliveryPrivateKey key) : m_key(std::move(key)) {}
+    bool PublicKey(AdDeliveryKey& result) override
+    {
+        if (!m_key || EVP_PKEY_base_id(m_key.get()) != EVP_PKEY_ED25519) return nullptr;
+        AdDeliveryKey candidate{};
+        size_t size = candidate.size();
+        if (EVP_PKEY_get_raw_public_key(m_key.get(), candidate.data(), &size) != 1 ||
+            size != candidate.size()) return nullptr;
+        result = candidate;
+        return true;
+    }
+    bool Sign(const uint256& digest, AdDeliverySignature& result) override
+    {
+        std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
+        AdDeliverySignature candidate{};
+        size_t size = candidate.size();
+        if (!m_key || !ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, m_key.get()) != 1 ||
+            EVP_DigestSign(ctx.get(), candidate.data(), &size, digest.begin(), digest.size()) != 1 ||
+            size != candidate.size()) return nullptr;
+        result = candidate;
+        return true;
+    }
+};
+
+inline std::unique_ptr<DeliveryKeyBackend> OpenFileDeliveryKey(
+    const fs::path& path, const std::string& password_path)
+{
     SecureVector encoded;
-    if (!ReadOwnerOnlyDeliverySecret(path, password_path.empty() ? 32 : 16384, encoded)) return false;
-    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{nullptr, EVP_PKEY_free};
+    if (!ReadOwnerOnlyDeliverySecret(path, password_path.empty() ? 32 : 16384, encoded)) return nullptr;
+    DeliveryPrivateKey key{nullptr, EVP_PKEY_free};
     if (password_path.empty()) {
-        if (encoded.size() != 32) return false;
+        if (encoded.size() != 32) return nullptr;
         key.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, encoded.data(), encoded.size()));
     } else {
         // EncryptedPrivateKeyInfo (DER), not an unencrypted PKCS#8 object.
         // A configured password file must never silently fall back to raw keys.
         SecureVector password;
-        if (!ReadOwnerOnlyDeliverySecret(fs::u8path(password_path), 1024, password)) return false;
+        if (!ReadOwnerOnlyDeliverySecret(fs::u8path(password_path), 1024, password)) return nullptr;
         const unsigned char* cursor = encoded.data();
         std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)> encrypted{
             d2i_X509_SIG(nullptr, &cursor, static_cast<long>(encoded.size())), X509_SIG_free};
-        if (!encrypted || cursor != encoded.data() + encoded.size()) return false;
+        if (!encrypted || cursor != encoded.data() + encoded.size()) return nullptr;
         std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> plain{
             PKCS8_decrypt(encrypted.get(), reinterpret_cast<const char*>(password.data()),
                 static_cast<int>(password.size())), PKCS8_PRIV_KEY_INFO_free};
-        if (!plain) return false;
+        if (!plain) return nullptr;
         key.reset(EVP_PKCS82PKEY(plain.get()));
     }
-    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) return false;
-    adscoin::AdDeliveryKey actual{};
-    size_t size = actual.size();
-    if (EVP_PKEY_get_raw_public_key(key.get(), actual.data(), &size) != 1 ||
-        size != actual.size() || (expected && actual != *expected)) return false;
+    if (!key || EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) return nullptr;
+    return std::make_unique<EvpDeliveryKeyBackend>(std::move(key));
+}
+
+// Keep the strict consensus verifier independent of the chosen signing backend.
+inline bool UseDeliveryKeyBackend(DeliveryKeyBackend& backend, const AdDeliveryKey* expected,
+    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key)
+{
+    AdDeliveryKey actual{};
+    if (!backend.PublicKey(actual) || (expected && actual != *expected)) return false;
     if (public_key) { *public_key = actual; return true; }
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{EVP_MD_CTX_new(), EVP_MD_CTX_free};
-    adscoin::AdDeliverySignature candidate{};
-    size = candidate.size();
-    if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
-        EVP_DigestSign(ctx.get(), candidate.data(), &size, digest.begin(), digest.size()) != 1 ||
-        size != candidate.size() || !VerifyEd25519Strict(actual,
-            std::span<const uint8_t>{digest.begin(), digest.size()}, candidate)) return false;
+    AdDeliverySignature candidate{};
+    if (!backend.Sign(digest, candidate) ||
+        !VerifyEd25519Strict(actual, std::span<const uint8_t>{digest.begin(), digest.size()}, candidate))
+        return false;
     signature = candidate;
     return true;
+}
+#endif
+
+inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* expected,
+    const uint256& digest, AdDeliverySignature& signature, AdDeliveryKey* public_key,
+    const std::string& password_path)
+{
+#ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
+    auto backend = OpenFileDeliveryKey(path, password_path);
+    return backend && UseDeliveryKeyBackend(*backend, expected, digest, signature, public_key);
 #else
     (void)path; (void)expected; (void)digest; (void)signature; (void)public_key; (void)password_path;
     return false;
