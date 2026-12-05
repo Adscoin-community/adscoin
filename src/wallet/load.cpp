@@ -1972,10 +1972,13 @@ void StartWallets(WalletContext& context)
         const auto* pk = std::get_if<PKHash>(&dest);
         const auto principal_limit = ParseMoney(context.args->GetArg("-adcampaignprincipal", ""));
         const auto fee_limit = ParseMoney(context.args->GetArg("-adcampaignfees", ""));
+        const auto net_limit = context.args->IsArgSet("-adcampaignnetprincipal")
+            ? ParseMoney(context.args->GetArg("-adcampaignnetprincipal", "")) : principal_limit;
         const auto max_fee = ParseMoney(context.args->GetArg("-adcampaignmaxfee", ""));
         const auto genesis = Params().GetConsensus().hashGenesisBlock;
         std::vector<ScheduledCampaign> plans;
-        bool valid = pk && principal_limit && fee_limit && max_fee &&
+        bool valid = pk && principal_limit && fee_limit && max_fee && net_limit &&
+            MoneyRange(*net_limit) && *net_limit > 0 && *net_limit <= *principal_limit &&
             MoneyRange(*principal_limit) && MoneyRange(*fee_limit) && MoneyRange(*max_fee) &&
             *principal_limit > 0 && *fee_limit > 0 && *max_fee > 0 && *max_fee <= *fee_limit;
         if (valid) {
@@ -1995,7 +1998,7 @@ void StartWallets(WalletContext& context)
             const CKeyID key = ToKeyID(*pk);
             auto cursor = std::make_shared<size_t>(0);
             context.scheduler->scheduleEvery([&context, name, dest, key, genesis, plans = std::move(plans),
-                principal_limit = *principal_limit, fee_limit = *fee_limit, max_fee = *max_fee, cursor] {
+                principal_limit = *principal_limit, net_limit = *net_limit, fee_limit = *fee_limit, max_fee = *max_fee, cursor] {
                 auto* node = context.node_context;
                 if (!node || !node->chainman || !node->mempool || node->chainman->IsInitialBlockDownload()) return;
                 for (const auto& wallet : GetWallets(context)) {
@@ -2071,11 +2074,46 @@ void StartWallets(WalletContext& context)
                         if (node->mempool->get(signed_tx->GetHash())) return;
                         const auto result = node::BroadcastTransactionWithAdmission(*node,
                             signed_tx, error, max_fee, true, false, [&](CAmount exact_fee) {
+                                AssertLockHeld(cs_main);
+                                const auto* tip = node->chainman->ActiveChain().Tip();
+                                auto* evo = node->chainman->ActiveEvoIfLoaded();
+                                if (!tip || !evo || !evo->evodb || tip->nHeight < 0) return false;
+                                const auto policy = adscoin::BuildAdConsensusPolicy(Params().GetConsensus(), *tip);
+                                adscoin::AdCampaignDb campaigns(*evo->evodb, genesis);
+                                if (!policy || !campaigns.IsAtTip(tip->GetBlockHash())) return false;
                                 LOCK(wallet->cs_wallet);
                                 WalletBatch journal(wallet->GetDatabase());
+                                CAmount credit{0};
+                                // Recompute from the active chain at every admission, never
+                                // persist a reusable credit that could survive a reorg.
+                                if (net_limit < principal_limit) for (const auto& prior : plans) {
+                                    const auto prior_id = prior.plan.registration.campaign.Id(genesis);
+                                    const auto state = campaigns.Read(prior_id);
+                                    if (!state || !state->IsRefunded() ||
+                                        uint64_t{static_cast<uint32_t>(tip->nHeight)} <
+                                            uint64_t{state->refunded_height} + policy->epochs.max_history_depth) continue;
+                                    std::pair<int64_t, CMutableTransaction> funded, refund;
+                                    bool funded_exists{false}, refund_exists{false};
+                                    if (!journal.ReadAutomaticAdCampaign(genesis, prior_id, funded, funded_exists) ||
+                                        !journal.ReadAutomaticAdRefund(genesis, prior_id, refund, refund_exists)) return false;
+                                    if (!funded_exists || !refund_exists) continue;
+                                    const auto registered = adscoin::DecodeAdCampaignRegistration(CTransaction{funded.second});
+                                    const auto returned = adscoin::DecodeAdRefund(CTransaction{refund.second});
+                                    if (!registered || registered->campaign.Id(genesis) != prior_id ||
+                                        !returned || returned->campaign_id != prior_id ||
+                                        CTransaction{refund.second}.GetHash().ToUint256() != state->refund_txid ||
+                                        refund.second.vout.size() != 1 || refund.first <= 0 ||
+                                        refund.first >= state->refunded ||
+                                        refund.second.vout[0].nValue != state->refunded - refund.first ||
+                                        refund.second.vout[0].scriptPubKey != GetScriptForDestination(dest)) continue;
+                                    const auto value = refund.second.vout[0].nValue;
+                                    if (!MoneyRange(value) || value > principal_limit - credit) return false;
+                                    credit += value;
+                                }
+                                const auto effective_limit = net_limit + std::min(credit, principal_limit - net_limit);
                                 return exact_fee == actual_fee && exact_fee > 0 && exact_fee <= max_fee &&
                                     journal.ReserveAutomaticAdCampaign(genesis, id, *signed_tx, c.budget,
-                                        exact_fee, principal_limit, fee_limit);
+                                        exact_fee, effective_limit, fee_limit);
                             });
                         if (result != TransactionError::OK && result != TransactionError::ALREADY_IN_CHAIN)
                             LogPrint(BCLog::NET, "Automatic campaign registration deferred: %s\n", error.original);
