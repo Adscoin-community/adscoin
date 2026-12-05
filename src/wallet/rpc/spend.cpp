@@ -19,6 +19,7 @@
 #include <wallet/spend.h>
 #include <wallet/ad_transaction.h>
 #include <adscoin/ad_dispute_db.h>
+#include <adscoin/ad_delivery_heartbeat.h>
 #include <adscoin/ad_poad_proposal.h>
 #include <wallet/context.h>
 #include <node/context.h>
@@ -1285,6 +1286,82 @@ RPCHelpMan updateadvertisingnode()
                     SetAdWalletPayload(funded, p);
                     return true;
                 });
+        },
+    };
+}
+
+RPCHelpMan rotateadvertisingdeliverykey()
+{
+    return RPCHelpMan{"rotateadvertisingdeliverykey",
+        "Create an owner-authorized delivery service key update, preserving the registered operator. "
+        "Optionally broadcast with an explicit maximum fee. Keep the old secret for outstanding awards.",
+        {
+            {"node", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Delivery node identifier"},
+            {"public_key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "New Ed25519 public key"},
+            {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Ordinary output returned to owner"},
+            {"max_fee", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Explicit fee cap; if supplied, broadcast"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::STR_HEX, "hex", "Signed transaction"},
+            {RPCResult::Type::STR_HEX, "txid", "Transaction identifier"},
+            {RPCResult::Type::AMOUNT, "fee", "Transaction fee"},
+            {RPCResult::Type::STR_HEX, "service_hash", "New delivery service commitment"},
+            {RPCResult::Type::BOOL, "broadcast", "Broadcast requested and accepted"},
+        }},
+        RPCExamples{""},
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue {
+            const auto wallet = GetWalletForJSONRPCRequest(request);
+            if (!wallet) return UniValue::VNULL;
+            auto* node = EnsureWalletContext(request.context).node_context;
+            if (!node) throw JSONRPCError(RPC_MISC_ERROR, "Node unavailable");
+            adscoin::AdNodeUpdate p;
+            p.node_id = ParseHashV(request.params[0], "node");
+            const auto bytes = ParseHexV(request.params[1], "public_key");
+            adscoin::AdDeliveryKey public_key{};
+            if (bytes.size() != public_key.size() ||
+                std::all_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b == 0; }))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid delivery public key");
+            std::copy(bytes.begin(), bytes.end(), public_key.begin());
+            const auto state = ReadAdWalletNode(*node, p.node_id);
+            if (!state.IsActive() || state.update_sequence == std::numeric_limits<uint32_t>::max())
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Node cannot be updated");
+            p.sequence = state.update_sequence + 1;
+            p.operator_key = state.current_operator_key;
+            p.service_hash = adscoin::AdDeliveryKeyCommitment(public_key);
+            if (p.service_hash == state.current_service_hash)
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Delivery key commitment is already registered");
+            const auto amount = AmountFromValue(request.params[2]);
+            const bool broadcast = !request.params[3].isNull();
+            const CAmount max_fee = broadcast ? AmountFromValue(request.params[3]) : 0;
+            if (!p.ValidShape() || amount <= 0 || (broadcast && max_fee <= 0))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid rotation amount or fee cap");
+            const CKeyID owner{state.registration.owner_key};
+            const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+            CMutableTransaction tx;
+            tx.nVersion = CTransaction::SPECIAL_VERSION;
+            tx.nType = TRANSACTION_ADSCOIN_AD_NODE_UPDATE;
+            SetAdWalletPayload(tx, p);
+            auto result = FinishAdvertisingTransaction(*wallet, tx,
+                CTxOut{amount, GetScriptForDestination(PKHash(owner))}, *node,
+                [&](CMutableTransaction& funded) {
+                    if (!SignAdWalletAuthorization(*wallet,
+                        adscoin::AdNodeUpdateHash(genesis, CTransaction{funded}, p), owner, p.signature)) return false;
+                    SetAdWalletPayload(funded, p);
+                    return true;
+                });
+            if (broadcast) {
+                const auto fee = AmountFromValue(result["fee"]);
+                if (fee <= 0 || fee > max_fee)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Rotation fee exceeds authorization");
+                bilingual_str error;
+                const auto status = node::BroadcastTransaction(*node, MakeTransactionRef(tx),
+                    error, max_fee, true, false);
+                if (status != TransactionError::OK)
+                    throw JSONRPCError(RPC_MISC_ERROR, error.original);
+            }
+            result.pushKV("service_hash", p.service_hash.GetHex());
+            result.pushKV("broadcast", broadcast);
+            return result;
         },
     };
 }
