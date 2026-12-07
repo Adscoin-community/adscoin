@@ -549,6 +549,19 @@ if(WIN32)
 endif()
 list(APPEND installable_targets adscoin-delivery-key)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  find_library(ADSCOIN_SECURITY_FRAMEWORK Security REQUIRED)
+  find_library(ADSCOIN_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+  foreach(delivery_target bitcoin_node bitcoin_wallet adscoin-delivery-key)
+    if(TARGET ${delivery_target})
+      target_compile_definitions(${delivery_target} PRIVATE ADSCOIN_MACOS_KEYCHAIN=1)
+      target_link_libraries(${delivery_target} PRIVATE
+        ${ADSCOIN_SECURITY_FRAMEWORK} ${ADSCOIN_COREFOUNDATION_FRAMEWORK})
+    endif()
+  endforeach()
+endif()
+
+
 # Desktop secret storage is detected on native Linux. Never pull host
 # libraries into cross-compiled or reproducible depends builds.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_TOOLCHAIN_FILE)
