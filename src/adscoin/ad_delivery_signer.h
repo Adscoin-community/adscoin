@@ -9,6 +9,10 @@
 #include <common/args.h>
 #include <util/strencodings.h>
 #include <memory>
+#ifdef ADSCOIN_MACOS_KEYCHAIN
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
 #ifdef ADSCOIN_SECRET_SERVICE
 #include <libsecret/secret.h>
 #include <chrono>
@@ -540,6 +544,101 @@ inline std::optional<AdDeliveryKey> ImportSecretServiceDeliveryKey(const fs::pat
 }
 #endif
 
+#ifdef ADSCOIN_MACOS_KEYCHAIN
+// Use the macOS default file-based keychain so independently installed
+// command-line programs do not require an application access-group entitlement.
+// The operator must authorize the daemon in the item's Keychain ACL.
+struct DeliveryCFGuard {
+    CFTypeRef value;
+    ~DeliveryCFGuard() { if (value) CFRelease(value); }
+    DeliveryCFGuard(const DeliveryCFGuard&) = delete;
+    DeliveryCFGuard& operator=(const DeliveryCFGuard&) = delete;
+    explicit DeliveryCFGuard(CFTypeRef ref) : value(ref) {}
+};
+inline CFMutableDictionaryRef DeliveryKeychainQuery(const AdDeliveryKey& pub)
+{
+    const auto hex = HexStr(pub);
+    const auto account = CFStringCreateWithCString(kCFAllocatorDefault, hex.c_str(), kCFStringEncodingUTF8);
+    if (!account) return nullptr;
+    DeliveryCFGuard account_guard{account};
+    auto query = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!query) return nullptr;
+    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query, kSecAttrService, CFSTR("org.adscoin.DeliveryKey.v1"));
+    CFDictionarySetValue(query, kSecAttrAccount, account);
+    return query;
+}
+inline bool ReadMacKeychainSeed(const AdDeliveryKey& pub, SecureVector& seed, bool& found)
+{
+    found = false;
+    auto query = DeliveryKeychainQuery(pub);
+    if (!query) return false;
+    DeliveryCFGuard query_guard{query};
+    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+    CFDictionarySetValue(query, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
+    CFTypeRef result{nullptr};
+    const auto status = SecItemCopyMatching(query, &result);
+    DeliveryCFGuard result_guard{result};
+    if (status == errSecItemNotFound) return true;
+    if (status != errSecSuccess || !result || CFGetTypeID(result) != CFDataGetTypeID()) return false;
+    const auto data = static_cast<CFDataRef>(result);
+    if (CFDataGetLength(data) != 32) return false;
+    SecureVector candidate(32);
+    CFDataGetBytes(data, CFRangeMake(0, 32), candidate.data());
+    seed = std::move(candidate);
+    found = true;
+    return true;
+}
+inline std::unique_ptr<DeliveryKeyBackend> OpenMacKeychainDeliveryKey(const std::string& reference)
+{
+    if (reference.size() != 64 || !IsHex(reference)) return nullptr;
+    const auto bytes = ParseHex(reference);
+    AdDeliveryKey pub{};
+    if (bytes.size() != pub.size()) return nullptr;
+    std::copy(bytes.begin(), bytes.end(), pub.begin());
+    SecureVector seed;
+    bool found{false};
+    if (!ReadMacKeychainSeed(pub, seed, found) || !found) return nullptr;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    auto backend = std::make_unique<EvpDeliveryKeyBackend>(std::move(key));
+    AdDeliveryKey actual{};
+    if (!backend->PublicKey(actual) || actual != pub) return nullptr;
+    return backend;
+}
+inline std::optional<AdDeliveryKey> ImportMacKeychainDeliveryKey(const fs::path& source)
+{
+    SecureVector seed;
+    if (!ReadOwnerOnlyDeliverySecret(source, 32, seed) || seed.size() != 32) return std::nullopt;
+    DeliveryPrivateKey key{EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        seed.data(), seed.size()), EVP_PKEY_free};
+    EvpDeliveryKeyBackend backend{std::move(key)};
+    AdDeliveryKey pub{};
+    if (!backend.PublicKey(pub)) return std::nullopt;
+    SecureVector previous;
+    bool found{false};
+    if (!ReadMacKeychainSeed(pub, previous, found)) return std::nullopt;
+    if (found) return previous == seed ? std::optional<AdDeliveryKey>{pub} : std::nullopt;
+    auto query = DeliveryKeychainQuery(pub);
+    if (!query) return std::nullopt;
+    DeliveryCFGuard query_guard{query};
+    // No-copy input avoids a second application-owned plaintext allocation.
+    const auto data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, seed.data(),
+        static_cast<CFIndex>(seed.size()), kCFAllocatorNull);
+    if (!data) return std::nullopt;
+    DeliveryCFGuard data_guard{data};
+    CFDictionarySetValue(query, kSecValueData, data);
+    CFDictionarySetValue(query, kSecAttrLabel, CFSTR("AdsCoin delivery key"));
+    const auto status = SecItemAdd(query, nullptr);
+    if (status != errSecSuccess && status != errSecDuplicateItem) return std::nullopt;
+    SecureVector check;
+    if (!ReadMacKeychainSeed(pub, check, found) || !found || check != seed) return std::nullopt;
+    return pub;
+}
+#endif
+
 inline std::unique_ptr<DeliveryKeyBackend> OpenFileDeliveryKey(
     const fs::path& path, const std::string& password_path)
 {
@@ -601,7 +700,13 @@ inline bool LoadOrSignDeliveryKey(const fs::path& path, const AdDeliveryKey* exp
 {
 #ifdef ADSCOIN_NATIVE_DELIVERY_SIGNER
     std::unique_ptr<DeliveryKeyBackend> backend;
-    if (password_path == "@secretservice") {
+    if (password_path == "@keychain") {
+#ifdef ADSCOIN_MACOS_KEYCHAIN
+        backend = OpenMacKeychainDeliveryKey(fs::PathToString(path));
+#else
+        return false;
+#endif
+    } else if (password_path == "@secretservice") {
 #ifdef ADSCOIN_SECRET_SERVICE
         backend = OpenSecretServiceDeliveryKey(fs::PathToString(path));
 #else
