@@ -25,9 +25,23 @@ int main(int argc, char* argv[])
 #ifdef ADSCOIN_SECRET_SERVICE
         std::fprintf(stderr, "  adscoin-delivery-key import-secretservice <raw-seed>\n");
 #endif
+#ifdef ADSCOIN_MACOS_KEYCHAIN
+        std::fprintf(stderr, "  adscoin-delivery-key import-keychain <raw-seed>\n");
+#endif
         return 1;
     };
     try {
+#ifdef ADSCOIN_MACOS_KEYCHAIN
+        if (argc == 3 && std::string_view{argv[1]} == "import-keychain") {
+            const auto key = adscoin::ImportMacKeychainDeliveryKey(fs::u8path(argv[2]));
+            if (!key) {
+                std::fprintf(stderr, "Keychain import failed. Check keychain access and file permissions.\n");
+                return 1;
+            }
+            std::printf("%s\n", HexStr(*key).c_str());
+            return 0;
+        }
+#endif
 #ifdef ADSCOIN_SECRET_SERVICE
         if (argc == 3 && std::string_view{argv[1]} == "import-secretservice") {
             const auto key = adscoin::ImportSecretServiceDeliveryKey(fs::u8path(argv[2]));
